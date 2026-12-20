@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 axum = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 clap = { version = "4", features = ["derive", "env"] }
 factory-db = { path = "../factory-db" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
