@@ -4088,6 +4088,7 @@ mod tests {
             ("stale local", Some(json!({"meter": {"last_success_ms": T0 - 26 * 3_600_000 - 1}}).to_string()), "meter last succeeded"),
             ("offsite failure", Some(json!({"r2": {"last_success_ms": T0, "recovery_point_ms": T0, "error": "Off-site push failed"}}).to_string()), "Off-site push failed"),
             ("stale offsite", Some(json!({"r2": {"last_success_ms": T0, "recovery_point_ms": T0 - 26 * 3_600_000 - 1}}).to_string()), "r2 recovery point"),
+            ("peer failure", Some(json!({"meter": {"last_success_ms": T0}, "peer": {"last_success_ms": T0, "state": "failed", "error": "Peer push to factory-console failed: timeout"}}).to_string()), "peer failed: Peer push to factory-console failed"),
         ] {
             if let Some(contents) = contents {
                 std::fs::write(&state.backup_status, contents).unwrap();

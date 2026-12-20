@@ -76,7 +76,7 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
     with patch.dict(os.environ, PUBLISHED_STATUS=str(published)), \
             patch("shutil.chown", chown):
         for operation, args in (("attempt", ["meter"]),
-                                ("result", ["meter", "321", "ok", "true", ""]),
+                                ("result", ["meter", "321", "ok", ""]),
                                 ("fatal", ["test failure"])):
             state_module.status(main_status, operation, args)
             assert published.read_bytes() == main_status.read_bytes()
@@ -84,14 +84,29 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
             assert owners[published.parent] == ("root", "factory-api")
             assert main_status.stat().st_mode & 0o777 == 0o600
             assert home.stat().st_mode & 0o777 == 0o700
-        with patch.dict(os.environ, R2_ENABLED="1"):
+        with patch.dict(os.environ, R2_ENABLED="1", PEER_PUSH_ENABLED="1"):
             state_module.status(main_status, "attempt", ["meter"])
-            state_module.status(main_status, "offsite", ["failed"])
-            state_module.status(main_status, "result", ["meter", "321", "ok", "true", ""])
+            state_module.status(main_status, "result", ["meter", "321", "ok", ""])
+            state_module.status(main_status, "target", ["r2", "pending"])
+            state_module.status(main_status, "target", ["r2", "failed", "Off-site push failed; test"])
+            state_module.status(main_status, "target", ["peer", "pending"])
             assert published.read_bytes() == main_status.read_bytes()
             data = json.loads(published.read_text())
-            assert data["r2"]["error"].startswith("Off-site push failed")
+            assert data["r2"]["state"] == "failed" and data["r2"]["error"] == "Off-site push failed; test"
+            assert data["peer"]["state"] == "pending" and data["peer"]["error"] == "Peer push pending"
             assert data["meter"]["error"] is None
+            # An interrupted run fails the in-flight target but keeps a finished target's result.
+            state_module.status(main_status, "fatal", ["Backup failed at line 1"])
+            data = json.loads(main_status.read_text())
+            assert (data["peer"]["state"], data["peer"]["error"]) == ("failed", "Backup failed at line 1")
+            assert data["r2"]["error"] == "Off-site push failed; test"
+            # A new attempt keeps the prior target failures visible until each succeeds.
+            state_module.status(main_status, "attempt", ["meter"])
+            data = json.loads(main_status.read_text())
+            assert data["r2"]["error"] and data["peer"]["error"] and "pushed_to_peer" not in data["meter"]
+        with patch.dict(os.environ, R2_ENABLED="1", PEER_PUSH_ENABLED="0"):
+            state_module.status(main_status, "attempt", ["meter"])
+            assert set(json.loads(main_status.read_text())) == {"meter", "r2"}
         previous_copy = published.read_bytes()
         replace = os.replace
 
@@ -129,6 +144,8 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
                        PEER_REPLICA_ROOT=str(root / peer / "replica"),
                        BACKUP_USER="users",
                        PUBLISHED_STATUS="",
+                       # Peer push explicitly on; R2 is covered by test-offsite.py.
+                       PEER_PUSH_ENABLED="1", R2_ENABLED="0",
                        STATUS_FILE=str(root / host / "status" / "status.json"))
             env["BACKUP_CONFIG"] = str(config)
             # relay-pull media: one real file, plus a symlink out of the tree and an
@@ -216,8 +233,11 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
                         assert sorted(p.name for p in mirrored.rglob("*")) == ["1", "AgAD.jpg", "telegram"]
                 entry = status[name]
                 assert entry["last_success_ms"] >= entry["last_attempt_ms"] > 0
-                assert entry["integrity"] == "ok" and entry["pushed_to_peer"]
+                assert entry["integrity"] == "ok" and "pushed_to_peer" not in entry
                 assert entry["error"] is None and entry["size_bytes"] > 0
+            assert status["peer"]["state"] == "ok" and status["peer"]["error"] is None
+            assert status["peer"]["recovery_point_ms"] <= status["peer"]["last_success_ms"]
+            assert "r2" not in status
         # The production service runs this root-owned script. Exercise its SSH
         # branch with a DB name that did not exist when the host tree was made.
         fresh = root / "freshly-added.db"
@@ -301,8 +321,8 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
         assert "Skipping atuin" in output, output
         assert not Path(pending["ATUIN_DB"]).exists()
         status = json.loads(Path(pending["STATUS_FILE"]).read_text())
-        assert set(status) == set(names)
-        assert all(value["pushed_to_peer"] and value["error"] is None for value in status.values())
+        assert set(status) == set(names) | {"peer"}
+        assert all(value["error"] is None for value in status.values())
         receiver = dict(console, REPLICA_ROOT=pending["PEER_REPLICA_ROOT"])
         # Re-seed expired replicas: receiver retention must not stall on Atuin.
         for name in names:
@@ -336,26 +356,66 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
     status = json.loads(Path(env["STATUS_FILE"]).read_text())
     for name in ("meter", "requests", "pricing"):
         assert status[name]["last_success_ms"] == previous[name]["last_success_ms"]
-        assert not status[name]["pushed_to_peer"] and status[name]["error"]
+        assert status[name]["error"]
+    assert status["peer"] == previous["peer"]
     bad = root / "invalid.db"
     bad.write_text("not sqlite")
     run("factory-backup.sh", dict(env, PRICING_DB=str(bad)), success=False)
     assert all(path.exists() for path in prior_files)
+    print("PASS: missing/corrupt DB exits nonzero before any push or retention; neither tree loses files")
+    # A failed peer push must not undo or skip the local run: today's snapshots
+    # exist, local retention ran, the replica is untouched and only peer fails.
+    replica_files = {path for path in trees[1].rglob("*") if path.is_file()}
     blocked = root / "blocked"
     blocked.write_text("not a directory")
-    run("factory-backup.sh", dict(env, PEER_REPLICA_ROOT=str(blocked)), success=False)
-    assert all(path.exists() for path in prior_files)
+    output = run("factory-backup.sh", dict(env, PEER_REPLICA_ROOT=str(blocked)), success=False)
+    assert "ERROR: Peer push to factory-console failed" in output, output
+    assert all(path.exists() for path in replica_files)
     status = json.loads(Path(env["STATUS_FILE"]).read_text())
-    assert all(value["integrity"] == "ok" and not value["pushed_to_peer"]
-               and value["error"] for value in status.values())
-    print("PASS: missing/corrupt DB and failed push exit nonzero; neither tree loses files")
+    for name in ("meter", "requests", "pricing", "ups-control", "atuin", "relay-pull"):
+        copies = sorted((trees[0] / name).glob("*.db.zst"))
+        assert len(copies) == len(expected_days), copies
+        assert copies[-1].name.startswith(today.strftime("%Y%m%d")), copies[-1]
+        entry = status[name]
+        assert entry["integrity"] == "ok" and entry["error"] is None
+        assert entry["last_success_ms"] > previous[name]["last_success_ms"]
+    assert status["peer"]["state"] == "failed"
+    assert status["peer"]["error"].startswith("Peer push to factory-console failed")
+    assert status["peer"]["last_success_ms"] == previous["peer"]["last_success_ms"]
+    print("PASS: failed peer push exits nonzero after local snapshots and retention; only the peer entry fails and the replica keeps its files")
     output = run("factory-backup.sh", dict(env, PUBLISHED_STATUS=str(root / "missing-publish-dir" / "status.json")))
     assert "WARNING: could not publish backup status" in output
     status = json.loads(Path(env["STATUS_FILE"]).read_text())
-    assert all(value["pushed_to_peer"] and value["error"] is None
-               and value["last_success_ms"] > previous[name]["last_success_ms"]
+    assert all(value["error"] is None and value["last_success_ms"] > previous[name]["last_success_ms"]
                for name, value in status.items())
+    assert status["peer"]["state"] == "ok"
     print("PASS: retry clears errors and resumes retention even when status publication fails")
+
+    # Default factory-gpu: no peer. ssh/runuser stubs record any peer contact.
+    with tempfile.TemporaryDirectory(prefix="backup-no-peer-") as no_peer_temp:
+        alone = Path(no_peer_temp)
+        stubs = alone / "bin"
+        stubs.mkdir()
+        for name in ("ssh", "runuser"):
+            (stubs / name).write_text(f'#!/bin/sh\necho "$0 $*" >> {shlex.quote(str(alone / "peer-contact"))}\nexit 1\n')
+            (stubs / name).chmod(0o755)
+        solo = dict(env, PEER_PUSH_ENABLED="0", BACKUP_TRANSPORT="ssh",
+                    PATH=f"{stubs}:{os.environ['PATH']}",
+                    LOCAL_ROOT=str(alone / "local"), STATUS_FILE=str(alone / "status.json"),
+                    BACKUP_HOME=str(alone / "home"), REPLICA_ROOT=str(alone / "replica"),
+                    PEER_REPLICA_ROOT=str(alone / "peer-replica"))
+        output = run("factory-backup.sh", solo)
+        assert "local snapshots verified and retained." in output, output
+        assert not (alone / "peer-contact").exists()
+        assert not any((alone / name).exists() for name in ("home", "replica", "peer-replica"))
+        status = json.loads((alone / "status.json").read_text())
+        assert set(status) == {"meter", "requests", "pricing", "ups-control", "atuin", "relay-pull"}
+        assert all(value["error"] is None and value["integrity"] == "ok" for value in status.values())
+        assert run("restore-check.sh", solo, "local").count("integrity_check=ok") == 6
+        output = run("restore-check.sh", solo, "all")
+        assert output.count("integrity_check=ok") == 6 and "Peer replication disabled" in output
+        assert not (alone / "peer-contact").exists()
+    print("PASS: default no-peer run makes verified, retained local snapshots with no ssh/runuser, replica or known_hosts; restore-check passes")
 
     replica = root / "factory-console" / "replica" / "factory-gpu"
     for name in ("meter", "requests", "pricing"):
@@ -419,6 +479,17 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
     known.write_text("preserve this host key\n")
     known.chmod(0o600)
     run("factory-backup.sh", access, "--check-access")
+    # Without a peer the probe ignores the replica root and never creates known_hosts.
+    known.unlink()
+    parent.chmod(0o600)
+    try:
+        output = run("factory-backup.sh", dict(access, PEER_PUSH_ENABLED="0"), "--check-access")
+        assert "peer push disabled" in output
+    finally:
+        parent.chmod(original_mode)
+    assert not known.exists()
+    known.write_text("preserve this host key\n")
+    known.chmod(0o600)
     assert known.read_text() == "preserve this host key\n"
     assert not list(Path(access["REPLICA_ROOT"]).glob(".access.*"))
     # The root lock no longer follows a file in the SSH user's writable home.

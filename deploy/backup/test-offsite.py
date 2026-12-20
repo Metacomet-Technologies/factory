@@ -103,13 +103,17 @@ DBS=("meter:$METER_DB")
             def objects():
                 return {entry["Key"] for entry in s3.list_objects_v2(Bucket=bucket).get("Contents", [])}
 
-            run(backup, dict(env, R2_PYTHON="/missing/python"))
+            disabled = dict(env, R2_ENABLED="0")
+            run(backup, dict(disabled, R2_PYTHON="/missing/python"))
             assert not objects() and "r2" not in status()
-            print("PASS: off by default; no off-site runtime or network needed")
+            print("PASS: R2_ENABLED=0 in r2.conf needs no off-site runtime or network")
 
-            enabled = dict(env, R2_ENABLED="1")
+            # factory-gpu enables R2 by default; the peer replica is opt-in.
+            assert "R2_ENABLED" not in env
+            enabled = dict(env, PEER_PUSH_ENABLED="1")
             run(backup, enabled)
             assert status()["r2"]["error"] is None and status()["r2"]["last_success_ms"]
+            assert status()["r2"]["state"] == "ok" and status()["peer"]["state"] == "ok"
             keys = objects()
             assert len(keys) == 2 and all(key.startswith("v1/daily/factory-gpu/meter/") for key in keys)
             key = next(key for key in keys if key.endswith(".age"))
@@ -205,9 +209,11 @@ DBS=("meter:$METER_DB")
             s3.put_bucket_policy(Bucket=bucket, Policy=json.dumps({"Version": "2012-10-17", "Statement": [{
                 "Effect": "Deny", "Principal": "*", "Action": "s3:PutObject", "Resource": f"arn:aws:s3:::{bucket}/*"}]}))
             before_keys = objects()
-            run(backup, enabled)
-            assert status()["meter"]["error"] is None and status()["meter"]["pushed_to_peer"]
+            output = run(backup, enabled, success=False)
+            assert "ERROR: R2 push to " + bucket + " failed" in output, output
+            assert status()["meter"]["error"] is None and status()["peer"]["state"] == "ok"
             assert status()["meter"]["last_success_ms"] >= status()["meter"]["last_attempt_ms"]
+            assert status()["r2"]["state"] == "failed"
             assert status()["r2"]["error"].startswith("Off-site push failed")
             assert status()["r2"]["last_success_ms"] == before_success
             assert status()["r2"]["recovery_point_ms"] == before_recovery_point
@@ -222,13 +228,26 @@ DBS=("meter:$METER_DB")
             assert status()["r2"]["error"] is None
             assert status()["r2"]["last_success_ms"] > before_success
             assert status()["r2"]["recovery_point_ms"] > before_recovery_point
-            print("PASS: denied PUT preserves local/peer success and pruning; prior failure survives local failure; retry recovers")
+            print("PASS: denied PUT exits nonzero after local snapshots, local and peer retention; prior failure survives local failure; retry recovers")
+
+            # An unreachable peer must not block or undo the R2 copy.
+            before_keys = objects()
+            blocked = root / "blocked-peer"
+            blocked.write_text("not a directory")
+            output = run(backup, dict(enabled, PEER_REPLICA_ROOT=str(blocked)), success=False)
+            assert "ERROR: Peer push to factory-console failed" in output, output
+            assert len(objects() - before_keys) == 2
+            assert status()["r2"]["state"] == "ok" and status()["r2"]["error"] is None
+            assert status()["peer"]["state"] == "failed" and status()["meter"]["error"] is None
+            run(backup, enabled)
+            assert status()["peer"]["state"] == "ok"
+            print("PASS: failed peer push still uploads to R2 and is reported only on the peer entry")
 
             s3.put_bucket_policy(Bucket=bucket, Policy=json.dumps({"Version": "2012-10-17", "Statement": [{
                 "Effect": "Deny", "Principal": "*", "Action": "s3:PutObject",
                 "Resource": f"arn:aws:s3:::{bucket}/*.sha256"}]}))
             before_keys = objects()
-            run(backup, enabled)
+            run(backup, enabled, success=False)
             partial = objects() - before_keys
             assert len(partial) == 1 and status()["r2"]["error"]
             run([*offsite, "restore", "--key", partial.pop(), "--identity", str(keyfile)], env, success=False)
@@ -304,11 +323,11 @@ DBS=("meter:$METER_DB")
                     worker.join(timeout=5)
 
             credential.unlink()
-            run(backup, enabled)
+            run(backup, enabled, success=False)
             assert status()["r2"]["error"] and status()["meter"]["error"] is None
-            run(backup, env)
-            assert "r2" not in status()
-            print("PASS: missing credential only fails off-site; disabling removes its status entry")
+            run(backup, disabled)
+            assert "r2" not in status() and "peer" not in status()
+            print("PASS: missing credential fails the run after local success; disabling removes the r2 and peer entries")
             print("Versions: " + ", ".join(f"{name}={importlib.metadata.version(name)}" for name in ("moto", "boto3", "pyrage")))
         finally:
             server.terminate()

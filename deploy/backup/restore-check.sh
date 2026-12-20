@@ -54,7 +54,9 @@ if [[ "$mode" != replica ]]; then
         check "$LOCAL_ROOT/$BACKUP_HOST/$name" "$BACKUP_HOST/$name"
     done
 fi
-if [[ "$mode" != local ]]; then
+if [[ "$mode" != local && ${PEER_PUSH_ENABLED:-0} != 1 ]]; then
+    echo 'Peer replication disabled (PEER_PUSH_ENABLED=0); no replicas to check.'
+elif [[ "$mode" != local ]]; then
     for name in "${PEER_DBS[@]}"; do
         check "$REPLICA_ROOT/$PEER/$name" "$PEER/$name"
     done
