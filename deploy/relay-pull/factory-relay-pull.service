@@ -1,0 +1,49 @@
+[Unit]
+Description=Factory relay pull (relay events and media into local SQLite)
+After=network-online.target
+Wants=network-online.target
+# Restart on failure, but stop after 5 failures in 10 minutes.
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=factory-relay-pull
+Group=factory-relay-pull
+StateDirectory=factory-relay-pull
+StateDirectoryMode=0700
+UMask=0077
+# The Ed25519 key is only in this root:root 0600 file and the per-service
+# credential directory; never in this unit, the environment, argv or logs.
+LoadCredential=relay-pull-ed25519:/etc/factory-relay-pull/relay-pull-ed25519.pem
+Environment=RUST_LOG=factory_relay_pull=info
+ExecStartPre=/usr/local/bin/factory-relay-pull --db-path /var/lib/factory-relay-pull/relay-pull.db migrate
+ExecStart=/usr/local/bin/factory-relay-pull --db-path /var/lib/factory-relay-pull/relay-pull.db --media-dir /var/lib/factory-relay-pull/media --listen 127.0.0.1:8091 --relay-url https://relay.devongarbalosa.com
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
