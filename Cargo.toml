@@ -1,5 +1,5 @@
 [workspace]
-members = ["shared", "meter", "pricing", "factory-api", "factory-db", "sandbox", "ups-control", "devices-agent"]
+members = ["shared", "meter", "pricing", "factory-api", "factory-db", "sandbox", "ups-control", "devices-agent", "relay-pull"]
 resolver = "2"
 
 [workspace.package]

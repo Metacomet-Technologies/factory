@@ -396,6 +396,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory-relay-pull"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "factory-db",
+ "futures-util",
+ "reqwest 0.12.28",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shared",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "factory-ups-control"
 version = "0.2.0"
 dependencies = [

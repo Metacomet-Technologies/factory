@@ -13,7 +13,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
-rust_paths='^(Cargo\.(toml|lock)|rust-toolchain\.toml|(shared|meter|pricing|factory-api|factory-db|sandbox|ups-control|devices-agent)/)'
+rust_paths='^(Cargo\.(toml|lock)|rust-toolchain\.toml|(shared|meter|pricing|factory-api|factory-db|sandbox|ups-control|devices-agent|relay-pull)/)'
 
 usage() { sed -n '7,11s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 all=0 list=0 fast=0 groups=()

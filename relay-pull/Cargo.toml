@@ -1,0 +1,27 @@
+[package]
+name = "factory-relay-pull"
+version.workspace = true
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+factory-db = { path = "../factory-db" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Ed25519 signing and the CSPRNG; already in the tree through rustls.
+ring = "0.17"
+rusqlite = { version = "0.43", features = ["bundled", "trace"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = "0.11"
+shared = { path = "../shared" }
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+futures-util = "0.3"
+tempfile = "3"
