@@ -1,6 +1,11 @@
-# Cross-host SQLite backups (MET-74)
+# SQLite backups (MET-74)
 
-See [off-site backup recommendations and the opt-in R2 prototype](offsite-backups.md) for MET-308.
+On factory-gpu every run makes verified local snapshots, applies local
+retention, then uploads an age-encrypted copy of the run to Cloudflare R2
+(bucket `factory-sqlite-backups`). A run succeeds only when all three finish.
+The rsync replica on factory-console is **optional and off by default**. See
+[off-site backups](offsite-backups.md) for the R2 design, keys, restore drills
+and monitoring.
 
 `deploy/backup/` backs up running services without copying live SQLite files.
 Root uses SQLite's `.backup` API (including committed WAL data), requires exactly
@@ -16,11 +21,10 @@ sidecar. Failed snapshots never become successful status entries. The databases 
   before updating backup configuration. The Atuin DB must exist first.
   [Install relay-pull](relay-pull.md) before reinstalling this backup
   configuration: the installer refuses a missing relay-pull DB.
-- factory-console: no originating DBs; receives all six GPU replicas.
-  Its retained API DBs and old snapshots are rollback data, never pushed/pruned
-  by the receiver-only timer. Its local status becomes `{}`. GPU requests
-  replica pruning after successful pushes; all six verified current copies
-  are required before retention can delete anything.
+- factory-console: no originating DBs. It is a receiver only, and holds GPU
+  replicas only while GPU sets `PEER_PUSH_ENABLED=1`. Its retained API DBs and
+  old snapshots are rollback data, never pushed/pruned by the receiver-only
+  timer. Its local status becomes `{}`.
 
 Snapshots are `/var/backups/factory-db/<host>/<db>/<UTC-timestamp>.db.zst` with
 adjacent `.sha256` files. relay-pull's media directory,
@@ -28,50 +32,63 @@ adjacent `.sha256` files. relay-pull's media directory,
 `<host>/relay-pull/media/` (`MEDIA_DIRS` in `nodes.conf`) with `rsync -rt` and
 **no `--delete`**, skipping symlinks and in-progress `*.partial` downloads. The
 daemon writes each file before its DB records it, so the mirror holds every
-file the snapshot names. The peer push carries it to the replica; retention
-prunes only `.db.zst` copies, and the off-site R2 prototype does not upload media. Local snapshots are root-owned and read-only to the
-`factory-backup` group. Only the dedicated, password-locked system user
-`factory-backup` runs network operations: `rsync -a --partial -e ssh` over
-Tailscale SSH, **never
-`--delete`**. Incoming replicas live at `/srv/factory/backups/replica` on
-factory-gpu and `/var/backups/factory-replica` on factory-console, under
-`<source-host>/<db>/`. Each replica root has mode 0700 and is owned by
-`factory-backup`. Its home is `/var/lib/factory-backup`, also owned by it with
-mode 0700. The immediate replica parents (`/srv/factory/backups` on factory-gpu,
-`/var/backups` on factory-console) are root-owned 0711: traversal without directory
-listing. Higher shared ancestors are not changed and must permit traversal.
-No sudo permissions or SSH keys are granted; `/bin/sh` supports rsync remote
-commands, unlike a `nologin` shell. Ubuntu's built-in `backup` account is never
-used for these backups.
+file the snapshot names. Retention prunes only `.db.zst` copies; R2 does not
+upload media, and the optional peer push copies the whole tree. Local snapshots
+are root-owned and read-only to the `factory-backup` group.
 
-Every SSH operation explicitly sets
-`-o UserKnownHostsFile=/var/lib/factory-backup/known_hosts`
-and `-o StrictHostKeyChecking=accept-new`. No operation depends on `~/.ssh`.
-First-use keys are recorded over the trusted tailnet; changed keys still fail.
+## One run, in order
 
-The oneshot service runs as root at 03:15 on factory-gpu and 03:45 on
-factory-console, in each host's local timezone, with `RandomizedDelaySec=10m`
-and `Persistent=true`. Filenames and retention dates use UTC. Each DB retains
-the newest copy on each of the seven newest available daily dates, plus the
-four newest available Sunday copies. Overlap counts once; reruns do not consume
-daily slots. The newest copy is never pruned. Any snapshot or push failure
-skips all pruning for that run. After a successful push, the receiving host
-prunes its own replica as `factory-backup`, then the sender prunes its local tree.
-Receiver pruning requires today's complete, checksummed copies for every DB
-from that source, so missing/failed days do not trigger deletion. This avoids
-depending on whether the peer's staggered timer has already run.
+1. Snapshot every DB. Any snapshot failure exits nonzero before any upload or
+   retention, so no tree loses a copy.
+2. Local retention. Each DB keeps the newest copy on each of the seven newest
+   available daily dates plus the four newest available Sunday copies (UTC
+   dates). Overlap counts once, reruns do not consume daily slots, and the
+   newest copy is never pruned. Retention runs only when every DB has today's
+   complete, checksummed copy. DB status entries succeed here.
+3. R2 push (`R2_ENABLED`, default 1 on factory-gpu). `offsite.py` encrypts the
+   run's snapshots to `v1/daily/factory-gpu/<db>/<stamp>.tar.age` plus a
+   `.sha256`, with `If-None-Match: *`. Failure is **fatal**: the run exits
+   nonzero with `ERROR: R2 push ... failed` and `r2.state` is `failed`, after
+   the local snapshots and retention above have completed.
+4. Peer push (`PEER_PUSH_ENABLED`, default 0). Only when enabled, the
+   `factory-backup` user rsyncs the local tree to the peer
+   (`rsync -a --partial -e ssh` over Tailscale SSH, never `--delete`) and asks
+   the receiver to prune its replica. It runs after R2, so an unreachable
+   factory-console never blocks the off-site copy. Its failure is recorded
+   only on the `peer` entry and also exits nonzero.
 
-`/var/lib/factory-backup/status.json` is atomically replaced, with a top-level
-entry for each local DB: `last_success_ms`, `last_attempt_ms`, `size_bytes`
-(compressed), `integrity` (`ok`, `failed`, or null before checking),
-`pushed_to_peer` (boolean), and `error` (string or null). A successful run means
-snapshot, push and retention finished; failures preserve `last_success_ms`.
-Every failure exits nonzero for systemd/journald. The root lock is
-`/var/backups/factory-db/.backup.lock`, outside the SSH user's writable home.
+Settings live in the root-owned `/etc/factory-backup/nodes.conf`. Operator
+overrides go in `/etc/factory-backup/r2.conf` (for example
+`PEER_PUSH_ENABLED=1` or `R2_ENABLED=0`); the installer never writes it and
+configuration rollback never touches it.
+
+The oneshot service runs as root at 03:15 on factory-gpu (03:45 on
+factory-console), in each host's local timezone, with `RandomizedDelaySec=10m`
+and `Persistent=true`. It loads the R2 key with `LoadCredential=factory-r2`
+from `/etc/credstore/factory-r2`. The unit is ordered after
+`tailscaled.service` only when the peer push is enabled.
+
+## Status
+
+`/var/lib/factory-backup/status.json` is atomically replaced. It has one
+top-level entry per local DB: `last_success_ms`, `last_attempt_ms`,
+`size_bytes` (compressed), `integrity` (`ok`, `failed`, or null before
+checking), and `error` (string or null). A DB succeeds once its snapshot is
+verified and local retention ran; failures preserve `last_success_ms`.
+
+Each enabled copy target has its own entry: `r2` and, when enabled, `peer`.
+Both have `state` (`pending`, `ok` or `failed`), `last_attempt_ms`,
+`last_success_ms`, `recovery_point_ms` (the snapshot generation's UTC time) and
+`error`. A failed target keeps its previous success and recovery point. A
+disabled target's entry disappears on the next run. Every failure exits
+nonzero for systemd/journald. The root lock is
+`/var/backups/factory-db/.backup.lock`.
+
 On factory-gpu the backup also publishes a copy to
 `/var/lib/factory-backup-status/status.json` (`PUBLISHED_STATUS` in
-`deploy/backup/nodes.conf`), which factory-api reads for `backup:status`;
-factory-console publishes none.
+`deploy/backup/nodes.conf`), which factory-api reads for `backup:status`: any
+entry's `error`, a stale DB `last_success_ms`, a stale `r2.recovery_point_ms`
+or a stuck pending marker raises the warning. factory-console publishes none.
 Inspect with:
 
 ```sh
@@ -80,39 +97,72 @@ systemctl list-timers factory-backup.timer
 journalctl -u factory-backup.service
 ```
 
-## Install on both nodes (Devon; requires MET-73)
+## Install on factory-gpu (Devon)
 
 Do not run the installer during development. No application service is stopped
-or restarted by installation or backups. Origin nodes need their configured databases;
-the receiver-only console needs none. Both nodes need
-systemd, active tailscaled with Tailscale SSH enabled, SQLite CLI, zstd, rsync,
-OpenSSH client, Python 3.11+, and standard Ubuntu coreutils/util-linux/account
-tools. Install missing packages as administrator:
+or restarted by installation or backups. factory-gpu needs systemd, SQLite CLI,
+zstd, rsync (for the relay-pull media mirror), Python 3.11+ with `venv`, and
+standard Ubuntu coreutils/util-linux/account tools. It does not need ssh,
+tailscale, known_hosts, a replica directory or anything on factory-console:
 
 ```sh
-sudo apt-get install sqlite3 zstd rsync openssh-client python3
+sudo apt-get install sqlite3 zstd rsync python3 python3-venv
 ```
 
-To avoid changing another agent's checkout/branch, fetch and create an isolated
-MET-74 checkout on **each node**, as the checkout owner (not root):
-
-GitHub auth is preconfigured for agent (gh + git credential helper); don't set GH_TOKEN or run gh auth commands. If `gh auth status` fails, stop and report.
+Run everything from the deployed checkout, `/home/agent/work/factory`, after a
+fast-forward of `main` as `agent`. First the read-only preflight:
 
 ```sh
-git fetch origin
-git worktree add --detach /home/agent/work/factory-backup-fix \
-  origin/devon/met-74-dedicated-backup-account
-cd /home/agent/work/factory-backup-fix
+sudo bash /home/agent/work/factory/deploy/backup/install-backup.sh --check-only
 ```
 
-After the fix PR is merged, use `origin/main` instead of the feature branch.
-Do not run the stale original installer from an older worktree.
+It changes nothing and lists every problem with a one-line fix: missing
+commands or DBs, unit drop-ins, a masked or running unit, the R2 runtime
+`/opt/factory-backup-r2` (`boto3==1.43.118`, `pyrage==1.4.0`), the age
+recipient `/etc/factory-backup/age-recipient.txt` (one valid `age1...`
+X25519 recipient), the credential at the first `factory-r2` match in systemd's
+credstore path (normally `/etc/credstore/factory-r2`: root-owned, mode 0600,
+JSON with non-empty `access_key_id` and `secret_access_key`; values are never
+printed), and the R2 endpoint and bucket. Two helpers fix the operator files:
 
-**Require the MET-73 Tailscale SSH rule before completing installation.** Devon
-must tag both nodes `tag:factory`, enable Tailscale SSH on both, permit TCP 22
-between them in the network policy, and add this SSH rule to the existing policy
-(do not replace unrelated rules). Use `accept`, not interactive `check`, for
-unattended backups:
+- `sudo bash deploy/backup/init-offsite-keys.sh` writes a new age recipient,
+  keeps the private identity in `/root/factory-backup-age-identity.txt`
+  (0600) and tells you to move it into 1Password and `shred -u` it. It never
+  overwrites either file. If the 1Password identity "Factory SQLite backup age
+  identity" should stay in use, write its `recipient` field to the recipient
+  file instead.
+- `sudo bash deploy/backup/set-r2-credential.sh` reads the access key id and
+  secret with hidden prompts (never argv, environment or history) and writes
+  `/etc/credstore/factory-r2`. Use `--replace` to rotate.
+
+Then install:
+
+```sh
+sudo bash /home/agent/work/factory/deploy/backup/install-backup.sh
+```
+
+After the preflight passes it snapshots the current configuration (it prints
+`rollback-backup-config.sh SNAPSHOT`), runs `reset-failed` on a failed backup
+service or timer, installs the R2 runtime itself if it is missing or does not
+match the lock, stops (never disables) the timer, installs the scripts in
+`/usr/local/lib/factory-backup` and the config at
+`/etc/factory-backup/nodes.conf`, and checks filesystem access as
+`factory-backup`. It then runs one backup through systemd
+(`systemctl start factory-backup.service`), runs `restore-check.sh local`, and
+finishes with `systemctl enable --now factory-backup.timer`. A failure before
+the units are installed leaves the old timer as it was; a failure after that
+still enables and starts the timer, so daily local snapshots keep running.
+`--prepare-only` stops after the access check and leaves the timer as it was.
+No firewall, Tailscale policy or live DB is changed. Rerun after fixing any
+reported failure.
+
+### Optional factory-console replica
+
+To also keep an rsync replica on factory-console, set `PEER_PUSH_ENABLED=1` in
+`/etc/factory-backup/r2.conf` on factory-gpu and install on both nodes
+(factory-console is always a receiver). The peer path then needs active
+tailscaled with Tailscale SSH, the OpenSSH client and this rule in the
+tailnet policy (`accept`, not interactive `check`):
 
 ```json
 {
@@ -123,47 +173,19 @@ unattended backups:
 }
 ```
 
-First, on **factory-gpu**, from the MET-74 checkout:
-
-```sh
-sudo bash deploy/backup/install-backup.sh --prepare-only
-```
-
-Then, on **factory-console**, from the same checkout:
-
-```sh
-sudo bash deploy/backup/install-backup.sh --prepare-only
-```
-
-Preparation migrates the accounts/directories, installs config/units, and checks
-real filesystem access as `factory-backup`. It stops the backup service and
-disables/stops its timer, including an existing timer, until full installation
-passes. No application service is stopped. Once both nodes are prepared
-and MET-73 is active, run on **factory-gpu**, then **factory-console**:
-
-```sh
-sudo bash deploy/backup/install-backup.sh
-```
-
-Each completion run checks peer access using the explicit known_hosts path,
-runs an immediate backup through systemd, verifies local restores, then enables
-the timer. After both
-completion runs, verify local and received copies on **each node**:
-
-```sh
-sudo /usr/local/lib/factory-backup/restore-check.sh all
-```
-
-The installer is idempotent, preflights dependencies/databases/accounts/paths
-and unit overrides, and stops on errors with no automatic rollback. Before any
-peer connection or timer enable, it runs `factory-backup.sh --check-access` as
-`factory-backup`: actual ancestor traversal, replica read/write access (including
-a temporary file), home traversal/write access, and known_hosts read/write.
-Normal backups run the same probe before snapshotting to catch permission drift.
-Fix the reported failure and rerun. It installs scripts in `/usr/local/lib/factory-backup`
-and a single root-owned config at `/etc/factory-backup/nodes.conf`; reinstalling
-replaces that config from the checkout. No firewall, Tailscale policy or live DB
-is changed. A failed completion leaves the timer disabled; rerun to finish.
+Install factory-console first, then factory-gpu, then run
+`sudo /usr/local/lib/factory-backup/restore-check.sh all` on each. Only the
+dedicated, password-locked system user `factory-backup` runs peer network
+operations. Incoming replicas live at `/srv/factory/backups/replica` on
+factory-gpu and `/var/backups/factory-replica` on factory-console, under
+`<source-host>/<db>/`, mode 0700 and owned by `factory-backup`, whose home is
+`/var/lib/factory-backup` (0700). The immediate replica parents are root-owned
+0711. No sudo permissions or SSH keys are granted; `/bin/sh` supports rsync
+remote commands. Every SSH operation sets
+`-o UserKnownHostsFile=/var/lib/factory-backup/known_hosts` and
+`-o StrictHostKeyChecking=accept-new`; first-use keys are recorded over the
+trusted tailnet and changed keys still fail. With the peer push off, none of
+these paths, the known_hosts file or the SSH checks are created or required.
 
 ## Read-only restore checks and manual recovery
 
@@ -173,10 +195,10 @@ directory, checks integrity, and prints row counts for every table (including
 quoted table names). When a copy has a `media` table (relay-pull), every recorded
 file must be in the adjacent `media/` mirror with its recorded size and SHA-256.
 Missing/corrupt copies fail; it **never replaces live DBs**.
-Use `local` during first-node bootstrap before incoming replicas exist.
+Use `local` on factory-gpu; `replica` and `all` check received copies only when the peer push is enabled.
 
 Manual restoration is an explicit administrator action. Choose a verified copy
-from either local snapshots or received replicas and retain its sidecar. For
+from local snapshots, an R2 restore ([off-site backups](offsite-backups.md)) or, when enabled, received replicas, and retain its sidecar. For
 meter use service/user `meter` and `/srv/factory/meter/meter.db`; for either
 API DB use service/user `factory-api` on factory-gpu and its corresponding path above.
 Restore requests and pricing together when recovering the API.
@@ -223,23 +245,32 @@ the originals remain at the printed/selected recovery location.
 
 ```sh
 python3 -B deploy/backup/test-backup.py
-for script in deploy/backup/*.sh deploy/backup/nodes.conf; do bash -n "$script"; done
+python3 -B deploy/backup/test-offsite-runtime.py
+uvx --from 'moto[server]==5.2.4' --with 'pyrage==1.4.0' --with 'boto3==1.43.118' python -B deploy/backup/test-offsite.py
 shellcheck -x deploy/backup/*.sh deploy/backup/nodes.conf
 ```
 
-The contract check runs the real scripts with local rsync, three sample WAL
-databases and active writers. It verifies transaction consistency, integrity,
-compression, checksums, exact survivors of 40 dated copies on both trees,
-same-day reruns, Sunday retention, status, read-only restore output, and no
-deletion on missing/corrupt DBs, failed pushes, or incomplete incoming copies.
-It also exercises kernel-enforced traversal/write failures, rejects unsafe
-known_hosts links, and checks repeatable migration on both node configurations
-with both legacy and already-restored Ubuntu accounts. Account administration
+`test-backup.py` runs the real scripts with local rsync, sample WAL databases
+and active writers. It verifies transaction consistency, integrity,
+compression, checksums, exact survivors of 40 dated copies, same-day reruns,
+Sunday retention, status, read-only restore output, and no deletion on
+missing/corrupt DBs or incomplete incoming copies. It covers the default
+no-peer run (no ssh, runuser, replica or known_hosts), a failed peer push that
+still completes local snapshots and retention, and the installer: `--check-only`
+changing nothing while naming each missing runtime, credential, recipient or
+endpoint with its fix, a full install over a failed service and unlinked timer,
+and peer-enabled installs that need ssh and tailscale. It also exercises
+kernel-enforced traversal/write failures, unsafe known_hosts links, repeatable
+account migration on both node configurations, and the credential helper.
+`test-offsite.py` covers R2 by default, R2 failure as a fatal exit after local
+success, a failed peer that still uploads to R2, restore drills, recipient
+validation against pyrage, and `init-offsite-keys.sh`. Account administration
 and uid/gid changes are modelled without root; directory modes, key migration,
-access probes and data preservation are checked against the real filesystem.
+access probes and data preservation use the real filesystem.
 Development overrides are `BACKUP_HOST`, `BACKUP_HOME`, `METER_DB`, `REQUESTS_DB`,
-`PRICING_DB`, `LOCAL_ROOT`, `REPLICA_ROOT`, `PEER_REPLICA_ROOT`, `STATUS_FILE`, and
-`BACKUP_TRANSPORT=local`. `BACKUP_CONFIG` selects a trusted alternative config.
-The installer clears development overrides and always uses real node defaults.
-These unprivileged checks do not prove production Tailscale SSH/root permissions;
-the administrator's immediate systemd backup and restore checks do that.
+`PRICING_DB`, `LOCAL_ROOT`, `REPLICA_ROOT`, `PEER_REPLICA_ROOT`, `STATUS_FILE`,
+`R2_ENABLED`, `PEER_PUSH_ENABLED`, and `BACKUP_TRANSPORT=local`. `BACKUP_CONFIG`
+selects a trusted alternative config. The installer clears development
+overrides and always uses real node defaults plus `r2.conf`. These unprivileged
+checks do not prove production root permissions, credential delivery or R2
+access; the immediate systemd backup and restore checks do that.

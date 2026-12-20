@@ -1,10 +1,11 @@
 # Off-site SQLite backups (MET-334)
 
-R2 backups remain disabled by default until Devon runs the activation runbook.
-The MET-308 prototype tests used synthetic SQLite data, disposable credentials,
-and moto on loopback on factory-gpu. Those results do not establish a live R2
-backup or production restore. This document records the approved rollout model,
-not a claim that activation has happened.
+R2 is the primary off-site copy: `nodes.conf` enables it by default on
+factory-gpu with the endpoint and bucket below, and an R2 failure fails the
+backup run. The rsync replica on factory-console is optional and off by
+default ([backups](backups.md)). The tests use synthetic SQLite data,
+disposable credentials and moto on loopback; they do not establish a live R2
+backup or production restore. Only the activation runbook below does that.
 
 ## Recommendation per database
 
@@ -84,15 +85,16 @@ test bucket. R2 evaluates that condition atomically
 ([conditional PUT](https://developers.cloudflare.com/r2/api/s3/api/)); it is
 not a substitute for a lock against a malicious client that omits the header.
 
-The optional step runs **after all local snapshots pass verification, peer
-replication succeeds, both retention passes finish, and local status succeeds**.
-It copies and rechecks the exact current generation in private scratch, encrypts
-all selected DBs, then uploads. Existing snapshot or peer failures still stop
-network work/pruning as before. R2 failure does not roll back or block local
-backup, replication, or retention. Local exit remains zero; `r2.error` reports
-the independent failure. Each run uploads only its current generation, so a
-later success does not backfill missed days. Manual re-upload must use a fresh
-generation because locks reject overwriting previously uploaded objects.
+The push runs **after all local snapshots pass verification and local
+retention finishes, and before the optional peer push**, so an unreachable
+factory-console cannot block it. It copies and rechecks the exact current
+generation in private scratch, encrypts all selected DBs, then uploads. A
+snapshot failure still stops all network work and pruning. R2 failure never
+rolls back local snapshots or retention, but it is fatal: the run exits
+nonzero, `r2.state` is `failed` and `r2.error` says why. Each run uploads only
+its current generation, so a later success does not backfill missed days.
+Manual re-upload must use a fresh generation because locks reject overwriting
+previously uploaded objects.
 
 Devon has already created these rules. Do not recreate them during activation:
 
@@ -163,12 +165,15 @@ token and is unused by backups. Deliver only `access_key_id` and
 optional for compatibility with temporary credentials, not required for this
 static token. The checked-in unit uses
 **`LoadCredential=factory-r2`**, a name-only lookup; a missing credential does
-not prevent the local backup from starting. An absolute missing source in
+not prevent the local backup from starting and completing. An absolute missing source in
 `LoadCredential=` would fail unit startup, so do not change it to that form
 ([systemd credentials](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#Credentials)).
 The helper reads `$CREDENTIALS_DIRECTORY/factory-r2` directly. No credential
 value is passed through environment variables, command arguments, shell config
-or the repository. Missing/malformed credentials fail only the off-site step.
+or the repository. Missing or malformed credentials fail the R2 step and therefore the run, after
+local snapshots and retention. `install-backup.sh --check-only` reports a
+missing, badly owned or malformed credential without printing it, and
+`deploy/backup/set-r2-credential.sh` writes it from hidden prompts.
 Restore operators retrieve the same token from the shared Factory vault.
 Factory-console needs no R2 credential. On suspected compromise, create and
 deliver a replacement bucket-scoped token, verify upload and restore, revoke
@@ -213,7 +218,7 @@ change existing source, replica, status, or backup-account permissions.
 Use an encrypted scratch volume with sufficient free space. Normal failures
 and handled termination clean up scratch, but a crash or forced kill can leave
 private plaintext files for an administrator to remove. The optional helper
-runs in the existing root backup service; peer SSH still runs as `factory-backup`.
+runs in the existing root backup service; the optional peer push still runs as `factory-backup`.
 
 ## Restore drill
 
@@ -236,30 +241,33 @@ decompresses, and opens SQLite read-only for `PRAGMA integrity_check`.
 An independent decrypt compares the actual row values. The live fixture's
 bytes must remain unchanged.
 
-Actual output from the 2026-10-25 local run (not an orb or real-R2 result):
+Actual output from the 2026-12-20 run in an Amp orb (not a real-R2 result):
 
 ```text
-PASS: off by default; no off-site runtime or network needed
+PASS: R2_ENABLED=0 in r2.conf needs no off-site runtime or network
 PASS: uploaded age ciphertext decrypts to the original asymmetric row values
-20261025T192405.244515911Z.tar.age: OK
-20261025T192405.244515911Z.db.zst: OK
+20261220T150955.334028400Z.tar.age: OK
+20261220T150955.334028400Z.db.zst: OK
 factory-gpu/meter: integrity_check=ok
 PASS: restore round-trip checks ciphertext, plaintext checksum and SQLite; live fixture unchanged
-20261025T192405.244515911Z.db.zst: OK
-Uploaded v1/archive/factory-gpu/meter-v0/20261025T192405.244515911Z.tar.age
-20261025T192405.244515911Z.tar.age: OK
-20261025T192405.244515911Z.db.zst: OK
+20261220T150955.334028400Z.db.zst: OK
+Uploaded v1/archive/factory-gpu/meter-v0/20261220T150955.334028400Z.tar.age
+20261220T150955.334028400Z.tar.age: OK
+20261220T150955.334028400Z.db.zst: OK
 factory-gpu/meter-v0: integrity_check=ok
-PASS: bad checksum/recipient never upload; immutable archive round-trip leaves its source intact
+PASS: static and session credentials push/restore; bad checksum/recipient never upload; archive source intact
 PASS: wrong identity, corruption, forged checksum, swapped DB and unsafe key rejected
-PASS: denied PUT preserves local/peer success and pruning; prior failure survives local failure; retry recovers
+PASS: denied PUT exits nonzero after local snapshots, local and peer retention; prior failure survives local failure; retry recovers
+PASS: failed peer push still uploads to R2 and is reported only on the peer entry
 PASS: sidecar failure leaves an unusable partial pair and cannot mark off-site success
-PASS: missing credential only fails off-site; disabling removes its status entry
+PASS: operator drill restores encrypted synthetic DB; requires both lock denials, rejects 412/auth failures, cleans scratch on success/failure
+PASS: missing credential fails the run after local success; disabling removes the r2 and peer entries
+PASS: init-offsite-keys.sh writes a working 0644 recipient and 0600 identity, never prints or overwrites the identity, and reuses it after an interrupted run
 Versions: moto=5.2.4, boto3=1.43.118, pyrage=1.4.0
 ```
 
-Other tools in that run: Python 3.14.4, SQLite CLI 3.46.1, zstd 1.5.7,
-and uvx 0.13.0. The `meter-v0` case is also synthetic, not the real archive.
+Other tools in that run: SQLite CLI 3.46.1, zstd 1.5.7 and uvx 0.12.9. The
+`meter-v0` case is also synthetic, not the real archive.
 
 Moto proves the client workflow and real HTTP failure handling. It does **not**
 prove R2 token permissions, bucket locks, lifecycle timing, actual
@@ -318,16 +326,17 @@ says they are pending.
 
 ## Monitoring
 
-The prototype adds an independent **`r2` entry** to the existing status object:
-`last_attempt_ms`, `last_success_ms`, `recovery_point_ms`, and `error`. Local DB
-entries retain their existing meaning. Only after **all** current uploads and
+The status object has an independent **`r2` entry** (and a `peer` entry when
+the peer push is enabled): `state` (`pending`, `ok` or `failed`),
+`last_attempt_ms`, `last_success_ms`, `recovery_point_ms`, and `error`. Local
+DB entries mean a verified snapshot plus local retention. Only after **all** current uploads and
 sidecars succeed does `r2.last_success_ms` advance to the upload completion time
 and `r2.recovery_point_ms` to the snapshot generation's UTC timestamp. That
 timestamp precedes the sequential snapshots, so it is conservative for every DB
 in the generation. Partial uploads do not count. A failed retry preserves both
-timestamps, and a new local attempt preserves a prior off-site error. Turning
-the opt-in off removes `r2` on the next run; audit configuration separately to
-detect accidental disablement.
+timestamps, and a new local attempt preserves a prior off-site error.
+`R2_ENABLED=0` in `r2.conf` removes `r2` on the next run; audit configuration
+separately to detect accidental disablement.
 
 `backup-state.py` publishes the whole status to
 `/var/lib/factory-backup-status/status.json` as `root:factory-api 0640`.
@@ -343,7 +352,7 @@ factory-api `backup:status` warning and Slack engine:
    raises the warning when any local DB's `last_success_ms` is more than
    **26 hours** old. A new pending attempt does not hide an old success.
    Existing local errors and never-successful entries also alert.
-3. **Off-site failed or stale:** the optional helper's failure is recorded as
+3. **Off-site failed or stale:** the helper's failure is recorded as
    `r2.error` by `factory-backup.sh` through `backup-state.py`. The same API
    rule alerts on that error or an `r2.recovery_point_ms` more than **26 hours**
    old. A recent upload receipt cannot hide an old recovery point. A missing
@@ -353,8 +362,8 @@ factory-api `backup:status` warning and Slack engine:
 The engine checks these signals on its existing background cadence, deduplicates
 notifications, and sends recovery when healthy status returns. The helper has
 a 15-minute timeout plus a ten-second kill grace and bounded S3 retries. Off-site
-failure does **not** block local or replica retention; the backup unit remains
-successful when only R2 fails. Monitor the JSON/alert path, not just unit failure.
+failure does **not** block local or replica retention, but the backup unit
+fails. Monitor the JSON/alert path as well as unit failure.
 
 `backup_status_failures_and_freshness_reach_slack` exercises the real collector,
 engine, and loopback Slack HTTP stub. Cases include an actual `PermissionDenied`
@@ -394,7 +403,7 @@ loaded from `client/factory.zsh` in your factory clone (e.g. `~/Code/factory`), 
 [Mac client setup](../client/README.md). Do not start Bash or source that file
 in Bash. It uses zsh-only syntax. Use an approved maintenance window.
 The backup-permissions hotfix and API monitoring
-release must already be deployed. Confirm existing local and peer backups work.
+release must already be deployed. Confirm existing local backups work.
 Sign in to the Metacomet 1Password account. The Mac needs `op` and `jq` and its
 existing `gpu-ssh` and `console-ssh` functions. The helpers load `FACTORY_GPU`
 and `FACTORY_CONSOLE` from `client/factory.env` and use
@@ -469,8 +478,8 @@ Expect `root:root` and modes `700`, `600`, and `644`. Do not print the JSON.
 `jq` emits JSON only after both nonempty input reads succeed. However, SSH's
 `install` can still open and truncate the destination before an upstream read
 fails. The pipeline's failure is fatal with `PIPE_FAIL`. If any delivery fails,
-leave R2 disabled, repeat delivery successfully, and rerun the synthetic drill
-before activation. File ownership and mode alone do not prove valid contents.
+do not run `install-backup.sh` yet; repeat delivery successfully and rerun the
+synthetic drill first. File ownership and mode alone do not prove valid contents.
 
 ### 3. Run the synthetic real-R2 drill
 
@@ -506,73 +515,34 @@ gpu-ssh 'sudo test ! -e /run/factory-r2-drill/identity.txt' </dev/null
 Require a PASS summary for upload, restore with `integrity_check=ok`, denied
 overwrite, and denied delete. The drill uses the fixed endpoint and bucket
 above and `/opt/factory-backup-r2/bin/python`. It shreds its scratch files.
-On any failure, leave R2 disabled and investigate before uploading real DBs.
+On any failure, do not run `install-backup.sh`; investigate before uploading real DBs.
 
-### 4. Reinstall backup artifacts with R2 disabled, console first
+### 4. Install on GPU with R2 primary and run one backup
 
-Use the same reviewed commit on both nodes. This is the only shared-node loop.
-It stages the detached worktree on console and checks that the source config
-is still disabled on both nodes. It does not install artifacts yet.
+R2 is on by default on GPU, with this endpoint and bucket, so `r2.conf` is
+needed only for overrides such as `PEER_PUSH_ENABLED=1`. Run the read-only
+preflight, then the installer. factory-console is not involved unless the peer
+push is enabled ([backups](backups.md#optional-factory-console-replica)).
 
 ```sh
-REV=$(gpu-ssh 'sudo -iu agent git -C /tmp/factory-main rev-parse HEAD' </dev/null | tail -n 1)
-[[ $REV =~ ^[0-9a-f]{40}$ ]]
-# Both nodes: stage and verify the reviewed backup artifacts.
-for n in gpu console; do
-	printf '\n== %s: stage backup artifacts ==\n' "$n"
-	"$n-ssh" 'sudo -iu agent bash -s -- '"$REV"' <<\REMOTE
-set -Eeuo pipefail
-cd /home/agent/work/factory
-if [[ ! -e /tmp/factory-main ]]; then
-	git fetch origin main
-	git worktree add --detach /tmp/factory-main origin/main
-fi
-test "$(git -C /tmp/factory-main rev-parse HEAD)" = "$1"
-test -z "$(git -C /tmp/factory-main status --porcelain)"
-unset R2_ENABLED
-source /tmp/factory-main/deploy/backup/nodes.conf
-test "$R2_ENABLED" = 0
-REMOTE' </dev/null
-done
-console-ssh 'sudo bash /tmp/factory-main/deploy/backup/install-backup.sh' </dev/null
+gpu-ssh 'sudo bash /tmp/factory-main/deploy/backup/install-backup.sh --check-only' </dev/null
 gpu-ssh 'sudo bash /tmp/factory-main/deploy/backup/install-backup.sh' </dev/null
-console-ssh 'sudo /usr/local/lib/factory-backup/restore-check.sh all' </dev/null
-gpu-ssh 'sudo /usr/local/lib/factory-backup/restore-check.sh all' </dev/null
-```
-
-Each installer stops and restarts backup units, replaces installed `nodes.conf`,
-runs a local backup with peer replication, and enables the timer. It never writes
-the operator-owned `/etc/factory-backup/r2.conf`. On a reinstall after activation,
-that file preserves R2 settings. Record each
-printed configuration rollback path. Require checksum and integrity success
-on both nodes. Atuin may be skipped if its database has not been created.
-Do not change ownership or modes to bypass a failed check.
-
-### 5. Enable R2 on GPU and run one backup
-
-Write these non-secret overrides to GPU's operator-owned `r2.conf`,
-`root:root 0644`. `nodes.conf` sources it after the R2 defaults; artifact
-reinstalls and configuration rollback never write it. Leave console disabled.
-Re-running this block replaces the file with the same settings.
-
-```sh
-gpu-ssh 'sudo install -o root -g root -m 0644 /dev/stdin /etc/factory-backup/r2.conf <<\CONFIG
-# MET-334 approved off-site backup settings.
-R2_ENABLED=1
-R2_ENDPOINT=https://25c7d5cf9a2dbcd9238a95f54cfeedff.r2.cloudflarestorage.com
-R2_BUCKET=factory-sqlite-backups
-R2_PYTHON=/opt/factory-backup-r2/bin/python
-R2_RECIPIENT_FILE=/etc/factory-backup/age-recipient.txt
-CONFIG' </dev/null
-gpu-ssh 'sudo systemctl start factory-backup.service' </dev/null
 gpu-ssh 'sudo journalctl -u factory-backup.service -n 80 --no-pager' </dev/null
 ```
 
-A successful unit alone does not prove R2 success. Require no `r2.error`, a new
-`r2.last_success_ms`, and a fresh `r2.recovery_point_ms` in step 7. Keep the
+The preflight changes nothing and prints each problem with a one-line fix. The
+installer resets a failed backup unit, installs the runtime if needed, replaces
+installed `nodes.conf`, runs one backup through systemd (local snapshots,
+retention, R2 upload), runs `restore-check.sh local`, and enables and starts
+the timer. It never writes the operator-owned `/etc/factory-backup/r2.conf`.
+Record the printed configuration rollback path. A failed R2 upload fails the
+install after local snapshots exist; the timer is still enabled. Atuin may be
+skipped if its database has not been created. Do not change ownership or
+modes to bypass a failed check. Require no `r2.error`, `r2.state` `ok`, a new
+`r2.last_success_ms`, and a fresh `r2.recovery_point_ms` in step 6. Keep the
 recorded object keys from the upload log for the next step.
 
-### 6. Restore every active DB from R2
+### 5. Restore every active DB from R2
 
 Repeat the tmpfs identity delivery below. The restore helper downloads and
 verifies remote data into private scratch and never writes a live database.
@@ -619,7 +589,7 @@ REMOTE' </dev/null
 gpu-ssh 'sudo test ! -e /run/factory-r2-drill/identity.txt' </dev/null
 ```
 
-Check that each selected stamp matches a successful upload from step 5. Avoid a
+Check that each selected stamp matches a successful upload from step 4. Avoid a
 scheduled backup during this drill. Require both checksum checks and
 `factory-gpu/<db>: integrity_check=ok` for meter, requests, pricing, ups-control,
 and atuin if present. Record keys, checksums, versions, and results without DB
@@ -627,7 +597,7 @@ contents. If delivery fails before the trap is installed, delete the tmpfs
 identity immediately. This GPU drill is authorized for activation. Use a clean
 recovery workstation for a compromise investigation.
 
-### 7. Verify backup:status and remove temporary worktrees
+### 6. Verify backup:status and remove temporary worktrees
 
 Check the published status through the API's account without printing database
 contents or credentials:
@@ -660,11 +630,10 @@ Do not alter live DB or status permissions to manufacture an alert. The
 temporary-fixture alert tests described above cover failure and recovery paths.
 Record separately if real Slack delivery has not been verified.
 
-After all checks pass, remove both temporary worktrees as `agent`. Keep the
-deployed release-tag checkout unchanged.
+After all checks pass, remove the temporary worktree as `agent`. Keep the
+deployed checkout unchanged.
 
 ```sh
-console-ssh 'sudo -iu agent git -C /home/agent/work/factory worktree remove /tmp/factory-main' </dev/null
 gpu-ssh 'sudo -iu agent git -C /home/agent/work/factory worktree remove /tmp/factory-main' </dev/null
 ```
 
@@ -673,7 +642,7 @@ gpu-ssh 'sudo -iu agent git -C /home/agent/work/factory worktree remove /tmp/fac
 To disable R2, replace GPU's `/etc/factory-backup/r2.conf` with the explicit
 override below, keeping it `root:root 0644`. Run the
 backup service once to remove the off-site status entry and verify that the
-local and peer path still succeeds. Preserve remote objects, old identities,
+local path still succeeds. Preserve remote objects, old identities,
 and receipts. Revoke upload credentials separately.
 
 ```sh
@@ -686,7 +655,7 @@ gpu-ssh 'sudo systemctl start factory-backup.service' </dev/null
 If an artifact install needs rollback, use its recorded snapshot with
 `rollback-backup-config.sh SNAPSHOT` on that node. First disable R2 using
 `r2.conf` above; rollback deliberately preserves that operator-owned file.
-To re-enable it later, repeat step 5. Configuration rollback
+To re-enable it later, remove `R2_ENABLED=0` from `r2.conf` and repeat step 4. Configuration rollback
 includes `offsite.py`, but never deletes vault items, credstore files,
 encryption keys, or remote backups. To roll back the runtime, first disable R2
 and wait for any running backup to finish. Then run
