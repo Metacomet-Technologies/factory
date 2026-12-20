@@ -4,11 +4,15 @@
 //! Per page, in this order, so a crash at any point loses nothing:
 //! 1. fetch the page after the persisted cursor;
 //! 2. download every `r2_keys` file (temp file, fsync, rename);
-//! 3. in one SQLite transaction, insert events and media and advance the cursor;
-//! 4. only then ack every locally ingested event the relay has not acked.
+//! 3. in one SQLite transaction, insert events, their dispatch rows and media,
+//!    and advance the cursor;
+//! 4. only then ack the page's events and every stored event not yet acked.
 //!
 //! A crash before 3 refetches the same page; a crash before 4 acks next cycle.
+//! An event whose media keeps failing stops the page at that event until its
+//! fifth try, then is stored without the media and dead-lettered.
 pub mod api;
+pub mod dispatch;
 pub mod jwt;
 pub mod media;
 pub mod store;
@@ -18,6 +22,7 @@ use factory_db::Scope;
 use media::Downloaded;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fmt,
     io::Write,
     path::PathBuf,
@@ -33,6 +38,10 @@ pub const AGENT: &str = concat!("factory-relay-pull/", env!("CARGO_PKG_VERSION")
 pub const PAGE_LIMIT: u32 = 100;
 /// The relay's maximum ids per ack.
 pub const ACK_CHUNK: i64 = 1000;
+/// Failed media tries before an event is stored without that media.
+pub const POISON_ATTEMPTS: i64 = 5;
+/// The relay's payload limit plus slack for its JSON framing.
+pub const MAX_PAYLOAD: usize = 1024 * 1024 + 4096;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -82,6 +91,11 @@ impl Failure {
     /// 401 (key or token refused) and 503 (relay not configured) need an operator.
     pub fn loud(&self) -> bool {
         matches!(self.status, Some(401 | 503))
+    }
+
+    /// Failures of the relay as a whole say nothing about one event's media.
+    fn relay_wide(&self) -> bool {
+        self.loud() || self.status == Some(429)
     }
 }
 
@@ -154,6 +168,15 @@ pub struct Status {
     pub last_error: Option<String>,
     pub last_error_ms: Option<i64>,
     pub consecutive_failures: u32,
+    /// The relay's own queue, from `/api/relay/stats` each cycle (best effort).
+    pub relay: Option<RelayStats>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct RelayStats {
+    pub max_id: i64,
+    pub unacked: i64,
+    pub lag_ms: Option<i64>,
 }
 
 pub struct Relay {
@@ -254,6 +277,20 @@ impl Relay {
             serde_json::from_slice(&body).context("events response is not the relay page shape")?;
         check_page(&page, after_id)?;
         Ok(page)
+    }
+
+    pub async fn stats(&self) -> Result<RelayStats, Failure> {
+        let response = self
+            .send(
+                self.client
+                    .get(self.endpoint(&["api", "relay", "stats"])?)
+                    .timeout(self.timing.request_timeout),
+            )
+            .await?;
+        let body = read_limited(response, 65_536)
+            .await
+            .map_err(Failure::local)?;
+        Ok(serde_json::from_slice(&body).context("stats response is not the relay shape")?)
     }
 
     pub async fn ack(&self, ids: &[i64]) -> Result<i64, Failure> {
@@ -404,6 +441,21 @@ pub fn check_page(page: &Page, after_id: i64) -> Result<()> {
             event.id
         );
         ensure!(
+            event.payload.get().len() <= MAX_PAYLOAD,
+            "event {} payload over {MAX_PAYLOAD} bytes",
+            event.id
+        );
+        ensure!(
+            event.external_id.as_ref().is_none_or(|v| v.len() <= 256),
+            "event {} external_id over 256 bytes",
+            event.id
+        );
+        ensure!(
+            event.dedup_key.as_ref().is_none_or(|v| v.len() <= 300),
+            "event {} dedup_key over 300 bytes",
+            event.id
+        );
+        ensure!(
             event.acked_at_ms.is_none_or(|ms| ms >= 0),
             "event {} acked_at_ms",
             event.id
@@ -421,92 +473,190 @@ pub fn check_page(page: &Page, after_id: i64) -> Result<()> {
 }
 
 pub struct Puller {
-    pub relay: Relay,
+    pub relay: Arc<Relay>,
     pub store: Arc<Store>,
     pub media_root: PathBuf,
     pub status: Arc<Mutex<Status>>,
 }
 
+/// Step 2's result for one page.
+#[derive(Debug, Default)]
+pub struct PageMedia {
+    pub files: Vec<Downloaded>,
+    /// Events stored without some media after `POISON_ATTEMPTS` tries.
+    pub poisoned: HashMap<i64, String>,
+    /// The index of the first event whose media failed (and is not yet
+    /// poisoned): only the events before it are committed this cycle.
+    pub stop: Option<(usize, Failure)>,
+}
+
 impl Puller {
+    /// A recorded file whose size and SHA-256 still match, or a fresh download.
+    async fn fetch(
+        &self,
+        key: &str,
+        relay_event_id: i64,
+        known: &[Downloaded],
+    ) -> Result<Downloaded, Failure> {
+        if let Some(record) = known.iter().find(|k| k.key == key) {
+            let path = self.media_root.join(&record.path);
+            let intact = tokio::task::spawn_blocking(move || media::digest_file(&path))
+                .await
+                .map_err(anyhow::Error::from)?
+                .is_ok_and(|(size, sha)| size as i64 == record.size && sha == record.sha256);
+            if intact {
+                debug!(key, "media already downloaded");
+                return Ok(record.clone());
+            }
+        }
+        let file = self
+            .relay
+            .download(key, relay_event_id, &self.media_root)
+            .await?;
+        debug!(key, size = file.size, "media downloaded");
+        Ok(file)
+    }
+
     /// Step 2: download every media key of the page, skipping files already
-    /// recorded whose size and SHA-256 still match.
-    pub async fn download_media(&self, page: &Page) -> Result<Vec<Downloaded>, Failure> {
+    /// recorded intact. A failed event counts one ingest attempt and stops the
+    /// page there; on its `POISON_ATTEMPTS`th try it is poisoned instead and
+    /// the page goes on without its failed media.
+    pub async fn download_media(&self, page: &Page) -> Result<PageMedia, Failure> {
         let keys: Vec<String> = page
             .events
             .iter()
             .flat_map(|e| e.r2_keys.iter().cloned())
             .collect();
+        let mut result = PageMedia::default();
         if keys.is_empty() {
-            return Ok(Vec::new());
+            return Ok(result);
         }
         let known = self.store.known_media(&Scope::default(), keys).await?;
-        let mut files: Vec<Downloaded> = Vec::new();
-        for event in &page.events {
+        for (index, event) in page.events.iter().enumerate() {
+            let mut failed: Vec<(String, Failure)> = Vec::new();
             for key in &event.r2_keys {
-                if files.iter().any(|f| &f.key == key) {
+                if result.files.iter().any(|f| &f.key == key) {
                     continue;
                 }
-                if let Some(record) = known.iter().find(|k| &k.key == key) {
-                    let path = self.media_root.join(&record.path);
-                    let intact = tokio::task::spawn_blocking(move || media::digest_file(&path))
-                        .await
-                        .map_err(anyhow::Error::from)?
-                        .is_ok_and(|(size, sha)| {
-                            size as i64 == record.size && sha == record.sha256
-                        });
-                    if intact {
-                        debug!(key, "media already downloaded");
-                        files.push(record.clone());
-                        continue;
+                match self.fetch(key, event.id, &known).await {
+                    Ok(file) => result.files.push(file),
+                    Err(failure) if failure.relay_wide() => {
+                        result.stop = Some((index, failure));
+                        return Ok(result);
                     }
+                    Err(failure) => failed.push((key.clone(), failure)),
                 }
-                let file = self.relay.download(key, event.id, &self.media_root).await?;
-                debug!(key, size = file.size, "media downloaded");
-                files.push(file);
+            }
+            if failed.is_empty() {
+                continue;
+            }
+            let error = format!(
+                "media: {}",
+                failed
+                    .iter()
+                    .map(|(key, failure)| format!("{key}: {failure}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            let attempts = self
+                .store
+                .record_ingest_failure(&Scope::default(), event.id, error.clone(), now_ms())
+                .await?;
+            if attempts >= POISON_ATTEMPTS {
+                error!(relay_id = event.id, attempts, %error, "media keeps failing; storing the event without it as a dead letter");
+                result.poisoned.insert(event.id, error);
+            } else {
+                let (_, failure) = failed.swap_remove(0);
+                result.stop = Some((index, failure));
+                return Ok(result);
             }
         }
-        Ok(files)
+        Ok(result)
     }
 
-    /// Step 4: ack every ingested event the relay has not acked, in chunks.
-    pub async fn ack_pending(&self) -> Result<usize, Failure> {
+    /// Step 4: ack `page` (ids from this page the relay has not acked,
+    /// including duplicates by key that have no local row) together with
+    /// every stored event not yet acked, in chunks.
+    pub async fn ack_pending(&self, mut page: Vec<i64>) -> Result<usize, Failure> {
         let mut total = 0;
         loop {
-            let ids = self
+            let mut ids = self
                 .store
                 .pending_acks(&Scope::default(), ACK_CHUNK)
                 .await?;
+            ids.append(&mut page);
+            ids.sort_unstable();
+            ids.dedup();
             if ids.is_empty() {
                 return Ok(total);
             }
-            let acked = self.relay.ack(&ids).await?;
-            self.store
-                .mark_acked(&Scope::default(), ids.clone(), now_ms())
-                .await?;
-            debug!(count = ids.len(), acked, "acked on relay");
-            total += ids.len();
+            for chunk in ids.chunks(ACK_CHUNK as usize) {
+                let acked = self.relay.ack(chunk).await?;
+                self.store
+                    .mark_acked(&Scope::default(), chunk.to_vec(), now_ms())
+                    .await?;
+                debug!(count = chunk.len(), acked, "acked on relay");
+                total += chunk.len();
+            }
         }
     }
 
     /// One page through all four steps. Returns whether the relay has more.
+    /// When an event's media fails, the events before it are still stored
+    /// and acked, then the cycle reports the failure.
     pub async fn cycle(&self) -> Result<bool, Failure> {
         let cursor = self.store.cursor(&Scope::default()).await?;
-        let page = self.relay.events(cursor).await?;
-        let files = self.download_media(&page).await?;
-        let has_more = page.has_more && !page.events.is_empty();
-        let count = page.events.len();
-        let inserted = self
-            .store
-            .commit(&Scope::default(), page.events, files, now_ms())
-            .await?;
-        if count > 0 {
-            info!(count, inserted, "ingested relay events");
+        let mut page = self.relay.events(cursor).await?;
+        let media = self.download_media(&page).await?;
+        let has_more = page.has_more && !page.events.is_empty() && media.stop.is_none();
+        if let Some((index, _)) = &media.stop {
+            page.events.truncate(*index);
         }
-        let acked = self.ack_pending().await?;
+        let ack: Vec<i64> = page
+            .events
+            .iter()
+            .filter(|e| e.acked_at_ms.is_none())
+            .map(|e| e.id)
+            .collect();
+        if !page.events.is_empty() {
+            let poisoned = media.poisoned.len();
+            let outcomes = self
+                .store
+                .commit(
+                    &Scope::default(),
+                    cursor,
+                    page.events,
+                    media.files,
+                    media.poisoned,
+                    now_ms(),
+                )
+                .await?;
+            let count = |o| outcomes.iter().filter(|(_, x)| *x == o).count();
+            info!(
+                count = outcomes.len(),
+                inserted = count(store::Outcome::Inserted),
+                duplicate_id = count(store::Outcome::DuplicateById),
+                duplicate_key = count(store::Outcome::DuplicateByKey),
+                poisoned,
+                "ingested relay events"
+            );
+        }
+        let acked = self.ack_pending(ack).await?;
         if acked > 0 {
             info!(acked, "acked relay events");
         }
-        Ok(has_more)
+        match media.stop {
+            Some((_, failure)) => Err(failure),
+            None => Ok(has_more),
+        }
+    }
+
+    /// Refresh `Status::relay`; the relay's stats are advisory.
+    pub async fn poll_stats(&self) {
+        match self.relay.stats().await {
+            Ok(stats) => self.status.lock().unwrap().relay = Some(stats),
+            Err(failure) => debug!(%failure, "relay stats unavailable"),
+        }
     }
 }
 
@@ -527,7 +677,11 @@ pub async fn run(puller: Puller, timing: Timing, shutdown: CancellationToken) {
         puller.status.lock().unwrap().last_attempt_ms = Some(started);
         let result = tokio::select! {
             _ = shutdown.cancelled() => break,
-            result = puller.cycle() => result,
+            result = async {
+                let result = puller.cycle().await;
+                puller.poll_stats().await;
+                result
+            } => result,
         };
         match result {
             Ok(has_more) => {
@@ -688,6 +842,23 @@ mod tests {
             ),
         ] {
             assert!(check_page(&page(&json), after).is_err(), "{json}");
+        }
+        // Size guards, each at and one past its limit.
+        let sized = |payload: &str, external: usize, dedup: usize| {
+            page(&format!(
+                r#"{{"events":[{{"id":1,"source":"telegram","event_type":"m","received_at_ms":1,"payload":{payload},"r2_keys":[],"acked_at_ms":null,"external_id":"{}","dedup_key":"{}","media_error":null}}],"next_after_id":1,"has_more":false}}"#,
+                "e".repeat(external),
+                "d".repeat(dedup)
+            ))
+        };
+        let payload = |len: usize| format!(r#"{{"a":"{}"}}"#, "x".repeat(len - 8));
+        check_page(&sized(&payload(MAX_PAYLOAD), 256, 300), 0).unwrap();
+        for bad in [
+            sized(&payload(MAX_PAYLOAD + 1), 1, 1),
+            sized("{}", 257, 1),
+            sized("{}", 1, 301),
+        ] {
+            assert!(check_page(&bad, 0).is_err());
         }
         // Payload bytes are kept exactly.
         let raw = r#"{"events":[{"id":1,"source":"resend","event_type":"email.received","received_at_ms":5,"payload":{ "z": 1.50, "a": [ ] },"r2_keys":[],"acked_at_ms":9}],"next_after_id":1,"has_more":false}"#;

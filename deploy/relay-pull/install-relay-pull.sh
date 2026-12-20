@@ -3,7 +3,8 @@
 # Usage: sudo bash deploy/relay-pull/install-relay-pull.sh PREBUILT_BINARY [--check-only]
 # The Ed25519 key must already be /etc/factory-relay-pull/relay-pull-ed25519.pem,
 # root:root 0600; this script never reads, prints or copies it. It snapshots the
-# binary, unit and database, installs, then enables and starts the service and
+# binary, unit and database, creates the factory-agents group (dispatch socket
+# access) if missing, installs, then enables and starts the service and
 # requires a healthy /healthz. The database and media are never deleted.
 set -Eeuo pipefail
 umask 0077
@@ -30,7 +31,7 @@ verify_artifact() {
 [[ $# -eq 1 || ( $# -eq 2 && $2 == --check-only ) ]] || fail "$usage"
 check_only=false
 [[ ${2:-} == --check-only ]] && check_only=true
-for command in systemctl hostname getent useradd install cmp mktemp curl python3 runuser id stat cut od head grep sudo git ss realpath date sha256sum; do
+for command in systemctl hostname getent useradd groupadd install cmp mktemp curl python3 runuser id stat cut od head grep sudo git ss realpath date sha256sum; do
     command -v "$command" >/dev/null || fail "Missing command: $command"
 done
 [[ -n $root || -d /run/systemd/system ]] || fail 'systemd required.'
@@ -68,6 +69,8 @@ if [[ $(systemctl is-active "$unit" 2>/dev/null || true) != active && -n $(ss -H
 fi
 if $check_only; then
     echo "Read-only check passed. Key /$key: present, 0600 (contents not read)."
+    getent group factory-agents >/dev/null || echo 'Will create group: factory-agents'
+
     for path in "${files[@]}"; do
         if [[ ! -f $root/$path ]]; then echo "Will install: /$path"
         elif [[ $path == usr/local/bin/* ]] && cmp -s "$binary" "$root/$path"; then echo "Up to date: /$path"
@@ -94,6 +97,9 @@ with sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) 
             assert source.execute(f'SELECT count(*) FROM {quoted}').fetchone() == target.execute(f'SELECT count(*) FROM {quoted}').fetchone()
 PY
 fi
+if ! getent group factory-agents >/dev/null; then
+    groupadd --system factory-agents
+fi
 if ! getent passwd factory-relay-pull >/dev/null; then
     useradd --system --user-group --no-create-home --home-dir /var/lib/factory-relay-pull --shell /usr/sbin/nologin --comment 'factory relay pull' factory-relay-pull
 fi
@@ -109,6 +115,6 @@ systemctl daemon-reload
 systemctl enable "$unit"
 systemctl restart "$unit"
 wait_healthy
-echo "Installed factory-relay-pull ($(sha256sum "$binary" | cut -c1-12)); local API on 127.0.0.1:8091."
+echo "Installed factory-relay-pull ($(sha256sum "$binary" | cut -c1-12)); local API on 127.0.0.1:8091, dispatch socket /run/factory-relay-pull/dispatch.sock (group factory-agents)."
 echo "Backup: $snapshot"
 echo "Rollback: sudo bash $here/rollback-relay-pull.sh $snapshot"

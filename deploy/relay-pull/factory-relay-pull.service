@@ -12,13 +12,20 @@ User=factory-relay-pull
 Group=factory-relay-pull
 StateDirectory=factory-relay-pull
 StateDirectoryMode=0700
+# The dispatch socket /run/factory-relay-pull/dispatch.sock is mode 0660 and
+# group factory-agents: members claim events from it. The daemon joins the
+# group only to hand it the socket.
+RuntimeDirectory=factory-relay-pull
+RuntimeDirectoryMode=0755
+SupplementaryGroups=factory-agents
+Environment=RELAY_PULL_SOCKET_GROUP=factory-agents
 UMask=0077
 # The Ed25519 key is only in this root:root 0600 file and the per-service
 # credential directory; never in this unit, the environment, argv or logs.
 LoadCredential=relay-pull-ed25519:/etc/factory-relay-pull/relay-pull-ed25519.pem
 Environment=RUST_LOG=factory_relay_pull=info
 ExecStartPre=/usr/local/bin/factory-relay-pull --db-path /var/lib/factory-relay-pull/relay-pull.db migrate
-ExecStart=/usr/local/bin/factory-relay-pull --db-path /var/lib/factory-relay-pull/relay-pull.db --media-dir /var/lib/factory-relay-pull/media --listen 127.0.0.1:8091 --relay-url https://relay.devongarbalosa.com
+ExecStart=/usr/local/bin/factory-relay-pull --db-path /var/lib/factory-relay-pull/relay-pull.db --media-dir /var/lib/factory-relay-pull/media --listen 127.0.0.1:8091 --dispatch-socket /run/factory-relay-pull/dispatch.sock --relay-url https://relay.devongarbalosa.com
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=15

@@ -24,10 +24,19 @@ state = json.loads(statefile.read_text())
 if name == 'hostname':
     print(os.environ.get('FAKE_HOSTNAME', 'factory-gpu'))
 elif name == 'getent':
+    if args[0] == 'group':
+        assert args[1:] == ['factory-agents'], args
+        if not (base / 'group').exists(): sys.exit(2)
+        print('factory-agents:x:991:')
+        sys.exit(0)
     if not (base / 'account').exists(): sys.exit(2)
     print('factory-relay-pull:x:990:990::/var/lib/factory-relay-pull:/usr/sbin/nologin')
 elif name == 'useradd':
     (base / 'account').touch()
+elif name == 'groupadd':
+    assert args == ['--system', 'factory-agents'], args
+    assert not (base / 'group').exists(), 'group created twice'
+    (base / 'group').touch()
 elif name == 'chown':
     pass
 elif name == 'ss':
@@ -101,7 +110,7 @@ class InstallTest(unittest.TestCase):
         (self.base / 'state').write_text('{}')
         shims = self.base / 'bin'
         shims.mkdir()
-        for name in ('hostname', 'getent', 'useradd', 'chown', 'ss', 'sudo', 'runuser', 'curl', 'install', 'systemctl'):
+        for name in ('hostname', 'getent', 'useradd', 'groupadd', 'chown', 'ss', 'sudo', 'runuser', 'curl', 'install', 'systemctl'):
             path = shims / name
             path.write_text(STUB)
             path.chmod(0o755)
@@ -136,8 +145,12 @@ class InstallTest(unittest.TestCase):
         before = tree(self.root)
         output = self.run_script(args=[str(self.binary), '--check-only'])
         self.assertIn('Will install: /usr/local/bin/factory-relay-pull', output)
+        self.assertIn('Will create group: factory-agents', output)
         self.assertEqual(before, tree(self.root))
+        self.assertFalse((self.base / 'group').exists())
         output = self.run_script()
+        self.assertTrue((self.base / 'group').exists())
+        self.assertIn('dispatch socket /run/factory-relay-pull/dispatch.sock', output)
         self.assertIn('Rollback: sudo bash', output)
         self.assertEqual(self.state(), {UNIT: ['enabled', 'active']})
         self.assertEqual((self.root / 'usr/local/bin/factory-relay-pull').read_bytes(), self.binary.read_bytes())
@@ -220,14 +233,25 @@ class InstallTest(unittest.TestCase):
         self.assertEqual({k: v for k, v in before.items() if 'relay-pull-ed25519' not in k},
                          tree(self.root))
         self.assertFalse((self.base / 'account').exists())
+        self.assertFalse((self.base / 'group').exists())
+
+    def test_existing_group_is_kept(self):
+        (self.base / 'group').touch()
+        output = self.run_script(args=[str(self.binary), '--check-only'])
+        self.assertNotIn('Will create group', output)
+        self.run_script()
+        self.assertNotIn('groupadd', (self.base / 'calls').read_text())
 
     def test_unit_contract(self):
         text = (HERE / UNIT).read_text()
         self.assertIn('LoadCredential=relay-pull-ed25519:/etc/factory-relay-pull/relay-pull-ed25519.pem', text)
         self.assertIn('--listen 127.0.0.1:8091', text)
         self.assertIn('ExecStartPre=/usr/local/bin/factory-relay-pull --db-path /var/lib/factory-relay-pull/relay-pull.db migrate', text)
+        self.assertIn('--dispatch-socket /run/factory-relay-pull/dispatch.sock', text)
         for line in ('User=factory-relay-pull', 'StateDirectory=factory-relay-pull', 'NoNewPrivileges=yes',
-                     'ProtectSystem=strict', 'CapabilityBoundingSet=', 'PrivateTmp=yes'):
+                     'ProtectSystem=strict', 'CapabilityBoundingSet=', 'PrivateTmp=yes',
+                     'RuntimeDirectory=factory-relay-pull', 'SupplementaryGroups=factory-agents',
+                     'Environment=RELAY_PULL_SOCKET_GROUP=factory-agents'):
             self.assertIn(line + '\n', text)
         self.assertNotIn('Environment=RELAY_PULL_KEY_FILE', text)
         self.assertNotIn('--key-file', text)
