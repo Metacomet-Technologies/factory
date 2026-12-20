@@ -804,7 +804,8 @@ async fn refused_and_unavailable_are_loud_back_off_and_recover() {
     let store = puller.store.clone();
     let shutdown = CancellationToken::new();
     let task = tokio::spawn(run(puller, timing(), shutdown.clone()));
-    wait_for(|| !h.acks().is_empty()).await;
+    // The mock sees the ack before the cycle records its success; wait for the record.
+    wait_for(|| !h.acks().is_empty() && status.lock().unwrap().last_success_ms.is_some()).await;
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(5), task)
         .await
