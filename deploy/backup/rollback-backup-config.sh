@@ -43,7 +43,8 @@ snapshot=$(realpath "$1")
 [[ -d $snapshot && ! -L $snapshot && -f $snapshot/complete ]] || { echo 'Incomplete snapshot' >&2; exit 1; }
 for unit in factory-backup.service factory-backup.timer; do
     case $(cat "$snapshot/$unit.enabled") in enabled|disabled|static|indirect|not-found) ;; *) exit 1 ;; esac
-    case $(cat "$snapshot/$unit.active") in active|inactive|unknown) ;; *) exit 1 ;; esac
+    # The installer snapshots before it resets a failed unit; failed restores as stopped.
+    case $(cat "$snapshot/$unit.active") in active|inactive|unknown|failed) ;; *) exit 1 ;; esac
 done
 for unit in factory-backup.timer factory-backup.service; do
     if [[ $(systemctl show "$unit" -p LoadState --value) != not-found ]]; then

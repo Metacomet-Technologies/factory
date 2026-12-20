@@ -1,13 +1,15 @@
 [Unit]
-Description=Verified SQLite snapshots and cross-host replicas
+Description=Verified SQLite snapshots with R2 and optional peer copies
 Wants=network-online.target
-After=network-online.target tailscaled.service
+# The installer appends tailscaled.service here only when PEER_PUSH_ENABLED=1.
+After=network-online.target
 
 [Service]
 Type=oneshot
 User=root
 Environment=BACKUP_CONFIG=/etc/factory-backup/nodes.conf
-# Name-only lookup in credstore: an absent optional credential is not fatal.
+# Name-only credstore lookup (/etc/credstore/factory-r2): a missing credential
+# fails only the R2 step, after local snapshots and retention.
 LoadCredential=factory-r2
 ExecStart=/usr/local/lib/factory-backup/factory-backup.sh
 UMask=0027

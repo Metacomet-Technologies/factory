@@ -116,7 +116,13 @@ exec /usr/bin/install "${args[@]}"
         self.assertTrue((snapshot / "complete").is_file())
         return snapshot
 
+    def check(self, **kwargs):
+        return self.run_script("install-offsite-runtime.sh", "--check", **kwargs)
+
     def test_real_install_upgrade_hash_failure_and_rollbacks(self):
+        # --check is read-only: it neither creates the runtime nor a snapshot.
+        self.assertIn("does not match offsite-requirements.txt", self.check(ok=False))
+        self.assertFalse(self.runtime.exists() or self.snapshots.exists())
         before = self.snapshot_set()
         self.assertIn("runtime ready", self.install())
         fresh = self.new_snapshot(before)
@@ -138,6 +144,7 @@ exec /usr/bin/install "${args[@]}"
         unchanged = tree(self.runtime, timestamps=True)
         snapshots = self.snapshot_set()
         self.assertIn("already matches the lock; no changes", self.install())
+        self.assertIn("already matches the lock", self.check())
         self.assertEqual(tree(self.runtime, timestamps=True), unchanged)
         self.assertEqual(self.snapshot_set(), snapshots)
 
@@ -148,6 +155,9 @@ exec /usr/bin/install "${args[@]}"
         marker.write_bytes(marker.read_bytes() + b"\n# previous runtime lock\n")
         (self.runtime / "administrator-file").write_bytes(b"prior bytes\x00\xff")
         previous = tree(self.runtime)
+        self.check(ok=False)
+        self.assertEqual(tree(self.runtime), previous)
+        self.assertEqual(self.snapshot_set(), snapshots)
         self.install()
         upgrade = self.new_snapshot(snapshots)
         self.assertEqual(tree(upgrade / "runtime"), previous)

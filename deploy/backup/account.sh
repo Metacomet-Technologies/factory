@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Account/ownership migration shared by the installer and its no-root tests.
 # The caller supplies node configuration and fail(), and runs this as root.
+# The replica root and known_hosts exist only for the optional peer push.
 
 preflight_backup_account() {
     restore_ubuntu_backup=0
@@ -22,6 +23,7 @@ preflight_backup_account() {
             restore_ubuntu_backup=1
         fi
     fi
+    [[ ${PEER_PUSH_ENABLED:-0} == 1 ]] || return 0
     [[ ! -L "$BACKUP_HOME/known_hosts" && ( ! -e "$BACKUP_HOME/known_hosts" || -f "$BACKUP_HOME/known_hosts" ) ]] || fail 'known_hosts must be a regular file, not a symlink.'
     # These are the only SSH artifacts the previous installer/client created.
     # Do not delete keys or other files an administrator may have added.
@@ -47,12 +49,19 @@ prepare_backup_account() {
     # them. No password, keys or sudo privileges are granted to this account.
     usermod --lock --home "$BACKUP_HOME" --shell /bin/sh "$BACKUP_USER"
     install -d -o "$BACKUP_USER" -g "$BACKUP_USER" -m 0700 "$BACKUP_HOME"
+    install -d -o root -g "$BACKUP_USER" -m 0750 "$LOCAL_ROOT" "$LOCAL_ROOT/$BACKUP_HOST"
+    # Preserve every snapshot and its mode. Do not follow links in either tree.
+    chgrp -hR "$BACKUP_USER" "$LOCAL_ROOT"
+    # The old root lock cannot remain in a directory now writable by SSH users.
+    # The caller has stopped the backup service; new runs lock in LOCAL_ROOT.
+    rm -f -- "$BACKUP_HOME/backup.lock"
+    if (( restore_ubuntu_backup )); then
+        usermod --home /var/backups --shell /usr/sbin/nologin --password '*' backup
+    fi
+    [[ ${PEER_PUSH_ENABLED:-0} == 1 ]] || return 0
     install -d -o root -g root -m 0711 "$(dirname "$REPLICA_ROOT")"
     install -d -o "$BACKUP_USER" -g "$BACKUP_USER" -m 0700 "$REPLICA_ROOT"
-    # Preserve every snapshot and its mode. Do not follow links in either tree.
     chown -hR "$BACKUP_USER:$BACKUP_USER" "$REPLICA_ROOT"
-    install -d -o root -g "$BACKUP_USER" -m 0750 "$LOCAL_ROOT" "$LOCAL_ROOT/$BACKUP_HOST"
-    chgrp -hR "$BACKUP_USER" "$LOCAL_ROOT"
     # All SSH-file writes happen as the unprivileged user, including migration.
     runuser -u "$BACKUP_USER" -- bash -seu -- "$BACKUP_HOME" "$REPLICA_ROOT" <<'SH'
         umask 077
@@ -69,10 +78,4 @@ prepare_backup_account() {
         rm -f -- "$legacy/known_hosts" "$legacy/known_hosts.old"
         if [ -d "$legacy" ]; then rmdir "$legacy"; fi
 SH
-    # The old root lock cannot remain in a directory now writable by SSH users.
-    # The caller has stopped the backup service; new runs lock in LOCAL_ROOT.
-    rm -f -- "$BACKUP_HOME/backup.lock"
-    if (( restore_ubuntu_backup )); then
-        usermod --home /var/backups --shell /usr/sbin/nologin --password '*' backup
-    fi
 }

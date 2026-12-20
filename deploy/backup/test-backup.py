@@ -622,7 +622,8 @@ prepare_backup_account
             migration_env = dict(os.environ, FIXTURE=str(fixture), ACCOUNT_SCRIPT=str(HERE / "account.sh"),
                                  BACKUP_CONFIG=str(config), BACKUP_HOST=host,
                                  BACKUP_USER="factory-backup", BACKUP_HOME=str(home),
-                                 REPLICA_ROOT=str(replica), LOCAL_ROOT=str(local))
+                                 REPLICA_ROOT=str(replica), LOCAL_ROOT=str(local),
+                                 PEER_PUSH_ENABLED="1")
             for attempt in range(2):
                 result = subprocess.run(["bash", "-c", account_harness], env=migration_env,
                                         text=True, capture_output=True, timeout=30)
@@ -656,74 +657,40 @@ prepare_backup_account
                                     text=True, capture_output=True, timeout=30)
             assert result.returncode != 0 and "Review unexpected legacy SSH artifact" in result.stderr
             assert key.read_text() == "administrator-added key"
-    print("PASS: both-node legacy/already-restored migrations are idempotent; accounts, data and host keys preserved")
+    # Without the peer push the account keeps its home and local tree, but the
+    # replica root, legacy .ssh trust files and known_hosts are left alone.
+    fixture = root / "migration-no-peer"
+    replica = fixture / "srv/factory/backups/replica"
+    (replica / ".ssh").mkdir(parents=True)
+    (replica / ".ssh" / "known_hosts").write_text("legacy key\n")
+    replica.chmod(0o755)
+    home = fixture / "var/lib/factory-backup"
+    (fixture / "backup").write_text("backup:*:34:34:backup:/var/backups:/usr/sbin/nologin\n")
+    no_peer = dict(migration_env, FIXTURE=str(fixture), BACKUP_HOST="factory-gpu", BACKUP_HOME=str(home),
+                   REPLICA_ROOT=str(replica), LOCAL_ROOT=str(fixture / "var/backups/factory-db"),
+                   PEER_PUSH_ENABLED="0")
+    before = {path: path.stat().st_mode for path in [replica, *replica.rglob("*")]}
+    result = subprocess.run(["bash", "-c", account_harness], env=no_peer, text=True, capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert {path: path.stat().st_mode for path in [replica, *replica.rglob("*")]} == before
+    assert (replica / ".ssh" / "known_hosts").read_text() == "legacy key\n"
+    assert home.stat().st_mode & 0o777 == 0o700 and not (home / "known_hosts").exists()
+    assert str(replica) not in (fixture / "owners").read_text()
+    run("factory-backup.sh", no_peer, "--check-access")
+    print("PASS: both-node legacy/already-restored migrations are idempotent; accounts, data and host keys preserved; no-peer leaves replica and known_hosts alone")
 
     # Run the real installer against rewritten absolute paths. Reuse the account
-    # stubs above; systemctl is an executable stub so child rollback is safe too.
-    with tempfile.TemporaryDirectory(prefix="backup-installer-") as install_temp:
-        for scenario in ("new", "existing", "missing-group", "console", "symlink", "missing-atuin", "r2-enabled"):
-            fixture = Path(install_temp) / scenario
-            artifact = fixture / "artifact"
-            artifact.mkdir(parents=True)
-            for source in HERE.iterdir():
-                if source.suffix in (".sh", ".py", ".conf", ".service", ".timer"):
-                    text = source.read_text()
-                    if source.name != "rollback-backup-config.sh":
-                        for prefix in ("/var/", "/etc/", "/usr/local/", "/srv/", "/run/"):
-                            text = text.replace(prefix, str(fixture) + prefix)
-                    if source.name == "install-backup.sh":
-                        text = text.replace('[[ $EUID -eq 0 ]]', '[[ $EUID -ne 0 ]]')
-                    (artifact / source.name).write_text(text)
-            (fixture / "run/systemd/system").mkdir(parents=True)
-            (fixture / "etc/systemd/system").mkdir(parents=True)
-            for path in ("srv/factory/meter/meter.db", "var/lib/factory-api/requests.db",
-                         "var/lib/factory-api/pricing.db", "var/lib/factory-ups-control/audit.db",
-                         "var/lib/atuin/atuin.db", "var/lib/factory-relay-pull/relay-pull.db"):
-                if scenario == "missing-atuin" and path == "var/lib/atuin/atuin.db":
-                    continue
-                db = fixture / path
-                db.parent.mkdir(parents=True, exist_ok=True)
-                db.touch()
-            home = fixture / "var/lib/factory-backup"
-            home.mkdir(mode=0o700)
-            status = home / "status.json"
-            status.write_text('{"meter":{"error":"current status"}}\n')
-            status.chmod(0o600)
-            r2_config = fixture / "etc/factory-backup/r2.conf"
-            r2_contents = 'R2_ENABLED=1\nR2_BUCKET=preserved-bucket\nR2_PYTHON=/operator/runtime/bin/python\n'
-            if scenario == "r2-enabled":
-                r2_config.parent.mkdir(parents=True)
-                r2_config.write_text(r2_contents)
-                r2_config.chmod(0o644)
-            published = fixture / "var/lib/factory-backup-status/status.json"
-            if scenario == "existing":
-                published.parent.mkdir()
-                (published.parent / "keep").write_text("administrator file")
-            if scenario == "symlink":
-                target = fixture / "symlink-target"
-                target.mkdir()
-                published.parent.symlink_to(target, target_is_directory=True)
-            if scenario != "missing-group":
-                (fixture / "factory-api").touch()
-            bin_dir = fixture / "bin"
-            bin_dir.mkdir()
-            for name, body in {
-                "hostname": 'echo "$FAKE_HOST"',
-                "tailscale": "exit 0",
-                "systemctl": '''case "$1" in
-is-active) if [[ ${2:-} == --quiet ]]; then exit 0; else echo inactive; fi ;;
-is-enabled) echo disabled ;;
-show) case "$*" in *LoadState*) echo loaded ;; esac ;;
-esac''',
-            }.items():
-                script = bin_dir / name
-                script.write_text("#!/usr/bin/env bash\n" + body + "\n")
-                script.chmod(0o755)
-            env = dict(os.environ, FIXTURE=str(fixture), BACKUP_TEST_ROOT=str(fixture),
-                       FAKE_HOST="factory-console" if scenario == "console" else "factory-gpu",
-                       INSTALL_SCRIPT=str(artifact / "install-backup.sh"),
-                       PATH=f"{bin_dir}:/usr/bin:/bin")
-            harness = account_harness.split('source "$ACCOUNT_SCRIPT"')[0] + r'''
+    # stubs above; systemctl is a logging executable stub so child rollback is
+    # safe too. PATH holds every system tool except ssh and tailscale, which
+    # only a peer-enabled install may require.
+    recipient_text = "age1yra5mkqe2xcy6dyygfm367cc93h4h00695zdgdkpt3sf7s8nmatqqvs7em\n"  # public test key
+    tools = root / "tools-without-peer"
+    tools.mkdir()
+    for directory in (Path("/usr/bin"), Path("/bin")):
+        for tool in directory.iterdir():
+            if tool.name not in ("ssh", "tailscale", "tailscaled") and not (tools / tool.name).exists():
+                (tools / tool.name).symlink_to(tool)
+    harness = account_harness.split('source "$ACCOUNT_SCRIPT"')[0] + r"""
 python3() {
     if [[ ${2:-} == publish ]]; then
         command python3 -c 'import os,runpy,shutil,sys
@@ -738,18 +705,166 @@ runpy.run_path(sys.argv[0], run_name="__main__")' "$@"
     fi
 }
 export -f id getent usermod useradd install chown chgrp runuser python3
-bash "$INSTALL_SCRIPT" --prepare-only
-'''
+bash "$INSTALL_SCRIPT" ${INSTALL_ARGS:-}
+"""
+    systemctl_stub = r"""printf '%s\n' "$*" >> "$FIXTURE/systemctl.log"
+unit=${*: -1}
+state() {
+    case $unit in
+        factory-backup.service) echo "${FAKE_SERVICE_ACTIVE:-inactive}" ;;
+        factory-backup.timer)
+            case $(grep -E '^(enable --now|start|stop) factory-backup.timer$' "$FIXTURE/systemctl.log" | tail -n 1) in
+                stop*) echo inactive ;;
+                '') echo "${FAKE_TIMER_ACTIVE:-inactive}" ;;
+                *) echo active ;;
+            esac ;;
+        *) echo active ;;
+    esac
+}
+case "$1" in
+is-active) if [[ $2 == --quiet ]]; then [[ $(state) == active ]]; else state; fi ;;
+is-enabled) echo "${FAKE_TIMER_ENABLED:-disabled}" ;;
+show) case "$*" in *LoadState*) echo loaded ;; esac ;;
+esac"""
+    # The real runtime installer is covered by test-offsite-runtime.py.
+    runtime_stub = r"""#!/usr/bin/env bash
+set -eu
+python="$FIXTURE/opt/factory-backup-r2/bin/python"
+if [[ ${1:-} == --check ]]; then [[ -x $python ]]; exit; fi
+echo install >> "$FIXTURE/runtime.log"
+mkdir -p "$(dirname "$python")"
+printf '#!/bin/sh\nexit 0\n' > "$python"
+chmod 0755 "$python"
+"""
+
+    def make_fixture(parent, scenario, host="factory-gpu", credential=True, recipient=True,
+                     runtime=True, peer_tools=False, snapshots=False):
+        fixture = parent / scenario
+        artifact = fixture / "artifact"
+        artifact.mkdir(parents=True)
+        for source in HERE.iterdir():
+            if source.suffix in (".sh", ".py", ".conf", ".service", ".timer", ".txt"):
+                text = source.read_text()
+                if source.name != "rollback-backup-config.sh":
+                    for prefix in ("/var/", "/etc/", "/usr/local/", "/srv/", "/run/", "/opt/", "/root/"):
+                        text = text.replace(prefix, str(fixture) + prefix)
+                if source.name == "install-backup.sh":
+                    text = text.replace('[[ $EUID -eq 0 ]]', '[[ $EUID -ne 0 ]]')
+                (artifact / source.name).write_text(text)
+        (artifact / "install-offsite-runtime.sh").write_text(runtime_stub)
+        (fixture / "run/systemd/system").mkdir(parents=True)
+        (fixture / "etc/systemd/system").mkdir(parents=True)
+        databases = ("srv/factory/meter/meter.db", "var/lib/factory-api/requests.db",
+                     "var/lib/factory-api/pricing.db", "var/lib/factory-ups-control/audit.db",
+                     "var/lib/atuin/atuin.db", "var/lib/factory-relay-pull/relay-pull.db")
+        for path in databases:
+            if scenario == "missing-atuin" and path == "var/lib/atuin/atuin.db":
+                continue
+            db = fixture / path
+            db.parent.mkdir(parents=True, exist_ok=True)
+            db.touch()
+        if snapshots:
+            # A verified copy per DB, as the stubbed `systemctl start` would leave.
+            sample = fixture / "sample.db"
+            with contextlib.closing(sqlite3.connect(sample)) as db:
+                db.execute("CREATE TABLE sample(value INTEGER)")
+                db.commit()
+            name = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S.000000000Z.db.zst")
+            for db in ("meter", "requests", "pricing", "ups-control", "atuin", "relay-pull"):
+                directory = fixture / "var/backups/factory-db/factory-gpu" / db
+                directory.mkdir(parents=True)
+                subprocess.run(["zstd", "-q", str(sample), "-o", str(directory / name)], check=True)
+                (directory / (name + ".sha256")).write_text(
+                    f"{hashlib.sha256((directory / name).read_bytes()).hexdigest()}  {name}\n")
+            sample.unlink()
+        home = fixture / "var/lib/factory-backup"
+        home.mkdir(mode=0o700, parents=True)
+        status = home / "status.json"
+        status.write_text('{"meter":{"error":"current status"}}\n')
+        status.chmod(0o600)
+        if credential:
+            credstore = fixture / "etc/credstore"
+            credstore.mkdir(mode=0o700, parents=True)
+            (credstore / "factory-r2").write_text(
+                '{"access_key_id": "test-id", "secret_access_key": "test-secret-must-not-leak"}')
+            (credstore / "factory-r2").chmod(0o600)
+        if recipient:
+            (fixture / "etc/factory-backup").mkdir(parents=True, exist_ok=True)
+            (fixture / "etc/factory-backup/age-recipient.txt").write_text(recipient_text)
+        if runtime:
+            python = fixture / "opt/factory-backup-r2/bin/python"
+            python.parent.mkdir(parents=True)
+            python.write_text("#!/bin/sh\nexit 0\n")
+            python.chmod(0o755)
+        if scenario != "missing-group":
+            (fixture / "factory-api").touch()
+        bin_dir = fixture / "bin"
+        bin_dir.mkdir()
+        stubs = {"hostname": 'echo "$FAKE_HOST"', "systemctl": systemctl_stub}
+        if peer_tools:
+            stubs["tailscale"] = "exit 0"
+            stubs["ssh"] = 'printf "%s\\n" "$*" >> "$FIXTURE/ssh.log"'
+        for name, body in stubs.items():
+            script = bin_dir / name
+            script.write_text("#!/usr/bin/env bash\n" + body + "\n")
+            script.chmod(0o755)
+        env = dict(os.environ, FIXTURE=str(fixture), BACKUP_TEST_ROOT=str(fixture), FAKE_HOST=host,
+                   INSTALL_SCRIPT=str(artifact / "install-backup.sh"), PATH=f"{bin_dir}:{tools}")
+        return fixture, artifact, env
+
+    def install(env, args, success=True):
+        result = subprocess.run(["bash", "-c", harness], env=dict(env, INSTALL_ARGS=args),
+                                capture_output=True, text=True, timeout=60)
+        output = result.stdout + result.stderr
+        assert (result.returncode == 0) == success, output
+        assert "test-secret-must-not-leak" not in output
+        return output
+
+    def tree(path):
+        return {str(entry.relative_to(path)): (entry.lstat().st_mode,
+                os.readlink(entry) if entry.is_symlink() else
+                entry.read_bytes() if entry.is_file() else None)
+                for entry in sorted(path.rglob("*")) if entry.name != "systemctl.log"}
+
+    def systemctl_calls(fixture):
+        log = fixture / "systemctl.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def read_only(calls):
+        return all(call.split()[0] in ("show", "is-enabled", "is-active") for call in calls)
+
+    with tempfile.TemporaryDirectory(prefix="backup-installer-") as install_temp:
+        for scenario in ("new", "existing", "missing-group", "console", "symlink", "missing-atuin", "r2-enabled"):
+            host = "factory-console" if scenario == "console" else "factory-gpu"
+            fixture, artifact, env = make_fixture(Path(install_temp), scenario, host=host,
+                                                  peer_tools=scenario == "console")
+            home = fixture / "var/lib/factory-backup"
+            status = home / "status.json"
+            r2_config = fixture / "etc/factory-backup/r2.conf"
+            operator_python = fixture / "operator/python"
+            r2_contents = f'R2_ENABLED=1\nR2_BUCKET=preserved-bucket\nR2_PYTHON={operator_python}\n'
+            if scenario == "r2-enabled":
+                operator_python.parent.mkdir()
+                operator_python.write_text("#!/bin/sh\n")
+                operator_python.chmod(0o755)
+                r2_config.write_text(r2_contents)
+                r2_config.chmod(0o644)
+            published = fixture / "var/lib/factory-backup-status/status.json"
+            if scenario == "existing":
+                published.parent.mkdir()
+                (published.parent / "keep").write_text("administrator file")
+            if scenario == "symlink":
+                target = fixture / "symlink-target"
+                target.mkdir()
+                published.parent.symlink_to(target, target_is_directory=True)
             snapshots = []
             for attempt in range(2 if scenario in ("new", "existing", "r2-enabled") else 1):
-                result = subprocess.run(["bash", "-c", harness], env=env,
-                                        capture_output=True, text=True, timeout=30)
-                output = result.stdout + result.stderr
                 if scenario == "symlink":
-                    assert result.returncode != 0 and "Refusing symlink destination" in output, output
+                    output = install(env, "--prepare-only", success=False)
+                    assert "Refusing symlink destination" in output, output
                     assert not list(target.iterdir())
                     break
-                assert result.returncode == 0, output
+                output = install(env, "--prepare-only")
                 snapshot = max((fixture / "var/backups").glob("backup-config.*"), key=lambda p: p.stat().st_mtime_ns)
                 snapshots.append(snapshot)
                 enabled = scenario not in ("missing-group", "console")
@@ -772,7 +887,21 @@ bash "$INSTALL_SCRIPT" --prepare-only
                          "bash", str(fixture / "etc/factory-backup/nodes.conf")],
                         env=dict(env, R2_ENABLED="0", R2_BUCKET="", R2_PYTHON="python3"),
                         capture_output=True, text=True, check=True, timeout=10)
-                    assert configured.stdout == '1\npreserved-bucket\n/operator/runtime/bin/python\n', configured.stdout
+                    assert configured.stdout == f'1\npreserved-bucket\n{operator_python}\n', configured.stdout
+                unit = (fixture / "etc/systemd/system/factory-backup.service").read_text()
+                if scenario == "console":
+                    # The receiver keeps its replica tree, known_hosts and tailscaled ordering.
+                    assert (fixture / "var/backups/factory-replica").stat().st_mode & 0o777 == 0o700
+                    assert (home / "known_hosts").exists()
+                    assert "After=network-online.target tailscaled.service\n" in unit
+                    assert "is-active --quiet tailscaled.service" in systemctl_calls(fixture)
+                else:
+                    # factory-gpu defaults: no ssh/tailscale on PATH, no replica, no known_hosts.
+                    assert not (fixture / "srv/factory/backups").exists()
+                    assert not (home / "known_hosts").exists()
+                    assert "After=network-online.target\n" in unit and "target tailscaled.service" not in unit
+                    assert not any("tailscaled" in call for call in systemctl_calls(fixture))
+                assert not any(call.startswith("disable") for call in systemctl_calls(fixture))
                 assert home.stat().st_mode & 0o777 == 0o700
                 assert status.stat().st_mode & 0o777 == 0o600
             if scenario == "symlink":
@@ -786,4 +915,79 @@ bash "$INSTALL_SCRIPT" --prepare-only
                 assert (published.parent / "keep").read_text() == "administrator file"
             assert status.read_text() == '{"meter":{"error":"current status"}}\n'
             assert home.stat().st_mode & 0o777 == 0o700
-    print("PASS: installer publishes immediately, permits absent Atuin, reruns safely, preserves enabled r2.conf, skips missing groups/console, refuses symlinks; rollback preserves r2.conf and removes only newly created directory")
+        print("PASS: installer publishes immediately, permits absent Atuin, reruns safely, preserves enabled r2.conf, skips missing groups, refuses symlinks; gpu needs no ssh/tailscale/replica/known_hosts; console stays a receiver; rollback preserves r2.conf and removes only newly created directory")
+
+        # --check-only is read-only, including with an active timer and a failed service.
+        fixture, artifact, env = make_fixture(Path(install_temp), "check-only")
+        before = tree(fixture)
+        output = install(dict(env, FAKE_TIMER_ACTIVE="active", FAKE_SERVICE_ACTIVE="failed"), "--check-only")
+        assert "Preflight passed; nothing was changed." in output, output
+        assert "R2=on (factory-sqlite-backups at https://25c7d5cf9a2dbcd9238a95f54cfeedff.r2.cloudflarestorage.com" in output
+        assert "peer=off" in output and "will reset-failed: factory-backup.service" in output
+        assert tree(fixture) == before and read_only(systemctl_calls(fixture))
+
+        # Missing runtime, credential and recipient: one fix line each, nothing changed.
+        fixture, artifact, env = make_fixture(Path(install_temp), "check-missing",
+                                              credential=False, recipient=False, runtime=False)
+        before = tree(fixture)
+        env = dict(env, FAKE_TIMER_ACTIVE="active", FAKE_TIMER_ENABLED="enabled")
+        output = install(env, "--check-only", success=False)
+        assert "Preflight found 3 problem(s); nothing was changed:" in output, output
+        assert (f"runtime: {fixture}/opt/factory-backup-r2 is missing or does not match offsite-requirements.txt"
+                f" (boto3==1.43.118, pyrage==1.4.0); fix: sudo bash {artifact}/install-offsite-runtime.sh\n") in output, output
+        assert f"credential: {fixture}/etc/credstore/factory-r2 is missing; fix: sudo bash {artifact}/set-r2-credential.sh\n" in output
+        assert (f"recipient: {fixture}/etc/factory-backup/age-recipient.txt is missing;"
+                f" fix: sudo bash {artifact}/init-offsite-keys.sh\n") in output
+        # A real install with the same gaps stops before touching the timer; it
+        # would install the runtime itself, so only two problems remain.
+        output = install(env, "", success=False)
+        assert "Preflight found 2 problem(s)" in output, output
+        assert tree(fixture) == before and read_only(systemctl_calls(fixture))
+
+        # Wrong mode, malformed JSON, invalid recipient and an endpoint override.
+        fixture, artifact, env = make_fixture(Path(install_temp), "check-bad")
+        credential = fixture / "etc/credstore/factory-r2"
+        credential.write_text('{"access_key_id": "test-secret-must-not-leak"}')
+        credential.chmod(0o644)
+        (fixture / "etc/factory-backup/age-recipient.txt").write_text(recipient_text.replace("q", "p", 1))
+        (fixture / "etc/factory-backup/r2.conf").write_text("R2_ENDPOINT=https://example.com\n")
+        output = install(env, "--check-only", success=False)
+        assert "Preflight found 4 problem(s)" in output, output
+        assert f"fix: sudo chown root:root {credential} && sudo chmod 0600 {credential}\n" in output
+        assert ("is not JSON with non-empty access_key_id and secret_access_key strings;"
+                f" fix: sudo bash {artifact}/set-r2-credential.sh --replace\n") in output
+        assert "is not one age X25519 recipient (age1...)" in output
+        assert "endpoint: R2_ENDPOINT='https://example.com' is not https://<32-hex account id>.r2.cloudflarestorage.com" in output
+        print("PASS: --check-only changes nothing, names each missing or invalid runtime/credential/recipient/endpoint with a one-line fix and never prints credential values; a failing install leaves the timer alone")
+
+        # Full install over a failed service and an unlinked timer (left by an earlier
+        # failed install): reset-failed, install the runtime, back up, then enable --now.
+        fixture, artifact, env = make_fixture(Path(install_temp), "full", runtime=False, snapshots=True)
+        output = install(dict(env, FAKE_SERVICE_ACTIVE="failed"), "")
+        assert "Immediate backup and local restore-check passed; factory-backup.timer is enabled and started." in output, output
+        assert output.count("integrity_check=ok") == 6
+        assert (fixture / "runtime.log").read_text() == "install\n"
+        writes = [call for call in systemctl_calls(fixture)
+                  if call.split()[0] not in ("show", "is-enabled", "is-active", "list-timers")]
+        assert writes == ["reset-failed factory-backup.service", "stop factory-backup.timer", "stop factory-backup.service",
+                          "daemon-reload", "start factory-backup.service", "enable --now factory-backup.timer"], writes
+        snapshot = max((fixture / "var/backups").glob("backup-config.*"))
+        assert (snapshot / "factory-backup.service.active").read_text() == "failed\n"
+        run("rollback-backup-config.sh", env, str(snapshot))
+        print("PASS: full install resets a failed unit, installs the runtime, runs the backup and restore-check, then enables and starts the timer; its snapshot rolls back")
+
+        # Peer explicitly enabled: ssh and tailscale become required, then used.
+        fixture, artifact, env = make_fixture(Path(install_temp), "peer", snapshots=True)
+        (fixture / "etc/factory-backup/r2.conf").write_text("PEER_PUSH_ENABLED=1\n")
+        output = install(env, "--check-only", success=False)
+        assert "Missing command ssh; fix: sudo apt-get install -y sqlite3 zstd rsync python3 python3-venv openssh-client\n" in output, output
+        assert "Missing command tailscale" in output
+        fixture, artifact, env = make_fixture(Path(install_temp), "peer-tools", snapshots=True, peer_tools=True)
+        (fixture / "etc/factory-backup/r2.conf").write_text("PEER_PUSH_ENABLED=1\n")
+        output = install(env, "")
+        assert "peer=on (factory-console)" in output, output
+        assert "After=network-online.target tailscaled.service\n" in (fixture / "etc/systemd/system/factory-backup.service").read_text()
+        assert "factory-backup@factory-console test -x" in (fixture / "ssh.log").read_text()
+        assert (fixture / "var/lib/factory-backup/known_hosts").exists()
+        print("PASS: PEER_PUSH_ENABLED=1 requires ssh/tailscale, prepares known_hosts and the replica, orders after tailscaled and checks the peer")
+

@@ -328,6 +328,23 @@ DBS=("meter:$METER_DB")
             run(backup, disabled)
             assert "r2" not in status() and "peer" not in status()
             print("PASS: missing credential fails the run after local success; disabling removes the r2 and peer entries")
+            # The installer validates recipients without pyrage; it must agree with pyrage.
+            sys.path.insert(0, str(HERE))
+            import offsite as offsite_module
+            for index in range(50):
+                public = str(pyrage.x25519.Identity.generate().to_public())
+                assert offsite_module.valid_recipient(public), public
+                position = 4 + index % 58
+                changed = public[:position] + ("q" if public[position] != "q" else "p") + public[position + 1:]
+                assert not offsite_module.valid_recipient(changed), changed
+                try:
+                    pyrage.x25519.Recipient.from_str(changed)
+                except Exception:
+                    pass
+                else:
+                    raise AssertionError(f"pyrage accepted {changed}")
+            assert not offsite_module.valid_recipient(public + "\n" + public)
+
             print("Versions: " + ", ".join(f"{name}={importlib.metadata.version(name)}" for name in ("moto", "boto3", "pyrage")))
         finally:
             server.terminate()

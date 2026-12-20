@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional age-encrypted S3 snapshot transfer; restores only into private scratch.
+"""Age-encrypted S3 snapshot transfer; restores only into private scratch.
 
 Runtime dependencies: boto3==1.43.118, pyrage==1.4.0. Provision separately;
 the scheduled backup never installs dependencies or discovers AWS credentials.
@@ -42,10 +42,7 @@ def verify(path):
     print(f"{path.name}: OK", flush=True)
 
 
-def client(endpoint):
-    import boto3
-    from botocore.config import Config
-
+def check_endpoint(endpoint):
     url = urlsplit(endpoint)
     local = url.scheme == "http" and url.hostname in ("127.0.0.1", "::1")
     r2 = (url.scheme == "https" and
@@ -53,12 +50,83 @@ def client(endpoint):
                        url.hostname or ""))
     if not (local or r2) or url.username or url.password or url.query or url.fragment or url.path not in ("", "/"):
         raise ValueError("expected R2 HTTPS endpoint or loopback test endpoint")
-    credentials = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"]) / "factory-r2").read_text())
+
+
+def parse_credentials(text):
+    credentials = json.loads(text)
     access, secret = credentials["access_key_id"], credentials["secret_access_key"]
     session = credentials.get("session_token")
     if (not isinstance(access, str) or not access or not isinstance(secret, str) or not secret
             or (session is not None and (not isinstance(session, str) or not session))):
         raise ValueError("invalid S3 credentials")
+    return access, secret, session
+
+
+BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+
+def valid_recipient(text):
+    """True for exactly one age X25519 recipient: bech32 "age1...", 32-byte key, valid checksum."""
+    hrp, _, data = text.rpartition("1")
+    if hrp != "age" or len(data) != 58 or any(c not in BECH32 for c in data):
+        return False
+    check = 1
+    for value in [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp] + [BECH32.index(c) for c in data]:
+        top = check >> 25
+        check = (check & 0x1FFFFFF) << 5 ^ value
+        for bit, generator in enumerate((0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)):
+            check ^= generator if top >> bit & 1 else 0
+    # 52 data words carry 256 key bits; the 4 padding bits must be zero.
+    return check == 1 and BECH32.index(data[51]) & 0xF == 0
+
+
+def preflight(args):
+    """Read-only installer checks. Messages name paths and fixes, never values."""
+    problems = []
+    helpers = args.helpers
+    try:
+        check_endpoint(args.endpoint)
+    except ValueError:
+        problems.append(f"endpoint: R2_ENDPOINT={args.endpoint!r} is not https://<32-hex account id>.r2.cloudflarestorage.com;"
+                        " fix: correct or remove R2_ENDPOINT in /etc/factory-backup/r2.conf")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", args.bucket):
+        problems.append(f"bucket: R2_BUCKET={args.bucket!r} is not a valid bucket name;"
+                        " fix: correct or remove R2_BUCKET in /etc/factory-backup/r2.conf")
+    path = args.credential
+    install = f"sudo bash {helpers}/set-r2-credential.sh"
+    if not path.exists() and not path.is_symlink():
+        problems.append(f"credential: {path} is missing; fix: {install}")
+    elif path.is_symlink() or not path.is_file():
+        problems.append(f"credential: {path} must be a regular file, not a symlink; fix: {install} --replace")
+    else:
+        info = path.stat()
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            problems.append(f"credential: {path} must be owned by root with mode 0600;"
+                            f" fix: sudo chown root:root {path} && sudo chmod 0600 {path}")
+        try:
+            parse_credentials(path.read_text())
+        except Exception:
+            problems.append(f"credential: {path} is not JSON with non-empty access_key_id and"
+                            f" secret_access_key strings; fix: {install} --replace")
+    recipient = args.recipient
+    keys = f"sudo bash {helpers}/init-offsite-keys.sh"
+    if not recipient.is_file():
+        problems.append(f"recipient: {recipient} is missing; fix: {keys}")
+    elif not valid_recipient(recipient.read_text().strip()):
+        problems.append(f"recipient: {recipient} is not one age X25519 recipient (age1...);"
+                        f" fix: sudo mv {recipient} {recipient}.invalid && {keys}")
+    for problem in problems:
+        print(problem)
+    return 1 if problems else 0
+
+
+def client(endpoint):
+    import boto3
+    from botocore.config import Config
+
+    check_endpoint(endpoint)
+    access, secret, session = parse_credentials(
+        (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "factory-r2").read_text())
     return boto3.session.Session().client(
         "s3", endpoint_url=endpoint, region_name="auto",
         aws_access_key_id=access, aws_secret_access_key=secret, aws_session_token=session,
@@ -207,7 +275,13 @@ def main():
     drill = commands.add_parser("restore")
     drill.add_argument("--key", required=True)
     drill.add_argument("--identity", type=Path, required=True)
+    check = commands.add_parser("preflight")
+    check.add_argument("--credential", type=Path, required=True)
+    check.add_argument("--recipient", type=Path, required=True)
+    check.add_argument("--helpers", default=Path(__file__).resolve().parent)
     args = parser.parse_args()
+    if args.command == "preflight":
+        return preflight(args)
     try:
         (push if args.command == "push" else restore)(args)
     except Exception:
