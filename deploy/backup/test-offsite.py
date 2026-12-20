@@ -345,6 +345,45 @@ DBS=("meter:$METER_DB")
                     raise AssertionError(f"pyrage accepted {changed}")
             assert not offsite_module.valid_recipient(public + "\n" + public)
 
+            # init-offsite-keys.sh: writes only the public recipient where backups read it,
+            # keeps the identity root-only elsewhere, never prints it and never overwrites.
+            keys = root / "keys"
+            for path in ("etc", "root", "bin"):
+                (keys / path).mkdir(parents=True)
+            (keys / "offsite.py").write_bytes((HERE / "offsite.py").read_bytes())
+            (keys / "bin" / "install").write_text(
+                '#!/usr/bin/env bash\nargs=()\nwhile (($#)); do case $1 in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac; done\n'
+                'exec /usr/bin/install "${args[@]}"\n')
+            (keys / "bin" / "install").chmod(0o755)
+            helper = keys / "init-offsite-keys.sh"
+            helper.write_text((HERE / "init-offsite-keys.sh").read_text()
+                              .replace("/opt/factory-backup-r2/bin/python", sys.executable)
+                              .replace("/etc/", f"{keys}/etc/").replace("/root/", f"{keys}/root/")
+                              .replace('[[ $EUID -eq 0 ]]', '[[ $EUID -ne 0 ]]'))
+            keys_env = dict(base_env, PATH=f"{keys / 'bin'}:{base_env['PATH']}")
+            public_file = keys / "etc/factory-backup/age-recipient.txt"
+            secret_file = keys / "root/factory-backup-age-identity.txt"
+            output = run(["bash", str(helper)], keys_env)
+            assert "AGE-SECRET-KEY" not in output and "shred -u" in output, output
+            secret_key = next(line for line in secret_file.read_text().splitlines() if line.startswith("AGE-SECRET-KEY-"))
+            generated = pyrage.x25519.Identity.from_str(secret_key)
+            assert public_file.read_text() == f"{generated.to_public()}\n" and str(generated.to_public()) in output
+            assert public_file.stat().st_mode & 0o777 == 0o644 and secret_file.stat().st_mode & 0o777 == 0o600
+            message = pyrage.encrypt(b"round trip", [pyrage.x25519.Recipient.from_str(public_file.read_text().strip())])
+            assert pyrage.decrypt(message, [generated]) == b"round trip"
+            saved = (public_file.read_bytes(), secret_file.read_bytes())
+            output = run(["bash", str(helper)], keys_env)
+            assert "Recipient already present; nothing changed" in output and "still on this host" in output
+            assert (public_file.read_bytes(), secret_file.read_bytes()) == saved
+            # A run interrupted after the identity was written reuses it, not a new key.
+            public_file.unlink()
+            run(["bash", str(helper)], keys_env)
+            assert (public_file.read_bytes(), secret_file.read_bytes()) == saved
+            public_file.write_text("age1notarecipient\n")
+            assert "init-offsite-keys.sh" in run(["bash", str(helper)], keys_env, success=False)
+            assert public_file.read_text() == "age1notarecipient\n"
+            print("PASS: init-offsite-keys.sh writes a working 0644 recipient and 0600 identity, never prints or overwrites the identity, and reuses it after an interrupted run")
+
             print("Versions: " + ", ".join(f"{name}={importlib.metadata.version(name)}" for name in ("moto", "boto3", "pyrage")))
         finally:
             server.terminate()

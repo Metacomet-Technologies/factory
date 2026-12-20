@@ -991,3 +991,42 @@ chmod 0755 "$python"
         assert (fixture / "var/lib/factory-backup/known_hosts").exists()
         print("PASS: PEER_PUSH_ENABLED=1 requires ssh/tailscale, prepares known_hosts and the replica, orders after tailscaled and checks the peer")
 
+    # The credential helper reads hidden prompts from stdin and never overwrites.
+    with tempfile.TemporaryDirectory(prefix="backup-credential-") as credential_temp:
+        fixture = Path(credential_temp)
+        helper = fixture / "set-r2-credential.sh"
+        helper.write_text((HERE / "set-r2-credential.sh").read_text()
+                          .replace("/etc/credstore", str(fixture) + "/etc/credstore")
+                          .replace('[[ $EUID -eq 0 ]]', '[[ $EUID -ne 0 ]]'))
+        (fixture / "offsite.py").write_bytes((HERE / "offsite.py").read_bytes())
+        stubs = fixture / "bin"
+        stubs.mkdir()
+        (stubs / "chown").write_text("#!/bin/sh\nexit 0\n")
+        (stubs / "install").write_text('#!/usr/bin/env bash\nargs=()\nwhile (($#)); do case $1 in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac; done\nexec /usr/bin/install "${args[@]}"\n')
+        for stub in stubs.iterdir():
+            stub.chmod(0o755)
+        helper_env = dict(os.environ, PATH=f"{stubs}:{os.environ['PATH']}")
+        access, secret = "0123456789abcdef" * 2, "fedcba9876543210" * 4
+
+        def credential_helper(stdin, *args, success=True):
+            result = subprocess.run(["bash", str(helper), *args], input=stdin, env=helper_env,
+                                    capture_output=True, text=True, timeout=30)
+            output = result.stdout + result.stderr
+            assert (result.returncode == 0) == success, output
+            assert access not in output and secret not in output
+            return output
+
+        stored = fixture / "etc/credstore/factory-r2"
+        output = credential_helper(f"{access}\n{secret}\n")
+        assert "Warning" not in output, output
+        assert json.loads(stored.read_text()) == {"access_key_id": access, "secret_access_key": secret}
+        assert stored.stat().st_mode & 0o777 == 0o600 and stored.parent.stat().st_mode & 0o777 == 0o700
+        assert "already exists; nothing changed" in credential_helper("other\nvalues\n")
+        assert json.loads(stored.read_text())["access_key_id"] == access
+        assert "without spaces; nothing was written" in credential_helper("\n\n", "--replace", success=False)
+        assert json.loads(stored.read_text())["access_key_id"] == access
+        output = credential_helper(f"  {access}  \nnot-hex\n", "--replace")
+        assert "secret access keys are 64 lowercase hex" in output
+        assert json.loads(stored.read_text()) == {"access_key_id": access, "secret_access_key": "not-hex"}
+        assert sorted(p.name for p in stored.parent.iterdir()) == ["factory-r2"]
+    print("PASS: set-r2-credential.sh stores 0600 JSON from hidden stdin prompts, never echoes values, refuses empty input and overwrites only with --replace")
