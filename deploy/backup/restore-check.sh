@@ -19,7 +19,8 @@ check() {
     [[ -n "$latest" ]] || { printf 'No copy for %s\n' "$directory" >&2; return 1; }
     (cd "$directory" && sha256sum --strict -c "$latest.sha256")
     zstd -q -d "$directory/$latest" -o "$temp/copy.db" -f
-    python3 - "$temp/copy.db" "$name" <<'PY'
+    python3 - "$temp/copy.db" "$name" "$directory/media" <<'PY'
+import hashlib
 import pathlib
 import sqlite3
 import sys
@@ -33,6 +34,18 @@ with sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True) 
         quoted = '"' + name.replace('"', '""') + '"'
         count = db.execute(f"SELECT count(*) FROM {quoted}").fetchone()[0]
         print(f"  {name}: {count} rows")
+    # A media table (relay-pull) names files the mirror next to the snapshot must hold intact.
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='media'").fetchone():
+        mirror = pathlib.Path(sys.argv[3]).resolve()
+        rows = db.execute("SELECT path, size, sha256 FROM media").fetchall()
+        for path, size, sha256 in rows:
+            file = (mirror / path).resolve()
+            if not file.is_relative_to(mirror) or not file.is_file():
+                raise RuntimeError(f"{sys.argv[2]}: media file missing from mirror: {path}")
+            data = file.read_bytes()
+            if len(data) != size or hashlib.sha256(data).hexdigest() != sha256:
+                raise RuntimeError(f"{sys.argv[2]}: media file differs from its record: {path}")
+        print(f"  media mirror: {len(rows)} files match")
 PY
 }
 if [[ "$mode" != replica ]]; then

@@ -10,17 +10,26 @@ sidecar. Failed snapshots never become successful status entries. The databases 
 - factory-gpu: `meter`, `/srv/factory/meter/meter.db`; `requests`,
   `/var/lib/factory-api/requests.db`; `pricing`,
   `/var/lib/factory-api/pricing.db`; `ups-control`,
-  `/var/lib/factory-ups-control/audit.db`; and `atuin`,
-  `/var/lib/atuin/atuin.db`. Follow the [Atuin handoff](agent-host-handoff.md)
+  `/var/lib/factory-ups-control/audit.db`; `atuin`,
+  `/var/lib/atuin/atuin.db`; and `relay-pull`,
+  `/var/lib/factory-relay-pull/relay-pull.db`. Follow the [Atuin handoff](agent-host-handoff.md)
   before updating backup configuration. The Atuin DB must exist first.
-- factory-console: no originating DBs; receives all five GPU replicas.
+  [Install relay-pull](relay-pull.md) before reinstalling this backup
+  configuration: the installer refuses a missing relay-pull DB.
+- factory-console: no originating DBs; receives all six GPU replicas.
   Its retained API DBs and old snapshots are rollback data, never pushed/pruned
   by the receiver-only timer. Its local status becomes `{}`. GPU requests
-  replica pruning after successful pushes; all five verified current copies
+  replica pruning after successful pushes; all six verified current copies
   are required before retention can delete anything.
 
 Snapshots are `/var/backups/factory-db/<host>/<db>/<UTC-timestamp>.db.zst` with
-adjacent `.sha256` files. Local snapshots are root-owned and read-only to the
+adjacent `.sha256` files. relay-pull's media directory,
+`/var/lib/factory-relay-pull/media`, is mirrored after its DB snapshot into
+`<host>/relay-pull/media/` (`MEDIA_DIRS` in `nodes.conf`) with `rsync -rt` and
+**no `--delete`**, skipping symlinks and in-progress `*.partial` downloads. The
+daemon writes each file before its DB records it, so the mirror holds every
+file the snapshot names. The peer push carries it to the replica; retention
+prunes only `.db.zst` copies, and the off-site R2 prototype does not upload media. Local snapshots are root-owned and read-only to the
 `factory-backup` group. Only the dedicated, password-locked system user
 `factory-backup` runs network operations: `rsync -a --partial -e ssh` over
 Tailscale SSH, **never
@@ -161,7 +170,9 @@ is changed. A failed completion leaves the timer disabled; rerun to finish.
 `restore-check.sh [local|replica|all]` (default `all`) verifies the checksum of
 the newest copy of every selected DB, decompresses only into a temporary
 directory, checks integrity, and prints row counts for every table (including
-quoted table names). Missing/corrupt copies fail; it **never replaces live DBs**.
+quoted table names). When a copy has a `media` table (relay-pull), every recorded
+file must be in the adjacent `media/` mirror with its recorded size and SHA-256.
+Missing/corrupt copies fail; it **never replaces live DBs**.
 Use `local` during first-node bootstrap before incoming replicas exist.
 
 Manual restoration is an explicit administrator action. Choose a verified copy
