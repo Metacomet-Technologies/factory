@@ -49,6 +49,8 @@ SYSTEM = [
     ("sqlite3", "sqlite3"),
     ("zstd", "zstd"),
     ("rsync", "rsync"),
+    ("ripgrep", "rg"),
+    ("systemd", "systemd-analyze"),
     ("xz-utils", "xz"),
 ]
 

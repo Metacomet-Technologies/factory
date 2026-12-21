@@ -1,35 +1,36 @@
-# Agent sudo rule
+# GPU agent administration
 
-`factory-autodeploy.timer` (`deploy/autodeploy.sh`, installed with
-`deploy/install-autodeploy.sh`) runs this command as `agent` for each green
-main. Agents and Devon can also run it by hand on factory-gpu:
+Devon grants `agent ALL=(ALL) NOPASSWD: ALL` on **factory-gpu only** with
+`deploy/install-agent-sudo.sh`. It snapshots the previous rule and groups,
+validates the candidate and global sudo configuration with `visudo -c`, grants
+`adm` and `systemd-journal`, and checks sudo as agent. Its printed
+`rollback-agent-sudo.sh SNAPSHOT` command restores the prior state. Reconnect
+agent sessions to pick up group membership. Nothing grants root on factory-console.
 
-```sh
-sudo factory-deploy meter factory-api kiosk   # any subset, in that order
+The legacy `factory-agent-deploy` rule may remain; the new admin rule supersedes
+it on the GPU. Full sudo is an explicit trust decision, not permission for an
+agent to run arbitrary production operations without the task's authorization.
+
+## One-time bootstrap
+
+Run this single line **on factory-gpu as Devon**, including from Blink after
+`ssh gpu`. It refuses a dirty checkout, fast-forwards main, installs the admin
+rule and self-updating deploy launcher, and restarts the 30-second timer. It
+does not bootstrap relay credentials or other components. Existing systemd
+drop-ins must be reviewed first if the timer installer refuses them.
+
+```sh copy Copy GPU Bootstrap
+sudo -u agent bash -lc 'set -e; cd /home/agent/work/factory; test "$(git branch --show-current)" = main; test -z "$(git status --porcelain)"; git fetch origin main; git merge --ff-only origin/main' && sudo bash /home/agent/work/factory/deploy/install-agent-sudo.sh && sudo install -o root -g root -m 0755 /home/agent/work/factory/deploy/deploy.sh /usr/local/sbin/factory-deploy && sudo bash /home/agent/work/factory/deploy/install-autodeploy.sh
 ```
 
-`deploy/deploy.sh` fast-forwards `/home/agent/work/factory` to `origin/main`,
-builds as `agent`, runs each component's installer, requires three health probes
-20 s apart at the new SHA, and rolls back to the installer's snapshot otherwise.
-The kiosk must also render: `kiosk/scripts/render-check.ts` opens every page in
-headless Chromium as `agent` and fails on an uncaught error or an empty page, so a
-bundle that serves `version.json` but crashes on load rolls back. The deploy
-installs the Chromium matching the locked `@playwright/test` before building.
-Meter installs with `--no-db-change`; a meter DB migration stays a manual
-`sudo bash deploy/install-meter.sh <binary>` by Devon.
+The launcher now refreshes itself atomically from the selected main commit on
+every deployment. Its worker also updates the autodeploy units when changed;
+future launcher/timer edits need no repeated bootstrap. It builds as `agent`,
+installs as root, probes three times, and restores the installer's snapshot on
+failure. `--now` reduces probe spacing from 20 seconds to 1 second; no checks
+are skipped. The kiosk must still render every page in headless Chromium.
+Meter's `--no-db-change` remains mandatory for automatic deployments.
 
-The installers run as root from the agent-writable checkout, so this rule gives
-`agent` root on factory-gpu. That is the accepted trade for main-based
-development. factory-console has no entries. Every other installer (backup,
-alerts, usage, devices, ups, pricing, reboot) stays a manual `sudo bash deploy/...`.
-
-One-time install, and again whenever `deploy/deploy.sh` changes (from the Mac):
-
-```sh
-gpu-ssh 'set -e; repo=/home/agent/work/factory; sudo -u agent git -C $repo fetch -q origin main
-  sudo -u agent git -C $repo show origin/main:deploy/deploy.sh > /tmp/factory-deploy
-  sudo -u agent git -C $repo show origin/main:deploy/sudoers/factory-agent-deploy > /tmp/factory-agent-deploy
-  sudo install -o root -g root -m 0755 /tmp/factory-deploy /usr/local/sbin/factory-deploy
-  sudo install -o root -g root -m 0440 /tmp/factory-agent-deploy /etc/sudoers.d/factory-agent-deploy
-  sudo visudo -cf /etc/sudoers.d/factory-agent-deploy; rm /tmp/factory-deploy /tmp/factory-agent-deploy'
-```
+See [the playbook](../../docs/PLAYBOOK.md#6-deploy-flow) for the inventory,
+console boundary and config-only deployment behavior. The timer reads green
+`ci-ok` from GitHub; it never deploys an untested tip.

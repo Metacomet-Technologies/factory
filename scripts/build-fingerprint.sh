@@ -11,28 +11,43 @@ import subprocess
 import sys
 
 root = Path(sys.argv[1]).resolve()
-if len(sys.argv) != 3 or sys.argv[2] not in ("meter", "factory-api", "kiosk"):
-    sys.exit("Usage: scripts/build-fingerprint.sh <meter|factory-api|kiosk>")
+manifest = {}
+for line in (root / "deploy/components.conf").read_text().splitlines():
+    if line and not line.startswith("#"):
+        name, host, kind, unit, health, inputs = line.split("|")
+        manifest[name] = (kind, inputs.split())
+if len(sys.argv) != 3 or sys.argv[2] not in manifest:
+    sys.exit("Usage: scripts/build-fingerprint.sh <component from deploy/components.conf>")
 component = sys.argv[2]
+kind, inputs = manifest[component]
 
 def run(*args):
     return subprocess.check_output(args, cwd=root)
 
-files = {"VERSION", "scripts/build-fingerprint.sh"}
-directories = {component}
+files = {"VERSION", "scripts/build-fingerprint.sh", "deploy/components.conf",
+         "deploy/deploy.sh", "deploy/deploy-components.sh", "deploy/autodeploy.sh", "deploy/update-config.py",
+         "deploy/factory-autodeploy.service", "deploy/factory-autodeploy.timer"}
+directories = {component} if kind != "config" else set()
+for name in inputs:
+    if (root / name).is_dir():
+        directories.add(name)
+    else:
+        files.add(name)
 tree = b""
 if component == "factory-api":
     files.add("meter/openapi.json")
 if component == "kiosk":
     # The Bun lockfile (bun.lock) is tracked inside kiosk/.
     files.add("factory-api/openapi.json")
-else:
+elif kind == "rust":
     # No workspace Cargo.toml: unrelated members or workspace dependencies must
     # not stale this crate. Its path closure and locked tree below cover it.
     metadata = json.loads(run("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"))
     packages = {p["name"]: p for p in metadata["packages"]}
-    pending = [component]
-    directories = set()
+    package_name = next(p["name"] for p in metadata["packages"]
+                        if Path(p["manifest_path"]).parent == root / component)
+    pending = [package_name]
+    directories.discard(component)
     while pending:
         package = packages[pending.pop()]
         directory = str(Path(package["manifest_path"]).parent.relative_to(root))
@@ -42,7 +57,7 @@ else:
         pending.extend(d["name"] for d in package["dependencies"]
                        if d.get("path") and d["kind"] != "dev")
     # Target selection and duplicate elision must not depend on the build host.
-    tree = run("cargo", "tree", "-p", component, "--locked", "-e", "normal,build",
+    tree = run("cargo", "tree", "-p", package_name, "--locked", "-e", "normal,build",
                "--target", "all", "--no-dedupe")
     tree = tree.replace(str(root).encode(), b".")
 

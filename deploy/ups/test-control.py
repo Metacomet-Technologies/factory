@@ -56,16 +56,16 @@ elif name == 'systemctl':
     elif op == 'daemon-reload':
         for unit in list(state):
             if not (root / 'etc/systemd/system' / unit).exists(): del state[unit]
-    elif op in ('enable', 'disable', 'start', 'stop'):
+    elif op in ('enable', 'disable', 'start', 'stop', 'restart'):
         now = '--now' in args
         for unit in [a for a in args if a != '--now']:
             entry = state.setdefault(unit, ['disabled', 'inactive'])
             if op in ('enable', 'disable'): entry[0] = 'enabled' if op == 'enable' else 'disabled'
-            if op in ('start', 'stop') or now: entry[1] = 'active' if op in ('start', 'enable') else 'inactive'
+            if op in ('start', 'stop', 'restart') or now: entry[1] = 'active' if op in ('start', 'restart', 'enable') else 'inactive'
             if unit == 'factory-ups-selftest.service' and op == 'start': raise AssertionError('Installer ran scheduled test!')
-            if unit == 'factory-ups-control.service' and (op == 'start' or op == 'enable' and now):
+            if unit == 'factory-ups-control.service' and (op in ('start', 'restart') or op == 'enable' and now):
                 db = root / 'var/lib/factory-ups-control/audit.db'
-                if db.exists() and op == 'enable':
+                if db.exists() and op in ('enable', 'restart'):
                     assert list((root / 'var/backups').glob('ups-control.*/audit.db')), 'Startup before backup'
                 elif not db.exists():
                     with sqlite3.connect(db) as conn: conn.execute('CREATE TABLE events(id INTEGER)')

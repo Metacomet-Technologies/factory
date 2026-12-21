@@ -78,6 +78,14 @@ fn fingerprints_are_stable_relocatable_and_component_scoped() {
     assert_eq!(baseline[2], after[2]);
     assert_eq!(baseline, fingerprints(relocated.path()));
 
+    let deployer = relocated.path().join("deploy/autodeploy.sh");
+    let mut changed = fs::read(&deployer).unwrap();
+    changed.extend_from_slice(b"\n# deployer-only update must reach the host\n");
+    fs::write(deployer, changed).unwrap();
+    for (before, after) in baseline.iter().zip(fingerprints(relocated.path())) {
+        assert_ne!(before, &after, "deployer changes must trigger an update");
+    }
+
     let meter = root.join("meter/src/lib.rs");
     let original = fs::read(&meter).unwrap();
     let mut changed = original.clone();

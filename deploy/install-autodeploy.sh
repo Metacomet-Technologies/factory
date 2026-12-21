@@ -2,7 +2,7 @@
 # Install factory-autodeploy.timer on factory-gpu (Devon, once):
 #   gpu-ssh 'sudo bash /home/agent/work/factory/deploy/install-autodeploy.sh'
 # The timer runs deploy/autodeploy.sh from the main checkout as agent, so later
-# changes to the script ship with main; only unit changes need a rerun.
+# changes to the script and units ship with main through factory-deploy.
 set -Eeuo pipefail
 umask 0022
 units=(factory-autodeploy.service factory-autodeploy.timer)
@@ -19,11 +19,11 @@ trap 'printf "ERROR: autodeploy install failed at line %s; snapshot: %s\n" "$LIN
 [[ $root == /home/agent/work/factory ]] || fail 'Install only from the /home/agent/work/factory checkout.'
 [[ $(getent passwd agent | cut -d: -f6) == /home/agent ]] || fail 'Require agent with home /home/agent.'
 [[ -x /usr/local/sbin/factory-deploy ]] || fail 'Install factory-deploy first (deploy/sudoers/README.md).'
-sudo -l -U agent | grep -q '/usr/local/sbin/factory-deploy' || fail 'agent lacks the factory-deploy sudo rule.'
+runuser -u agent -- sudo -n true || fail 'Install deploy/install-agent-sudo.sh first.'
 for file in deploy/autodeploy.sh "${units[@]/#/deploy/}"; do
     [[ -f $root/$file && ! -L $root/$file ]] || fail "Missing or symlinked: $file"
 done
-sudo -u agent -H gh auth status >/dev/null 2>&1 || fail 'gh is not signed in for agent.'
+sudo -u agent -H gh api repos/Metacomet-Technologies/factory --silent || fail 'agent cannot read the GitHub repository.'
 sudo -u agent -H git -C "$root" ls-remote --exit-code origin refs/heads/main >/dev/null || fail 'agent cannot reach origin.'
 for unit in "${units[@]}"; do
     [[ -z $(systemctl show "$unit" --property=DropInPaths --value) ]] || fail "Review/remove $unit drop-ins first."
@@ -42,8 +42,9 @@ for unit in "${units[@]}"; do
     install -o root -g root -m 0644 "$root/deploy/$unit" "/etc/systemd/system/$unit"
 done
 systemctl daemon-reload
-systemctl enable --now factory-autodeploy.timer
+systemctl enable factory-autodeploy.timer
+systemctl restart factory-autodeploy.timer
 systemctl is-active --quiet factory-autodeploy.timer
 systemctl is-enabled --quiet factory-autodeploy.timer
-printf '%s\n' 'factory-autodeploy.timer enabled; first check in 1 minute.' \
+printf '%s\n' 'factory-autodeploy.timer enabled; checks every 30 seconds.' \
     'Watch: journalctl -u factory-autodeploy -f   Status: cat /var/lib/factory-autodeploy/status.json'

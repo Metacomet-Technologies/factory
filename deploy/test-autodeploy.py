@@ -35,6 +35,8 @@ FAKE_SUDO = """#!/usr/bin/env bash
 # to SHA and makes each component report its fingerprint at SHA.
 [[ $1 == -n ]] && shift
 shift  # the factory-deploy path
+[[ $1 == --now ]] || { echo "ERROR: missing --now" >&2; exit 1; }
+shift
 [[ $1 == --at ]] || { echo "ERROR: missing --at" >&2; exit 1; }
 sha=$2; shift 2
 echo "$*" >> "$FAKE/deploys"
@@ -46,6 +48,14 @@ for c in "$@"; do git -C "$FACTORY_CHECKOUT" show "$sha:fp/$c" > "$FAKE/running/
 FINGERPRINT = """#!/usr/bin/env bash
 cat "$(dirname "$0")/fp/$1"
 """
+FAKE_SYSTEMCTL = """#!/usr/bin/env bash
+if [[ $* == *LoadState* ]]; then
+    [[ ! -f $FAKE/missing-$2 ]] || { echo not-found; exit; }
+    echo loaded
+elif [[ $* == *DropInPaths* ]]; then
+    echo /etc/systemd/system/factory-api.service.d/50-factory-alerts.conf
+fi
+"""
 
 
 class AutodeployTest(unittest.TestCase):
@@ -56,7 +66,7 @@ class AutodeployTest(unittest.TestCase):
         for d in ("bin", "ci", "running"):
             (self.fake / d).mkdir(parents=True)
         self.state.mkdir()
-        for name, text in (("gh", FAKE_GH), ("curl", FAKE_CURL), ("sudo", FAKE_SUDO)):
+        for name, text in (("gh", FAKE_GH), ("curl", FAKE_CURL), ("sudo", FAKE_SUDO), ("systemctl", FAKE_SYSTEMCTL)):
             (self.fake / "bin" / name).write_text(text)
             (self.fake / "bin" / name).chmod(0o755)
         self.origin, self.work = t / "origin.git", t / "work"
@@ -66,11 +76,17 @@ class AutodeployTest(unittest.TestCase):
         (self.work / "fingerprint.sh").write_text(FINGERPRINT)
         (self.work / "fingerprint.sh").chmod(0o755)
         (self.work / "fp").mkdir()
+        (self.work / "deploy").mkdir()
+        # The fixture's initial inventory is the original three components.
+        self.manifest = self.work / "deploy/components.conf"
+        self.manifest.write_text("\n".join(line for line in (here / "components.conf").read_text().splitlines()
+                                           if line.split("|")[0] in COMPONENTS) + "\n")
         self.env = {**os.environ, "PATH": f"{self.fake / 'bin'}:{os.environ['PATH']}",
                     "FAKE": str(self.fake), "STATE_DIRECTORY": str(self.state),
                     "FACTORY_CHECKOUT": str(self.checkout),
                     "FACTORY_DEPLOY_LOCK": str(t / "deploy.lock"),
                     "FACTORY_FINGERPRINT": "fingerprint.sh",
+                    "FACTORY_DEPLOY_RECEIPTS": str(t / "receipts"),
                     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
                     "GIT_COMMITTER_EMAIL": "t@t"}
         self.first = self.push(meter="m1", **{"factory-api": "a1"}, kiosk="k1")
@@ -174,6 +190,19 @@ class AutodeployTest(unittest.TestCase):
         self.push(ci="success")
         self.run_deployer()
         self.assertEqual(self.deploys(), ["meter"])
+
+    def test_wider_inventory_updates_gpu_only_and_skips_unbootstrapped_services(self):
+        self.manifest.write_text((here / "components.conf").read_text())
+        receipts = pathlib.Path(self.env["FACTORY_DEPLOY_RECEIPTS"])
+        receipts.mkdir()
+        # The new components use successful-deploy receipts, not invented HTTP APIs.
+        for c in ("relay-pull", "ups-control", "backup", "alerts", "reboot"):
+            (receipts / f"{c}.fingerprint").write_text("old")
+        (self.fake / "missing-factory-reboot.timer").touch()
+        self.push(ci="success", **{c: "new" for c in
+                  ("relay-pull", "ups-control", "devices-agent", "backup", "alerts", "reboot")})
+        self.run_deployer()
+        self.assertEqual(self.deploys(), ["relay-pull ups-control backup alerts"])
 
 
 if __name__ == "__main__":

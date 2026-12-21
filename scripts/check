@@ -23,7 +23,7 @@ while (($#)); do
         --list) list=1 ;;
         --fast) fast=1 ;;
         -h|--help) usage ;;
-        rust|kiosk|journeys|devices|usage|shell|deploy|env|client) groups+=("$1") ;;
+        rust|kiosk|journeys|devices|usage|shell|deploy|env|client|compat|units) groups+=("$1") ;;
         *) usage ;;
     esac
     shift
@@ -41,10 +41,12 @@ if ((${#groups[@]} == 0)); then
     touched '^(kiosk/|factory-api/openapi\.json$)' && groups+=(kiosk)
     touched '^(kiosk/|\.cursor/skills/verify-kiosk/)' && groups+=(journeys devices)
     touched '^scripts/usage/' && groups+=(usage)
-    touched '\.sh$|^scripts/(check|sandbox)$|^\.githooks/|^client/factory\.(zsh|env)$' && groups+=(shell)
+    touched '\.sh$|^scripts/(check|sandbox|factory-ctl)$|^\.githooks/|^client/factory\.(zsh|env)$' && groups+=(shell)
     touched '^deploy/' && groups+=(deploy)
     touched '^scripts/env/' && groups+=(env)
     touched '^client/' && groups+=(client)
+    touched "$rust_paths|^scripts/(check-compat.py|check-all.sh)$" && groups+=(compat)
+    touched '^deploy/|^scripts/check-units.py$' && groups+=(units)
 fi
 if ((list)); then printf '%s\n' "${groups[@]}"; exit 0; fi
 if ((${#groups[@]} == 0)); then echo 'scripts/check: nothing to check'; exit 0; fi
@@ -77,15 +79,14 @@ preview_checks() {
 }
 
 # Python tests under deploy/. Locally, only the directories the change touches;
-# with --all, every one. CI-only tests live in .github/workflows/ci.yml:
-# test-offsite.py (loopback moto) and test-agent-host-config.py (namespaces).
+# with --all, every one. test-offsite.py needs loopback moto (CI installs it).
 deploy_tests() {
     local test dir
     for test in $(files 'deploy/test*.py' 'deploy/*/test*.py'); do
         dir=$(dirname "$test")
         ((all)) || touched "^${dir}/[^/]+$" || continue
         case $test in
-            deploy/backup/test-offsite.py|deploy/test-agent-host-config.py) continue ;;
+            deploy/backup/test-offsite.py) continue ;;
             deploy/backup/test-offsite-runtime.py)
                 python3 -c 'import ensurepip' 2>/dev/null || { echo "skip $test: python3-venv missing (CI runs it)"; continue; } ;;
         esac
@@ -98,6 +99,7 @@ for group in "${groups[@]}"; do
     case $group in
         rust)
             step cargo fmt --check
+            step cargo check --workspace --all-targets --locked
             step cargo clippy --all-targets --locked -- -D warnings
             ((fast)) && continue
             if command -v cargo-nextest >/dev/null; then
@@ -130,7 +132,7 @@ for group in "${groups[@]}"; do
             ((fast)) && continue
             step node --test scripts/usage ;;
         shell)
-            mapfile -t scripts < <(files 'deploy/*.sh' 'scripts/*.sh' scripts/check scripts/sandbox 'scripts/sandbox-shims/*' .githooks/pre-push | grep -v '\.py$')
+            mapfile -t scripts < <(files 'deploy/*.sh' 'scripts/*.sh' scripts/check scripts/sandbox scripts/factory-ctl 'scripts/sandbox-shims/*' .githooks/pre-push | grep -v '\.py$')
             for script in "${scripts[@]}"; do bash -n "$script"; done
             step shellcheck -x "${scripts[@]}"
             step shellcheck -s bash -x client/factory.zsh
@@ -148,6 +150,12 @@ for group in "${groups[@]}"; do
             ((fast)) && continue
             step python3 -B scripts/env/test_check.py
             step python3 -B scripts/env/test_setup.py ;;
+        compat)
+            step python3 -B scripts/check-compat.py
+            ((fast)) && continue
+            step python3 -B scripts/test-check-compat.py ;;
+        units)
+            step python3 -B scripts/check-units.py ;;
         client)
             if command -v zsh >/dev/null; then step zsh -n client/factory.zsh; fi
             ((fast)) && continue

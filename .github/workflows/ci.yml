@@ -62,7 +62,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y sqlite3
-      - run: scripts/check --all rust
+      - run: scripts/check-all.sh rust
 
   kiosk:
     name: kiosk
@@ -85,7 +85,7 @@ jobs:
         run: |
           vp install --frozen-lockfile
           echo "$GITHUB_WORKSPACE/kiosk/node_modules/.bin" >> "$GITHUB_PATH"
-      - run: scripts/check --all kiosk
+      - run: scripts/check-all.sh kiosk
         working-directory: .
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -94,7 +94,7 @@ jobs:
       - name: Install Playwright Chromium for the UI journeys
         run: vp exec playwright install --with-deps --only-shell chromium
       - name: Drive every verify-kiosk journey against the mock API
-        run: scripts/check --all journeys
+        run: scripts/check-all.sh journeys
         working-directory: .
         env:
           VERIFY_ROOT: ${{ runner.temp }}/kiosk-verify
@@ -135,7 +135,7 @@ jobs:
       - name: Install Playwright Chromium for the device matrix
         run: vp exec playwright install --with-deps --only-shell chromium
       - name: Check every page on phone, tablet and desktop viewports
-        run: scripts/check --all devices
+        run: scripts/check-all.sh devices
         working-directory: .
         env:
           VERIFY_ROOT: ${{ runner.temp }}/kiosk-verify
@@ -156,20 +156,23 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
+          fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
       - name: Install script check dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y shellcheck sqlite3 zstd rsync python3-venv
-      - run: scripts/check --all usage shell deploy env
+          sudo apt-get install --no-install-recommends -y shellcheck sqlite3 zstd rsync python3-venv systemd
+      - run: scripts/check-all.sh usage shell deploy env compat units
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Test encrypted off-site backups against loopback moto
         run: uvx --from 'moto[server]==5.2.4' --with 'pyrage==1.4.0' --with 'boto3==1.43.118' python -B deploy/backup/test-offsite.py
 
   client:
     name: client
+    # Advisory only: Linux deployment must not wait for a macOS runner.
+    continue-on-error: true
     timeout-minutes: 5
     runs-on: macos-15
     steps:
@@ -216,11 +219,11 @@ jobs:
         if: always()
         run: scripts/sandbox down
 
-  # The one check the auto-deployer reads: green only when every job above is.
+  # Linux deployment gate; macOS client remains advisory and independent.
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [rust, kiosk, devices, scripts, client, sandbox]
+    needs: [rust, kiosk, devices, scripts, sandbox]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:

@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Works on a factory node or over SSH from Linux/macOS/Blink. No host installs.
+set -euo pipefail
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+host=factory-gpu
+if [[ ${1:-} == --host ]]; then host=${2:-}; shift 2; fi
+case $host in gpu) host=factory-gpu ;; console) host=factory-console ;; factory-gpu|factory-console) ;; *) echo 'Expected --host gpu|console' >&2; exit 2 ;; esac
+usage() { echo 'Usage: factory-ctl [--host gpu|console] status | logs [COMPONENT] | deploy [--now] COMPONENT... | ssh [COMMAND...]' >&2; exit 2; }
+(($#)) || usage
+action=$1; shift
+remote() {
+    if [[ $(hostname -s) == "$host" ]]; then "$@"; else
+        local command
+        printf -v command '%q ' "$@"
+        ssh -n -o BatchMode=yes -o ConnectTimeout=10 "${FACTORY_USER:-agent}@$host" "$command"
+    fi
+}
+unit_for() {
+    local name node _kind unit _url _inputs
+    while IFS='|' read -r name node _kind unit _url _inputs; do
+        if [[ $name == "$1" && $node == "$host" ]]; then echo "$unit"; return; fi
+    done < "$root/deploy/components.conf"
+    echo "Unknown component for $host: $1" >&2; return 2
+}
+case $action in
+    status)
+        (($# == 0)) || usage
+        status_units=()
+        while IFS='|' read -r _name node _kind unit _url _inputs; do
+            [[ $node != "$host" ]] || status_units+=("$unit")
+        done < "$root/deploy/components.conf"
+        if [[ $host == factory-gpu ]]; then status_units+=(factory-autodeploy.timer); fi
+        remote systemctl --no-pager --full status "${status_units[@]}" || true
+        remote systemctl --no-pager --failed
+        if [[ $host == factory-gpu ]]; then remote cat /var/lib/factory-autodeploy/status.json; fi ;;
+    logs)
+        (($# <= 1)) || usage
+        unit=factory-autodeploy.service
+        if (($#)); then unit=$(unit_for "$1"); fi
+        remote journalctl --no-pager -u "$unit" -n 100 ;;
+    deploy)
+        (($#)) || usage
+        [[ $host == factory-gpu ]] || { echo 'Console deploys are human-gated; no remote action taken.' >&2; exit 2; }
+        for component in "$@"; do
+            [[ $component == --now ]] || unit_for "$component" >/dev/null
+        done
+        remote sudo -n /usr/local/sbin/factory-deploy "$@" ;;
+    ssh) exec ssh -t -o ConnectTimeout=10 "${FACTORY_USER:-agent}@$host" "$@" ;;
+    *) usage ;;
+esac

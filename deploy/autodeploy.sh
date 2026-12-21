@@ -3,9 +3,9 @@
 # Picks the newest commit on origin/main whose ci-ok check passed (main's tip is
 # often still in CI when pushes are frequent), back to the commit the checkout
 # was last deployed at. It deploys every component whose build inputs differ
-# from what is running: each one's health reports inputs_fingerprint, compared
-# with scripts/build-fingerprint.sh at that commit. Deploying goes through the
-# one agent sudo rule, factory-deploy --at <commit>, which builds exactly that
+# from the successful-deploy receipt (or HTTP fingerprint before bootstrap),
+# compared with scripts/build-fingerprint.sh at that commit. Deploying goes
+# through factory-deploy --now --at <commit>, which builds exactly that
 # commit, installs, probes health and rolls back. A failed commit is never
 # retried; a newer green one is. The status file feeds the deploy:* alerts.
 set -Eeuo pipefail
@@ -15,6 +15,7 @@ repo=${FACTORY_REPO:-Metacomet-Technologies/factory}
 deploy=${FACTORY_DEPLOY:-/usr/local/sbin/factory-deploy}
 lock=${FACTORY_DEPLOY_LOCK:-/run/factory-deploy.lock}
 fingerprint=${FACTORY_FINGERPRINT:-scripts/build-fingerprint.sh}
+receipts=${FACTORY_DEPLOY_RECEIPTS:-/var/lib/factory-deploy}
 failure=$state/failure.json
 
 # Writes status.json atomically: when main was last checked, its CI result and
@@ -39,13 +40,15 @@ PY
 }
 
 running_fingerprint() {
-    local url
-    case $1 in
-        meter) url=http://127.0.0.1:11434/meter/health ;;
-        factory-api) url=http://127.0.0.1:8080/v1/health ;;
-        kiosk) url=http://127.0.0.1:8080/version.json ;;
-    esac
-    curl -fsS -m 5 "$url" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("inputs_fingerprint") or "")' 2>/dev/null || true
+    local component=$1 unit=$2 url=$3
+    systemctl is-active --quiet "$unit" || return 0
+    # New services/config bundles have no HTTP fingerprint. A receipt is only
+    # published after installation and all three health probes succeed.
+    if [[ -f $receipts/$component.fingerprint ]]; then
+        cat "$receipts/$component.fingerprint"
+    elif [[ $url != - ]]; then
+        curl -fsS -m 5 "$url" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("inputs_fingerprint") or "")' 2>/dev/null || true
+    fi
 }
 
 ci_of() {
@@ -79,15 +82,33 @@ fi
 tree=$(mktemp -d)
 trap 'git worktree remove --force "$tree/tree" >/dev/null 2>&1 || true; rm -rf "$tree"' EXIT
 git worktree add --quiet --detach "$tree/tree" "$sha"
+if [[ ! -f $tree/tree/deploy/components.conf ]]; then
+    write_status "$head" "$ci"
+    echo "$sha predates the component manifest; waiting for a newer green commit"
+    exit 0
+fi
 components=()
-for component in meter factory-api kiosk; do
+while IFS='|' read -r component host _kind unit url _; do
+    [[ -n $component && $component != \#* ]] || continue
+    if [[ $host != factory-gpu ]]; then
+        echo "$component: $host is human-gated; no remote deployment"
+        continue
+    fi
+    if [[ $(systemctl show "$unit" -p LoadState --value) != loaded ]]; then
+        echo "$component: not bootstrapped; Devon must install it first"
+        continue
+    fi
+    if [[ $component == alerts && $(systemctl show factory-api.service -p DropInPaths --value) != *50-factory-alerts.conf* ]]; then
+        echo 'alerts: not bootstrapped; Devon must install the credential/drop-in first'
+        continue
+    fi
     want=$("$tree/tree/$fingerprint" "$component")
-    have=$(running_fingerprint "$component")
+    have=$(running_fingerprint "$component" "$unit" "$url")
     if [[ $want != "$have" ]]; then
         components+=("$component")
         echo "$component: running ${have:-unknown}, main $want"
     fi
-done
+done < "$tree/tree/deploy/components.conf"
 
 if ((${#components[@]} == 0)); then
     rm -f "$failure"
@@ -109,7 +130,7 @@ fi
 
 log=$tree/deploy.log
 echo "Deploying ${components[*]} at $sha"
-if sudo -n "$deploy" --at "$sha" "${components[@]}" 2>&1 | tee "$log"; then
+if sudo -n "$deploy" --now --at "$sha" "${components[@]}" 2>&1 | tee "$log"; then
     rm -f "$failure"
 else
     detail=$(grep -E '^ERROR: ' "$log" | tail -1 | cut -c8-200 || true)

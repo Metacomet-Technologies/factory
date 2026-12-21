@@ -6,6 +6,7 @@ binary is tested separately; the installer fixture uses a local archive.
 """
 
 from pathlib import Path
+import os
 import shutil
 import subprocess
 import tarfile
@@ -109,6 +110,120 @@ exit 97''')
             shutil.rmtree(self.root / "var/backups/factory-agent-env")
         self.assertTrue(all(line == "daemon-reload" or "LoadState" in line
                             for line in (self.root / "var/calls").read_text().splitlines()))
+
+    def test_gpu_admin_rule_validates_with_real_visudo_and_rollback_restores_groups(self):
+        if not Path("/usr/sbin/visudo").is_file():
+            self.skipTest("visudo is required")
+        (self.root / "etc/sudoers.d").mkdir()
+        (self.root / "etc/sudoers").write_text("root ALL=(ALL) ALL\n@includedir /etc/sudoers.d\n")
+        (self.root / "etc/sudoers").chmod(0o440)
+        (self.root / "var/groups").write_text("agent existing\n")
+        self.shim("getent", 'echo "fixture entry"')
+        self.shim("id", '''case $1 in
+  -nG) cat /var/groups ;;
+  -gn) echo agent ;;
+  *) exit 98 ;;
+esac''')
+        self.shim("usermod", '''case $1 in
+  -aG) echo 'agent existing adm systemd-journal' > /var/groups ;;
+  -G) printf 'agent %s\\n' "${2//,/ }" > /var/groups ;;
+  *) exit 98 ;;
+esac''')
+        # User switching is outside the namespace's single-UID mapping. The real
+        # visudo parser validates the grant; this shim checks its installed text.
+        self.shim("runuser", "grep -Fx 'agent ALL=(ALL) NOPASSWD: ALL' /etc/sudoers.d/factory-agent-admin >/dev/null")
+        result = self.run_script("install-agent-sudo.sh", TEST_HOST="factory-console")
+        self.assertNotEqual(result.returncode, 0)
+        rule = self.root / "etc/sudoers.d/factory-agent-admin"
+        self.assertFalse(rule.exists(), "console refusal must precede any grant")
+        self.success("install-agent-sudo.sh")
+        initial = next((self.root / "var/backups/factory-agent-sudo").iterdir())
+        self.assertEqual(rule.read_text(), "agent ALL=(ALL) NOPASSWD: ALL\n")
+        self.assertEqual(rule.stat().st_mode & 0o777, 0o440)
+        self.assertEqual((self.root / "var/groups").read_text(), "agent existing adm systemd-journal\n")
+        self.success("install-agent-sudo.sh")
+        self.success("rollback-agent-sudo.sh", str(initial).replace(str(self.root), ""))
+        self.assertFalse(rule.exists())
+        self.assertEqual((self.root / "var/groups").read_text(), "agent existing\n")
+
+    def test_real_deploy_launcher_self_updates_and_now_keeps_probes_and_rollback(self):
+        # Real launcher/worker, manifest and unit artifacts in a real Git main.
+        # Build, component installer and systemd are the fake host boundaries.
+        origin, work = self.root / "var/origin.git", self.root / "work"
+        home = self.root / "home"
+        checkout = home / "agent/work/factory"
+        sbin = self.root / "usr/local/sbin"
+        sbin.mkdir(parents=True)
+        checkout.parent.mkdir(parents=True)
+        env = {**os.environ, "GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+               "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
+
+        def git(*args, cwd=None):
+            return subprocess.check_output(["git", *args], cwd=cwd, env=env, text=True, stderr=subprocess.DEVNULL).strip()
+
+        git("init", "-q", "--bare", "-b", "main", str(origin))
+        git("clone", "-q", str(origin), str(work))
+        (work / "deploy").mkdir()
+        (work / "scripts").mkdir()
+        for name in ("deploy.sh", "deploy-components.sh", "components.conf", "factory-autodeploy.service", "factory-autodeploy.timer"):
+            shutil.copy2(HERE / name, work / "deploy" / name)
+        (work / "scripts/build-fingerprint.sh").write_text("#!/bin/sh\necho tested-fingerprint\n")
+        installer = work / "deploy/install-meter.sh"
+        installer.write_text('''#!/bin/bash
+set -euo pipefail
+[[ $1 == --no-db-change ]]
+mkdir -p /var/backups/meter/probe-snapshot
+cp /var/live-meter /var/backups/meter/probe-snapshot/meter
+echo 'Rollback snapshot: /var/backups/meter/probe-snapshot'
+cp "$2" /var/live-meter
+''')
+        (work / "deploy/rollback-meter-v1.sh").write_text('#!/bin/sh\ncp "$1/meter" /var/live-meter\n')
+        git("add", ".", cwd=work)
+        git("commit", "-qm", "fixture main", cwd=work)
+        git("push", "-q", "origin", "main", cwd=work)
+        sha = git("rev-parse", "HEAD", cwd=work)
+        git("clone", "-q", str(origin), str(checkout))
+        git("remote", "set-url", "origin", "/var/origin.git", cwd=checkout)
+        launcher = sbin / "factory-deploy"
+        launcher.write_text((HERE / "deploy.sh").read_text() + "\n# stale installed copy\n")
+        launcher.chmod(0o755)
+        (self.root / "var/live-meter").write_text("old installed artifact\n")
+        (self.root / "var/expected-sha").write_text(sha)
+        self.shim("runuser", '[[ $1 == -u && $2 == agent && $3 == -- ]]; shift 3; exec "$@"')
+        self.shim("cargo", 'mkdir -p target/release; echo "new built artifact" > target/release/meter')
+        self.shim("systemctl", '''echo "$*" >> /var/calls
+case "$*" in *LoadState*) echo loaded ;; esac''')
+        self.shim("sleep", 'echo "$1" >> /var/delays')
+        self.shim("curl", '''echo probe >> /var/probes
+if [[ -f /var/bad-health ]]; then exit 7; fi
+printf '{"git_sha":"%s","git_dirty":false}' "$(cat /var/expected-sha)"''')
+
+        def deploy(*args):
+            return subprocess.run(["bwrap", "--unshare-all", "--uid", "0", "--gid", "0", "--ro-bind", "/", "/",
+                                   "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/run", "--tmpfs", "/tmp",
+                                   "--bind", str(home), "/home", "--bind", str(self.root / "etc"), "/etc",
+                                   "--bind", str(self.root / "var"), "/var",
+                                   "--bind", str(self.root / "usr/local/bin"), "/usr/local/bin",
+                                   "--bind", str(sbin), "/usr/local/sbin", "--setenv", "PATH", "/usr/local/bin:/usr/sbin:/usr/bin:/bin",
+                                   "/usr/local/sbin/factory-deploy", *args], text=True, capture_output=True, timeout=30)
+
+        result = deploy("--now", "--at", sha, "meter")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(launcher.read_bytes(), (HERE / "deploy.sh").read_bytes())
+        self.assertEqual((self.root / "var/live-meter").read_text(), "new built artifact\n")
+        self.assertEqual((self.root / "var/delays").read_text().splitlines(), ["1", "1", "1"])
+        self.assertEqual((self.root / "var/probes").read_text().splitlines(), ["probe"] * 3)
+        receipt = self.root / "var/lib/factory-deploy/meter.fingerprint"
+        self.assertEqual(receipt.read_text(), "tested-fingerprint\n")
+        # A subsequent failed health check must restore the prior artifact and
+        # leave the previous successful receipt, not publish an unverified one.
+        (self.root / "var/live-meter").write_text("previous healthy artifact\n")
+        (self.root / "var/bad-health").touch()
+        result = deploy("--now", "meter")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("meter rolled back", result.stderr)
+        self.assertEqual((self.root / "var/live-meter").read_text(), "previous healthy artifact\n")
+        self.assertEqual(receipt.read_text(), "tested-fingerprint\n")
 
     def test_cleanup_refuses_wrong_live_color_and_restores_exact_file(self):
         path = self.root / "etc/environment"

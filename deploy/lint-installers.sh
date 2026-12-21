@@ -35,6 +35,8 @@ set -Eeuo pipefail
 # script or a delegated helper. It must be a TODO, shows TODO whether or not the check passes, and is
 # never stale.
 exemptions=(
+    'deploy/install-agent-sudo.sh|health|Sudo configuration: a bounded sudo -n true as agent plus group membership validates access; no daemon to probe.'
+    'deploy/rollback-agent-sudo.sh|health|Sudo configuration: bounded global visudo -c validates the restored rule; no daemon to probe.'
     'deploy/install-agent-env.sh|health|Prepare-only: cmp verifies the drop-in; daemon-reload only, never restart the live runner.'
     'deploy/rollback-agent-env.sh|health|Restore-only: verifies restored file/removal and reloads units; never restart the live runner.'
     'deploy/install-environment-cleanup.sh|health|Configuration-only: verifies exact cleaned file; existing processes must remain unchanged.'

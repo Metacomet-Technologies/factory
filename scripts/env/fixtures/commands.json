@@ -16,5 +16,7 @@
   "sqlite3": "",
   "zstd": "",
   "rsync": "",
+  "rg": "",
+  "systemd-analyze": "",
   "xz": ""
 }

@@ -82,7 +82,8 @@ for unit in "${units[@]}"; do
     chmod 0644 "$root/etc/systemd/system/$unit"
 done
 systemctl daemon-reload
-systemctl enable --now factory-ups-control.service
+systemctl enable factory-ups-control.service
+systemctl restart factory-ups-control.service
 # No health bypass: an untrusted local socket with forged identity must be denied.
 code=$(runuser -u factory-ups-control -- curl --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 --max-time 5 --noproxy '*' -o /dev/null -w '%{http_code}' -H "Tailscale-User-Login: ${3%%,*}" http://127.0.0.1:8090/control)
 [[ $code == 403 ]] || fail "Forged local identity was not rejected (HTTP $code); rollback required: $snapshot"
