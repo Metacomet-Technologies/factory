@@ -19,6 +19,7 @@ import time
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
+PRIMARY_GROUP = grp.getgrgid(os.getgid()).gr_name
 
 
 def run(script, env, *args, success=True):
@@ -142,7 +143,7 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
                        LOCAL_ROOT=str(root / "local"),
                        REPLICA_ROOT=str(root / host / "replica"),
                        PEER_REPLICA_ROOT=str(root / peer / "replica"),
-                       BACKUP_USER="users",
+                       BACKUP_USER=PRIMARY_GROUP,
                        PUBLISHED_STATUS="",
                        # Peer push explicitly on; R2 is covered by test-offsite.py.
                        PEER_PUSH_ENABLED="1", R2_ENABLED="0",
@@ -211,8 +212,8 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
                     latest_checksum = Path(str(latest) + ".sha256")
                     assert latest.stat().st_mode & 0o777 == 0o640
                     assert latest_checksum.stat().st_mode & 0o777 == 0o640
-                    assert grp.getgrgid(latest.stat().st_gid).gr_name == "users"
-                    assert grp.getgrgid(latest_checksum.stat().st_gid).gr_name == "users"
+                    assert grp.getgrgid(latest.stat().st_gid).gr_name == PRIMARY_GROUP
+                    assert grp.getgrgid(latest_checksum.stat().st_gid).gr_name == PRIMARY_GROUP
                     subprocess.run(["zstd", "-q", "-t", str(latest)], check=True)
                     subprocess.run(["sha256sum", "-c", latest.name + ".sha256"],
                                    cwd=latest.parent, check=True, capture_output=True)
@@ -248,11 +249,11 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
         run("factory-backup.sh", ssh_snapshot, "--snapshot", "freshly-added", str(fresh))
         fresh_directory = Path(ssh_snapshot["LOCAL_ROOT"]) / "factory-gpu" / "freshly-added"
         assert fresh_directory.stat().st_mode & 0o777 == 0o750
-        assert grp.getgrgid(fresh_directory.stat().st_gid).gr_name == "users"
+        assert grp.getgrgid(fresh_directory.stat().st_gid).gr_name == PRIMARY_GROUP
         run("factory-backup.sh", ssh_snapshot, "--snapshot", "relay-pull", ssh_snapshot["RELAY_PULL_DB"])
         ssh_media = Path(ssh_snapshot["LOCAL_ROOT"]) / "factory-gpu" / "relay-pull" / "media"
         for path in [ssh_media, *ssh_media.rglob("*")]:
-            assert grp.getgrgid(path.stat().st_gid).gr_name == "users", path
+            assert grp.getgrgid(path.stat().st_gid).gr_name == PRIMARY_GROUP, path
         print("PASS: six live WAL snapshots including Atuin and relay-pull, integrity, zstd, checksum, local/replica retention; relay-pull media mirrored to both trees without symlinks or partials")
     finally:
         stop.set()
