@@ -86,6 +86,10 @@ pub struct AppState {
     pub shutdown: CancellationToken,
     started: Instant,
     fleet: Arc<RwLock<Fleet>>,
+    /// Held while one fleet collect runs; overlapping collects skip.
+    fleet_collecting: Arc<tokio::sync::Mutex<()>>,
+    /// Woken after every stored fleet collect.
+    fleet_ready: Arc<tokio::sync::Notify>,
     fleet_discovered: Arc<AtomicBool>,
     gpu_latest: Arc<std::sync::Mutex<Option<(i64, f64)>>>,
     ups_latest: Arc<RwLock<alerts::UpsRead>>,
@@ -162,6 +166,8 @@ impl AppState {
             shutdown: CancellationToken::new(),
             started: Instant::now(),
             fleet: Default::default(),
+            fleet_collecting: Default::default(),
+            fleet_ready: Default::default(),
             fleet_discovered: Default::default(),
             gpu_latest: Default::default(),
             ups_latest: Arc::new(RwLock::new(alerts::UpsRead {
@@ -489,6 +495,10 @@ impl AppState {
         self.retention.lock().expect("retention lock").clone()
     }
     pub async fn collect_fleet(&self) {
+        // Probes of an offline node take seconds; never stack a second round.
+        let Ok(_collecting) = self.fleet_collecting.try_lock() else {
+            return;
+        };
         let next = fleet::collect(self).await;
         let mut previous = self.fleet.write().await;
         for node in &next.nodes {
@@ -511,6 +521,23 @@ impl AppState {
             }
         }
         *previous = next;
+        drop(previous);
+        self.fleet_ready.notify_waiters();
+    }
+    /// Lets `/v1/fleet` answer within the request timeout on a cold cache: an
+    /// offline satellite holds a collect for its full probe deadlines, so start
+    /// one in the background and wait for it at most `budget`. The caller then
+    /// serves whatever snapshot exists, empty until the first collect lands.
+    pub async fn warm_fleet(&self, budget: Duration) {
+        let ready = self.fleet_ready.notified();
+        tokio::pin!(ready);
+        ready.as_mut().enable();
+        if self.fleet.read().await.generated_at_ms != 0 {
+            return;
+        }
+        let state = self.clone();
+        tokio::spawn(async move { state.collect_fleet().await });
+        let _ = tokio::time::timeout(budget, ready).await;
     }
     pub async fn gpu_current(&self) -> (Option<GpuCurrent>, Vec<String>) {
         #[derive(serde::Deserialize)]

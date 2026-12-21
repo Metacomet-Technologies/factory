@@ -342,9 +342,7 @@ async fn health(state: &AppState) -> Json<Health> {
 }
 #[utoipa::path(get, path="/v1/fleet", responses((status=200, description="OK", body=Fleet)))]
 async fn fleet(state: &AppState) -> Json<Fleet> {
-    if state.fleet.read().await.generated_at_ms == 0 {
-        state.collect_fleet().await;
-    }
+    state.warm_fleet(state.request_timeout / 2).await;
     Json(state.fleet.read().await.clone())
 }
 enum DeviceRoute {

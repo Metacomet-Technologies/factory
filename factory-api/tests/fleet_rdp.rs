@@ -429,3 +429,73 @@ fn rdp_target_is_validated_like_tcp() -> Result<()> {
     assert!(fleet::Config::parse(fleet::DEFAULT_CONFIG).is_ok());
     Ok(())
 }
+
+/// Deploy smoke check regression: right after a restart the fleet cache is
+/// cold and factory-console is off, so its RDP probe runs to its full 4 s
+/// deadline. `/v1/fleet` must still answer 200 well inside the production 4 s
+/// request timeout, then serve the warmed snapshot without probing again.
+#[tokio::test]
+async fn cold_fleet_with_offline_satellite_answers_within_the_request_timeout() -> Result<()> {
+    let (console, stats, server) = spawn_fake(Script::Silent).await;
+    let local = TcpListener::bind("127.0.0.1:0").await?;
+    let local_target = local.local_addr()?;
+    let config = fleet::Config::parse(&format!(
+        "[[nodes]]\nname='gpu'\nservices=[{{name='api',kind='tcp',target='{local_target}'}}]\n\
+         [[nodes]]\nname='console'\nsatellite=true\n\
+         services=[{{name='rdp',kind='rdp',target='{console}',interval_s=300}}]"
+    ))?;
+    let temp = tempfile::tempdir()?;
+    pricing::migrate(temp.path().join("pricing.db"))?;
+    let state = AppState::new(
+        "http://127.0.0.1:1".into(),
+        temp.path().join("requests.db"),
+        temp.path().join("pricing.db"),
+        config,
+    )
+    .await?;
+    assert_eq!(state.request_timeout, Duration::from_secs(4));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/v1/fleet", listener.local_addr()?);
+    let app = tokio::spawn(async move {
+        axum::serve(listener, factory_api::router(state))
+            .await
+            .unwrap()
+    });
+    let client = reqwest::Client::new();
+
+    let started = std::time::Instant::now();
+    let cold = client.get(&url).send().await?;
+    let elapsed = started.elapsed();
+    assert_eq!(cold.status(), 200);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "cold fleet took {elapsed:?}"
+    );
+    let cold: factory_api::types::Fleet = cold.json().await?;
+    assert_eq!(cold.generated_at_ms, 0);
+    assert!(cold.nodes.is_empty());
+
+    // The background collect lands once the satellite probe gives up.
+    let warm = loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "fleet never warmed"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let response = client.get(&url).send().await?;
+        assert_eq!(response.status(), 200);
+        let fleet: factory_api::types::Fleet = response.json().await?;
+        if fleet.generated_at_ms != 0 {
+            break fleet;
+        }
+    };
+    assert!(warm.nodes[0].services[0].ok);
+    let rdp = &warm.nodes[1].services[0];
+    assert!(warm.nodes[1].satellite && !rdp.ok);
+    assert_eq!(rdp.detail.as_deref(), Some("no response within 4.0 s"));
+    // Requests during warm-up shared one collect instead of stacking probes.
+    assert_eq!(stats.connections.load(Ordering::Relaxed), 1);
+    app.abort();
+    server.abort();
+    Ok(())
+}
