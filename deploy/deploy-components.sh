@@ -8,6 +8,7 @@ while IFS='|' read -r name host kind unit url _; do
     hosts[$name]=$host kinds[$name]=$kind units[$name]=$unit urls[$name]=$url
 done < deploy/components.conf
 for component in "$@"; do
+    [[ $component != relay-dispatch ]] || fail 'Devon installs relay-dispatch by hand; see docs/relay-dispatch.md.'
     [[ ${hosts[$component]:-} == factory-gpu ]] || fail "Unknown or human-gated console component: $component"
     # Bootstrap credentials/accounts stay human. An update never enrolls a node.
     [[ $(systemctl show "${units[$component]}" -p LoadState --value) == loaded ]] || fail "$component needs Devon's one-time bootstrap first."

@@ -396,6 +396,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory-relay-dispatch"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "futures-util",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "shared",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "factory-relay-pull"
 version = "0.2.0"
 dependencies = [

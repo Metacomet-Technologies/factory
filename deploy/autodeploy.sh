@@ -90,6 +90,10 @@ fi
 components=()
 while IFS='|' read -r component host _kind unit url _; do
     [[ -n $component && $component != \#* ]] || continue
+    if [[ $component == relay-dispatch ]]; then
+        echo 'relay-dispatch: Devon installs and updates by hand'
+        continue
+    fi
     if [[ $host != factory-gpu ]]; then
         echo "$component: $host is human-gated; no remote deployment"
         continue

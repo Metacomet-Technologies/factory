@@ -1,0 +1,24 @@
+[dispatch]
+socket = "/run/factory-relay-pull/dispatch.sock"
+poll_interval_ms = 1500
+healthz_addr = "127.0.0.1:8092"
+unmatched = "ack_and_log"
+unconfigured_route = "nack"
+
+[telegram]
+route = "chief_of_staff"
+
+[resend.recipients]
+"bills@devongarbalosa.com" = "inbox_scout"
+"home@devongarbalosa.com" = "chief_of_staff"
+"finance@devongarbalosa.com" = "chief_of_staff"
+
+# URLs are filled by install-relay-dispatch.sh --route NAME --stdin.
+# Never put keys in this file. Empty URLs leave routes unconfigured.
+[routes.inbox_scout]
+url = ""
+credential = "inbox_scout"
+
+[routes.chief_of_staff]
+url = ""
+credential = "chief_of_staff"
