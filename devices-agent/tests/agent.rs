@@ -2109,12 +2109,21 @@ fn t2_console(root: &Path) {
         "etc/passwd",
         "root:x:0:0::/root:/bin/bash\nconsole:x:1001:1001::/home/console:/bin/bash\n",
     );
-    // The browser and a renderer child that repeats --kiosk.
+    // The browser and renderer children that repeat --kiosk. Live Chrome rewrites
+    // argv into one space-joined string with a single trailing NUL; the renderer at
+    // 4100 sorts before the browser, so it must be skipped by its --type=.
+    write(root, "proc/4100/comm", "chrome\n");
+    write(
+        root,
+        "proc/4100/cmdline",
+        "/opt/google/chrome/chrome --type=renderer --kiosk --app=https://elsewhere.example\0",
+    );
+    write(root, "proc/4100/status", "Uid:\t0\t0\t0\t0\n");
     write(root, "proc/4242/comm", "chrome\n");
     write(
         root,
         "proc/4242/cmdline",
-        "/opt/google/chrome/chrome\0--kiosk\0--app=https://factory-gpu.bearded-pompano.ts.net\0",
+        "/opt/google/chrome/chrome --kiosk --app=https://factory-gpu.bearded-pompano.ts.net --no-first-run\0",
     );
     write(
         root,

@@ -1016,7 +1016,10 @@ fn kiosk(r: &Reader) -> KioskState {
         let Ok(cmdline) = r.text(&format!("proc/{pid}/cmdline")) else {
             continue;
         };
-        let args: Vec<&str> = cmdline.split('\0').collect();
+        // Chrome rewrites its argv into one space-joined string (spaces between
+        // arguments, one trailing NUL), so split on both. No flag checked here, nor
+        // the --app URL, contains a space.
+        let args: Vec<&str> = cmdline.split(['\0', ' ']).collect();
         if !args.contains(&"--kiosk") || args.iter().any(|a| a.starts_with("--type=")) {
             continue;
         }
