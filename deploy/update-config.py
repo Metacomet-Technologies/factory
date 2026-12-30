@@ -16,6 +16,7 @@ import tempfile
 
 REPO = Path(__file__).resolve().parent.parent
 ROOT = Path("/")
+DEVICE_HELPERS = ("smart", "maintenance", "kvm")
 
 
 def command(*args):
@@ -63,6 +64,15 @@ def plan(component):
         for unit in units:
             files[f"etc/systemd/system/{unit}"] = (REPO / "deploy/reboot" / unit).read_text().replace(
                 "@CALENDAR@", config["calendar"]).encode()
+    elif component == "devices":
+        # Read-only snapshot helpers. Devon's install-devices.sh bootstraps them and the
+        # factory-api group on /var/lib/factory-devices; updates never touch that state.
+        units = [f"factory-devices-{kind}.timer" for kind in DEVICE_HELPERS]
+        for kind in DEVICE_HELPERS:
+            name = f"{kind}-snapshot.py"
+            files[f"usr/local/lib/factory-devices/{name}"] = (REPO / "deploy/devices" / name).read_bytes()
+            for unit in (f"factory-devices-{kind}.service", f"factory-devices-{kind}.timer"):
+                files[f"etc/systemd/system/{unit}"] = (REPO / "deploy/devices" / unit).read_bytes()
     else:
         raise ValueError(f"Unknown config component: {component}")
     return files, units
@@ -76,6 +86,10 @@ def probe(component, units):
         command("runuser", "-u", "factory-backup", "--", "/usr/local/lib/factory-backup/factory-backup.sh", "--check-access")
     elif component == "reboot":
         command("timeout", "60", "/usr/local/lib/factory-reboot/reboot-check.sh", "--mode", "observe")
+    elif component == "devices":
+        # Each helper publishes once, read-only; an unreachable factory-kvm still succeeds.
+        for kind in DEVICE_HELPERS:
+            command("systemctl", "start", f"factory-devices-{kind}.service")
     else:
         command("curl", "-fsS", "--retry", "10", "--retry-connrefused", "--retry-delay", "1",
                 "--max-time", "5", "http://127.0.0.1:8080/v1/health")
@@ -146,7 +160,7 @@ def main():
     elif len(sys.argv) == 2:
         update(sys.argv[1])
     else:
-        sys.exit("Usage: update-config.py backup|alerts|reboot OR --rollback SNAPSHOT")
+        sys.exit("Usage: update-config.py backup|alerts|reboot|devices OR --rollback SNAPSHOT")
 
 
 if __name__ == "__main__":

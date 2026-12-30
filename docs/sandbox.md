@@ -148,6 +148,15 @@ collection and checks the pressure values, an available Ollama latency, both
 runner rows and a history point. The namespace has no systemd or readable
 journal, so the runner, unit and journal parts report `unknown` or unavailable.
 
+At startup the sandbox runs the real `deploy/devices/kvm-snapshot.py` once,
+with `FACTORY_KVM_COMMAND` returning the recorded kvmd answer
+(`factory-api/tests/fixtures/kvm/kvmd-info-hw.json`) instead of SSH. Its fleet
+config lists `factory-kvm` as a satellite, which the tailscale shim reports
+offline, so its kvmd alerts stay quiet. `smoke.py` checks the factory-kvm view,
+its satellite flag in `/v1/devices` and a history point. Run the helper again
+with another `FACTORY_KVM_COMMAND` (for example `["sh","-c","exit 255"]`) to
+see the unreachable state.
+
 ## UPS fake (MET-162)
 
 The namespace also runs `fake-upsd` on its private `127.0.0.1:3493`; the API's

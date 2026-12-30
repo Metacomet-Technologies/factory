@@ -14,7 +14,7 @@ Every kiosk page fits each of Devon's devices in every listed orientation: no ho
 
 ## How to get to it (user POV)
 
-- Open `/`, `/ups`, `/llm`, `/network`, `/devices/factory-gpu` or `/topology` on one of these devices.
+- Open `/`, `/ups`, `/llm`, `/network`, `/devices/factory-gpu`, `/devices/factory-kvm` or `/topology` on one of these devices.
 - On `/topology` on an iPhone, choose the flow `Work and deploy`, then `How work and deploy works`.
 - On `/` on an iPhone or iPad, scroll down to the `Network` card and tap it, then go Back and Forward.
 

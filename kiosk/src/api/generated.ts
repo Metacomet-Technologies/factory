@@ -74,7 +74,8 @@ export interface paths {
     /**
      * An enrolled remote device: stale after 45 s of transport or collection age, and
      *     `unknown` until its first fresh sample since factory-api started. `factory-gpu`
-     *     is served the same way at its literal path.
+     *     is served the same way at its literal path. `factory-kvm` is read over SSH by a
+     *     factory-gpu timer and carries `kvm` (docs/devices.md).
      */
     get: operations["remote_device_current"];
     put?: never;
@@ -505,6 +506,17 @@ export interface components {
       /** Format: int64 */
       generated_at_ms: number;
       /**
+       * @description factory-kvm kvmd samples (temperature, memory, throttling flags), one a minute,
+       *     in memory only like `monitoring`: at most 24 h, empty after a restart. Ranges
+       *     past 1 h are bucketed to about 360 points. Empty for every other device.
+       */
+      kvm?: components["schemas"]["KvmPoint"][];
+      /**
+       * Format: int64
+       * @description Oldest kvmd sample still held.
+       */
+      kvm_since_ms?: number | null;
+      /**
        * @description factory-gpu host monitoring (pressure, journal error rate, Ollama latency, runner
        *     state), kept in memory only: at most the last 24 h and empty after a factory-api
        *     restart. Ranges past 1 h are bucketed to about 360 points. Empty for remote devices.
@@ -601,14 +613,22 @@ export interface components {
       device_id: string;
       health: components["schemas"]["HealthStatus"];
       href: string;
+      /** @description Same as `DeviceView.satellite`. */
+      satellite?: boolean;
     };
     DeviceView: {
       device: components["schemas"]["HostSnapshot"];
       /** Format: int64 */
       generated_at_ms: number;
       ingest?: components["schemas"]["IngestView"] | null;
+      kvm?: components["schemas"]["KvmView"] | null;
       maintenance?: components["schemas"]["NodeMaintenance"] | null;
       monitoring?: components["schemas"]["HostMonitoring"] | null;
+      /**
+       * @description True for a satellite node (`satellite = true` in the fleet config): optional
+       *     to the factory, so its problems only warn and its being off is expected.
+       */
+      satellite?: boolean;
       warnings: string[];
     };
     DiskIo: {
@@ -965,6 +985,98 @@ export interface components {
       count: number;
       /** @description systemd unit, else syslog identifier, else command. */
       name: string;
+    };
+    /** @enum {string} */
+    KvmAvailability:
+      | "available"
+      | "unreachable"
+      | "error"
+      | "not_published"
+      | "permission_denied"
+      | "stale";
+    /** @description One kvmd throttling flag: active now, or at some point since boot. */
+    KvmFlag: {
+      now: boolean;
+      past: boolean;
+    };
+    /**
+     * @description `hw.health` from one successful read. A value kvmd leaves out, or sends out of
+     *     range, is null.
+     */
+    KvmHealth: {
+      /** Format: double */
+      cpu_percent?: number | null;
+      /** Format: double */
+      cpu_temp_c?: number | null;
+      /** Format: int64 */
+      memory_available_bytes?: number | null;
+      /** Format: double */
+      memory_percent?: number | null;
+      /** Format: int64 */
+      memory_total_bytes?: number | null;
+      throttling?: components["schemas"]["KvmThrottling"] | null;
+    };
+    /** @description `hw.platform`, without the board serial. */
+    KvmPlatform: {
+      /** @description Compute module, such as `Raspberry Pi Compute Module 4 Rev 1.1`. */
+      base?: string | null;
+      board?: string | null;
+      /** @description kvmd model, such as `v4mini`. */
+      model?: string | null;
+      type?: string | null;
+      video?: string | null;
+    };
+    /** @description One helper sample, or a bucket of them for ranges past 1 h. Null: no reading. */
+    KvmPoint: {
+      /** @description False when no sample in the span read kvmd. */
+      available: boolean;
+      /** Format: double */
+      cpu_percent?: number | null;
+      /** Format: double */
+      cpu_temp_c?: number | null;
+      freq_capped?: boolean | null;
+      /** Format: double */
+      memory_percent?: number | null;
+      throttled?: boolean | null;
+      /** Format: int64 */
+      ts_ms: number;
+      /** @description A bucket is true if any sample had the flag active. */
+      undervoltage?: boolean | null;
+    };
+    /**
+     * @description `hw.health.throttling`: the Raspberry Pi firmware flags kvmd parses. A flag kvmd
+     *     leaves out is null.
+     */
+    KvmThrottling: {
+      freq_capped?: components["schemas"]["KvmFlag"] | null;
+      /** @description kvmd's own setting: true when it ignores past flags in its health verdict. */
+      ignore_past?: boolean | null;
+      /** Format: int64 */
+      raw_flags?: number | null;
+      throttled?: components["schemas"]["KvmFlag"] | null;
+      undervoltage?: components["schemas"]["KvmFlag"] | null;
+    };
+    /** @description `DeviceView.kvm`: factory-kvm's kvmd reading and how it was read. */
+    KvmView: {
+      availability: components["schemas"]["KvmAvailability"];
+      /** @description Why the reading is not available. */
+      detail?: string | null;
+      health?: components["schemas"]["KvmHealth"] | null;
+      /** Format: int64 */
+      interval_ms: number;
+      /**
+       * Format: int64
+       * @description The newest successful read since factory-api started.
+       */
+      last_available_ms?: number | null;
+      /**
+       * Format: int64
+       * @description When the helper last tried to read kvmd; null before the first snapshot.
+       */
+      observed_at_ms?: number | null;
+      platform?: components["schemas"]["KvmPlatform"] | null;
+      /** @description Always `ssh`: root@factory-kvm runs curl against `/run/kvmd/kvmd.sock`. */
+      transport: string;
     };
     /**
      * @description Declaration order is registry order; diagnosis blames the first down layer, else the first failing one.

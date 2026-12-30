@@ -1296,13 +1296,17 @@ impl crate::AppState {
                     maintenance: None,
                     ingest: Some(remote.ingest_view()),
                     monitoring: None,
+                    kvm: None,
+                    satellite: false,
                 };
                 remote.current = Some(view.clone());
                 view
             })
         };
         if let Some(view) = &view {
-            self.emit("devices.sample", view);
+            let mut frame = view.clone();
+            frame.satellite = self.is_satellite(&frame.device.device_id);
+            self.emit("devices.sample", &frame);
         }
         Ok(result(
             true,
@@ -1411,6 +1415,8 @@ mod tests {
                 .ingest_view(),
             ),
             monitoring: None,
+            kvm: None,
+            satellite: false,
         };
         assert!(view.alert_input(at).power.is_some());
         assert!(view.alert_input(at + REMOTE_STALE_MS + 1).power.is_none());
@@ -1465,6 +1471,8 @@ mod tests {
                     maintenance: None,
                     ingest: None,
                     monitoring: None,
+                    kvm: None,
+                    satellite: false,
                 },
                 AT + 15_000 + REMOTE_STALE_MS + 1,
                 REMOTE_STALE_MS,

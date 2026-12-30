@@ -2177,6 +2177,11 @@
     min-width: 44px;
     justify-content: center;
   }
+  /* The tile name only becomes a link once /v1/devices loads; the taller hit area must not
+     grow its row then, or every card below shifts under the reader's finger. */
+  .tile-link {
+    margin-block: -10px;
+  }
   [data-slot="button"],
   [data-slot="tooltip-trigger"],
   [data-slot="toggle-group-item"],

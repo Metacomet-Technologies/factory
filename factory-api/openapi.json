@@ -315,6 +315,21 @@
             "format": "int64",
             "type": "integer"
           },
+          "kvm": {
+            "description": "factory-kvm kvmd samples (temperature, memory, throttling flags), one a minute,\nin memory only like `monitoring`: at most 24 h, empty after a restart. Ranges\npast 1 h are bucketed to about 360 points. Empty for every other device.",
+            "items": {
+              "$ref": "#/components/schemas/KvmPoint"
+            },
+            "type": "array"
+          },
+          "kvm_since_ms": {
+            "description": "Oldest kvmd sample still held.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "monitoring": {
             "description": "factory-gpu host monitoring (pressure, journal error rate, Ollama latency, runner\nstate), kept in memory only: at most the last 24 h and empty after a factory-api\nrestart. Ranges past 1 h are bucketed to about 360 points. Empty for remote devices.",
             "items": {
@@ -563,6 +578,10 @@
           },
           "href": {
             "type": "string"
+          },
+          "satellite": {
+            "description": "Same as `DeviceView.satellite`.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -592,6 +611,17 @@
               }
             ]
           },
+          "kvm": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KvmView",
+                "description": "factory-kvm only: its kvmd reading, read over SSH from factory-gpu\n(docs/devices.md). Null for every other device."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "maintenance": {
             "oneOf": [
               {
@@ -612,6 +642,10 @@
                 "type": "null"
               }
             ]
+          },
+          "satellite": {
+            "description": "True for a satellite node (`satellite = true` in the fleet config): optional\nto the factory, so its problems only warn and its being off is expected.",
+            "type": "boolean"
           },
           "warnings": {
             "items": {
@@ -1760,6 +1794,297 @@
         "required": [
           "name",
           "count"
+        ],
+        "type": "object"
+      },
+      "KvmAvailability": {
+        "enum": [
+          "available",
+          "unreachable",
+          "error",
+          "not_published",
+          "permission_denied",
+          "stale"
+        ],
+        "type": "string"
+      },
+      "KvmFlag": {
+        "description": "One kvmd throttling flag: active now, or at some point since boot.",
+        "properties": {
+          "now": {
+            "type": "boolean"
+          },
+          "past": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "now",
+          "past"
+        ],
+        "type": "object"
+      },
+      "KvmHealth": {
+        "description": "`hw.health` from one successful read. A value kvmd leaves out, or sends out of\nrange, is null.",
+        "properties": {
+          "cpu_percent": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "cpu_temp_c": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "memory_available_bytes": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "memory_percent": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "memory_total_bytes": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "throttling": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KvmThrottling"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "KvmPlatform": {
+        "description": "`hw.platform`, without the board serial.",
+        "properties": {
+          "base": {
+            "description": "Compute module, such as `Raspberry Pi Compute Module 4 Rev 1.1`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "board": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "description": "kvmd model, such as `v4mini`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "video": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "KvmPoint": {
+        "description": "One helper sample, or a bucket of them for ranges past 1 h. Null: no reading.",
+        "properties": {
+          "available": {
+            "description": "False when no sample in the span read kvmd.",
+            "type": "boolean"
+          },
+          "cpu_percent": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "cpu_temp_c": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "freq_capped": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "memory_percent": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "throttled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "ts_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "undervoltage": {
+            "description": "A bucket is true if any sample had the flag active.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ts_ms",
+          "available"
+        ],
+        "type": "object"
+      },
+      "KvmThrottling": {
+        "description": "`hw.health.throttling`: the Raspberry Pi firmware flags kvmd parses. A flag kvmd\nleaves out is null.",
+        "properties": {
+          "freq_capped": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KvmFlag"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ignore_past": {
+            "description": "kvmd's own setting: true when it ignores past flags in its health verdict.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "raw_flags": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "throttled": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KvmFlag"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "undervoltage": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KvmFlag"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "KvmView": {
+        "description": "`DeviceView.kvm`: factory-kvm's kvmd reading and how it was read.",
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/KvmAvailability"
+          },
+          "detail": {
+            "description": "Why the reading is not available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "health": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KvmHealth",
+                "description": "Present only while `availability` is `available`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "interval_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_available_ms": {
+            "description": "The newest successful read since factory-api started.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "observed_at_ms": {
+            "description": "When the helper last tried to read kvmd; null before the first snapshot.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "platform": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KvmPlatform",
+                "description": "Last platform kvmd reported; kept while factory-kvm is unreachable."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "transport": {
+            "description": "Always `ssh`: root@factory-kvm runs curl against `/run/kvmd/kvmd.sock`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "availability",
+          "transport",
+          "interval_ms"
         ],
         "type": "object"
       },
@@ -4624,7 +4949,7 @@
             "description": "Not found"
           }
         },
-        "summary": "An enrolled remote device: stale after 45 s of transport or collection age, and\n`unknown` until its first fresh sample since factory-api started. `factory-gpu`\nis served the same way at its literal path.",
+        "summary": "An enrolled remote device: stale after 45 s of transport or collection age, and\n`unknown` until its first fresh sample since factory-api started. `factory-gpu`\nis served the same way at its literal path. `factory-kvm` is read over SSH by a\nfactory-gpu timer and carries `kvm` (docs/devices.md).",
         "tags": []
       }
     },

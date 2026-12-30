@@ -68,6 +68,10 @@ const FILL_FIRE_HOURS: f64 = 24.0;
 const FILL_CLEAR_HOURS: f64 = 48.0;
 const FILL_FREE_PERCENT: f64 = 25.0;
 const FILL_SAMPLES: u32 = 3;
+/// factory-kvm's two kvmd alerts (kvm.rs has the thresholds). Nothing else about the
+/// PiKVM alerts: it is a satellite, and its being off is the fleet's info notice.
+const KVM_TEMPERATURE: &str = "devices:factory-kvm:kvmd:temperature";
+const KVM_THROTTLING: &str = "devices:factory-kvm:kvmd:throttling";
 pub const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 /// Meter sync runs every 30 s; ten missed cycles is a gap.
 const METER_GAP_MS: i64 = 5 * 60_000;
@@ -258,6 +262,9 @@ pub struct Signals {
     pub devices: Option<crate::devices::DeviceAlertInput>,
     /// Enrolled remote devices, keyed `devices:{device_id}:…` with the phase-1 thresholds.
     pub remote_devices: Vec<(String, crate::devices::DeviceAlertInput)>,
+    /// factory-kvm's newest fresh kvmd reading; None while it is unreachable, failing,
+    /// stale or not configured, which holds its open alerts.
+    pub kvm: Option<crate::kvm::KvmAlertInput>,
     /// None when network storage cannot be read.
     pub network: Option<NetworkAlertInput>,
     /// Request retention per side ("api", "meter"); None when unreadable.
@@ -630,6 +637,8 @@ impl Message {
                     ("systemd unit restart loop", summary)
                 }
                 _ if key.starts_with("devices:fan:") => ("Fan stopped", summary),
+                KVM_TEMPERATURE => ("factory-kvm over temperature", summary),
+                KVM_THROTTLING => ("factory-kvm throttling", summary),
                 _ if key.starts_with("devices:fs:") && key.ends_with(":filling") => {
                     ("Filesystem filling fast", summary)
                 }
@@ -672,8 +681,13 @@ impl Message {
                 key.strip_prefix("service:")
                     .and_then(|s| s.split_once('/').map(|(n, _)| n))
             })
+            .or_else(|| {
+                key.starts_with("devices:factory-kvm:kvmd:")
+                    .then_some(crate::kvm::DEVICE_ID)
+            })
             .unwrap_or("factory-gpu");
         let (path, page) = if key.starts_with("node:")
+            || key.starts_with("devices:factory-kvm:kvmd:")
             || key.starts_with("gpu:")
             || key.starts_with("kernel:")
             || key.starts_with("systemd:")
@@ -1415,6 +1429,56 @@ impl Engine {
             }
         }
     }
+    /// devices:factory-kvm:kvmd:temperature and :throttling, from kvmd's own readings in
+    /// consecutive helper samples. Only a fresh reading of a reachable, online PiKVM
+    /// opens or clears one; an unreachable or stale one holds them as they are.
+    fn kvm_findings(&self, out: &mut Findings, input: Option<&crate::kvm::KvmAlertInput>) {
+        use crate::kvm::SUSTAINED_SAMPLES as SAMPLES;
+        let Some(input) = input else {
+            for key in [KVM_TEMPERATURE, KVM_THROTTLING] {
+                if self.alert_open(key) {
+                    out.insert(key.into(), Verdict::Hold);
+                }
+            }
+            return;
+        };
+        if input.hot >= SAMPLES {
+            let temp = input.cpu_temp_c.unwrap_or_default();
+            out.insert(
+                KVM_TEMPERATURE.into(),
+                Verdict::Fire(
+                    AlertSeverity::Warning,
+                    format!(
+                        "factory-kvm: kvmd CPU temperature {temp:.1} C, at or above {:.0} C in {} consecutive samples; clears below {:.0} C",
+                        crate::kvm::HOT_C,
+                        input.hot,
+                        crate::kvm::COOL_C
+                    ),
+                ),
+            );
+        } else if self.alert_open(KVM_TEMPERATURE) && input.cool < SAMPLES {
+            out.insert(KVM_TEMPERATURE.into(), Verdict::Hold);
+        }
+        if input.throttling >= SAMPLES {
+            let flags = if input.active.is_empty() {
+                "throttling".to_string()
+            } else {
+                input.active.join(", ")
+            };
+            out.insert(
+                KVM_THROTTLING.into(),
+                Verdict::Fire(
+                    AlertSeverity::Warning,
+                    format!(
+                        "factory-kvm: kvmd reports {flags} now in {} consecutive samples",
+                        input.throttling
+                    ),
+                ),
+            );
+        } else if self.alert_open(KVM_THROTTLING) && input.unthrottled < SAMPLES {
+            out.insert(KVM_THROTTLING.into(), Verdict::Hold);
+        }
+    }
     /// devices:fs:<id>:filling from the slow-sample fill trend.
     fn fill_findings(
         &mut self,
@@ -1902,6 +1966,14 @@ impl Engine {
                     );
                     out.extend(findings);
                 }
+                let kvm_offline = signals.fleet_discovered
+                    && signals.fleet.as_ref().is_some_and(|fleet| {
+                        fleet
+                            .nodes
+                            .iter()
+                            .any(|node| node.name == crate::kvm::DEVICE_ID && !node.online)
+                    });
+                self.kvm_findings(&mut out, signals.kvm.as_ref().filter(|_| !kvm_offline));
             }
             "ups" => {
                 let read = signals.ups.as_ref()?;
@@ -2748,6 +2820,7 @@ impl AppState {
                             .alert_input(now),
                     );
                     signals.remote_devices = state.remote_alert_inputs(now).await;
+                    signals.kvm = state.kvm_alert_input(now);
                     engine.tick(now, &signals).await;
                     *state.alerts.view.write().await = engine.view();
                 };
@@ -6216,5 +6289,206 @@ mod tests {
         assert!(open(&engine));
         engine.evaluate(t + 6 * slow, &fs(t + 6 * slow, Some(60.0), true, 18.0));
         assert!(!open(&engine));
+    }
+
+    /// One factory-kvm helper sample through the real kvm store. `reading` is
+    /// (kvmd CPU °C, throttled.now); None is an unreachable PiKVM.
+    fn kvm_sample(
+        store: &mut crate::kvm::Store,
+        at: i64,
+        reading: Option<(f64, bool)>,
+        kvm_online: bool,
+    ) -> Signals {
+        let off = serde_json::json!({"now": false, "past": false});
+        let snapshot = match reading {
+            Some((temp, throttled)) => serde_json::json!({
+                "schema": 1, "observed_at_ms": at, "availability": "available",
+                "kvmd": {"ok": true, "result": {"hw": {"health": {
+                    "temp": {"cpu": temp},
+                    "throttling": {"parsed_flags": {
+                        "throttled": {"now": throttled, "past": throttled},
+                        "freq_capped": off, "undervoltage": off}}}}}}}),
+            None => serde_json::json!({
+                "schema": 1, "observed_at_ms": at, "availability": "unreachable",
+                "error": "ssh could not connect (exit 255)"}),
+        };
+        store.apply(crate::kvm::parse_snapshot(snapshot.to_string().as_bytes()));
+        let mut signals = fleet(at, true, true);
+        signals.fleet.as_mut().unwrap().nodes.push(Node {
+            name: "factory-kvm".into(),
+            satellite: true,
+            tailscale_ip: None,
+            online: kvm_online,
+            last_seen_ms: None,
+            os: None,
+            services: vec![],
+        });
+        signals.devices = Some(crate::devices::DeviceAlertInput {
+            fast_success_ms: Some(at),
+            ..Default::default()
+        });
+        signals.kvm = store.alert_input(at);
+        signals
+    }
+
+    fn kvm_posts(slack: &FakeSlack) -> (usize, usize) {
+        let posts = slack.posts.lock().unwrap().clone();
+        let kvm: Vec<_> = posts
+            .iter()
+            .filter(|p| p.to_string().contains("factory-kvm"))
+            .collect();
+        let replies = kvm.iter().filter(|p| p.get("thread_ts").is_some()).count();
+        let openings = kvm
+            .iter()
+            .filter(|p| p.get("thread_ts").is_none() && p.get("ts").is_none())
+            .count();
+        (openings, replies)
+    }
+
+    #[tokio::test]
+    async fn kvm_temperature_fires_once_when_sustained_and_clears_with_hysteresis() {
+        let (slack, url) = fake_slack().await;
+        let mut engine = Engine::load(config(&url, None, true));
+        let mut store = crate::kvm::Store::default();
+        let mut at = T0;
+        let mut sample = |_: &mut Engine, temp: f64| {
+            let signals = kvm_sample(&mut store, at, Some((temp, false)), true);
+            let now = at;
+            at += MIN;
+            (signals, now)
+        };
+        let keys = |engine: &Engine| {
+            active(engine)
+                .into_iter()
+                .filter(|a| a.0.starts_with("devices:factory-kvm:"))
+                .map(|a| (a.0, a.1))
+                .collect::<Vec<_>>()
+        };
+        for temp in [85.0, 85.0] {
+            let (signals, now) = sample(&mut engine, temp);
+            // The engine runs every 30 s; a sample seen twice counts once.
+            engine.tick(now, &signals).await;
+            engine.tick(now + 30_000, &signals).await;
+        }
+        assert!(keys(&engine).is_empty());
+        let (signals, now) = sample(&mut engine, 80.0);
+        engine.tick(now, &signals).await;
+        assert_eq!(
+            keys(&engine),
+            [(KVM_TEMPERATURE.into(), AlertSeverity::Warning)]
+        );
+        assert!(
+            active(&engine)[0]
+                .2
+                .contains("80.0 C, at or above 80 C in 3 consecutive samples")
+        );
+        // Still hot, then inside the 75–80 °C band, then one dip and back: stays open,
+        // posted once.
+        for temp in [90.0, 79.0, 77.0, 75.0, 74.0, 74.0, 76.0, 74.0, 74.0] {
+            let (signals, now) = sample(&mut engine, temp);
+            engine.tick(now, &signals).await;
+            assert_eq!(keys(&engine).len(), 1, "cleared early at {temp} C");
+        }
+        assert_eq!(kvm_posts(&slack), (1, 0));
+        let (signals, now) = sample(&mut engine, 70.0);
+        engine.tick(now, &signals).await;
+        assert!(keys(&engine).is_empty());
+        assert_eq!(kvm_posts(&slack), (1, 1));
+        let opening = slack.posts.lock().unwrap()[0].to_string();
+        assert!(
+            opening.contains("factory-kvm over temperature"),
+            "{opening}"
+        );
+        assert!(opening.contains("/devices/factory-kvm"), "{opening}");
+    }
+
+    #[tokio::test]
+    async fn kvm_alerts_hold_and_never_fire_while_unreachable_offline_or_stale() {
+        type Sample = (Option<(f64, bool)>, bool);
+        async fn run(
+            engine: &mut Engine,
+            store: &mut crate::kvm::Store,
+            at: &mut i64,
+            samples: &[Sample],
+        ) {
+            for (reading, online) in samples {
+                let signals = kvm_sample(store, *at, *reading, *online);
+                engine.tick(*at, &signals).await;
+                *at += MIN;
+            }
+        }
+        let (slack, url) = fake_slack().await;
+        let mut engine = Engine::load(config(&url, None, true));
+        let mut store = crate::kvm::Store::default();
+        let open = |engine: &Engine| {
+            active(engine)
+                .into_iter()
+                .filter(|a| a.0.starts_with("devices:factory-kvm:"))
+                .map(|a| a.0)
+                .collect::<Vec<_>>()
+        };
+        let mut at = T0;
+        let hot = Some((90.0, true));
+        let cool = Some((50.0, false));
+        // An unreachable sample breaks the run; an offline PiKVM never fires.
+        let broken = [
+            (hot, true),
+            (hot, true),
+            (None, true),
+            (hot, true),
+            (hot, true),
+        ];
+        run(&mut engine, &mut store, &mut at, &broken).await;
+        run(
+            &mut engine,
+            &mut store,
+            &mut at,
+            &[(hot, false), (hot, false), (hot, false)],
+        )
+        .await;
+        assert!(open(&engine).is_empty());
+        // Hot and throttled for 3 samples: both open.
+        run(&mut engine, &mut store, &mut at, &[(hot, true)]).await;
+        assert_eq!(open(&engine), [KVM_TEMPERATURE, KVM_THROTTLING]);
+        // Unreachable, then offline: missing readings are no recovery.
+        let gone = [
+            (None, true),
+            (None, true),
+            (None, false),
+            (None, false),
+            (None, false),
+        ];
+        run(&mut engine, &mut store, &mut at, &gone).await;
+        assert_eq!(open(&engine).len(), 2);
+        // Two fresh cool samples, then the helper stops: a stale snapshot is no reading.
+        run(
+            &mut engine,
+            &mut store,
+            &mut at,
+            &[(cool, true), (cool, true)],
+        )
+        .await;
+        at += crate::kvm::STALE_MS;
+        let mut stale = fleet(at, true, true);
+        stale.devices = Some(crate::devices::DeviceAlertInput {
+            fast_success_ms: Some(at),
+            ..Default::default()
+        });
+        stale.kvm = store.alert_input(at);
+        assert!(stale.kvm.is_none());
+        engine.tick(at, &stale).await;
+        assert_eq!(open(&engine).len(), 2);
+        // After the gap a run starts over: the third fresh cool sample clears both.
+        run(
+            &mut engine,
+            &mut store,
+            &mut at,
+            &[(cool, true), (cool, true)],
+        )
+        .await;
+        assert_eq!(open(&engine).len(), 2);
+        run(&mut engine, &mut store, &mut at, &[(cool, true)]).await;
+        assert!(open(&engine).is_empty());
+        assert_eq!(kvm_posts(&slack), (2, 2));
     }
 }

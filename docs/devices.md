@@ -11,6 +11,9 @@ agent that pushes them; see
 [Phase 2A: remote devices](#phase-2a-remote-devices). factory-gpu is never
 written remotely and its local flow is unchanged.
 
+Phase 3 reads factory-kvm, the PiKVM V4 Mini satellite, from kvmd over SSH; see
+[Phase 3: factory-kvm](#phase-3-factory-kvm).
+
 ## Sources
 
 | Reading | Source |
@@ -105,11 +108,14 @@ without an NVMe counter omits that field. It is not a SMART health threshold.
 - `GET /v1/devices`
 - `GET /v1/devices/factory-gpu`
 - `GET /v1/devices/factory-gpu/history?range=1h|24h|7d`
-- `GET /v1/devices/{device_id}` and `/history` for an enrolled remote device
+- `GET /v1/devices/{device_id}` and `/history` for an enrolled remote device,
+  or `factory-kvm`
 - `POST /v1/devices/{device_id}/samples` (remote devices, bearer token)
 
 Other ranges return 400. Unknown device ids return 404. The list is
-`factory-gpu` first, then each enrolled remote device. A remote device's
+`factory-gpu` first, then each enrolled remote device, then `factory-kvm` when
+the fleet config lists it. Each summary and view has `satellite`, true for a
+fleet node with `satellite = true` (factory-console, factory-kvm). A remote device's
 response has an `ingest` object (last received time, session, seq, agent
 version, clock skew, dropped samples, identity conflict); it is null for
 factory-gpu.
@@ -200,6 +206,8 @@ These keys are new. Fleet already covers the other host alerts.
 | `devices:unsafe_shutdowns:{id}:{count}` | one notice per counter increase after the first baseline | one-shot, no recovery |
 | `devices:fan:{name}` (factory-gpu) | Warning when a fan that has reported above 0 rpm reads 0 rpm or is missing in 2 consecutive slow samples | 2 consecutive spinning samples |
 | `devices:fs:{id}:filling` (factory-gpu) | Warning when a sustained trend projects full within 24 hours, under 25% is free, for 3 consecutive slow samples | 3 consecutive samples projecting 48 hours or more, or no sustained trend |
+| `devices:factory-kvm:kvmd:temperature` | Warning when kvmd's CPU temperature is ≥ 80 °C in 3 consecutive fresh samples | 3 consecutive samples below 75 °C |
+| `devices:factory-kvm:kvmd:throttling` | Warning when a kvmd throttling flag is active `now` in 3 consecutive fresh samples | 3 consecutive samples with every `now` flag false |
 
 An unreadable source holds open alerts. It does not clear them. A fast sample
 older than 2 minutes does not open a new temperature or filesystem alert from
@@ -512,6 +520,100 @@ Use the first install's snapshot to also remove the SMART helper it added. Add
 account is separate: `console-ssh 'sudo userdel factory-devices'`. The server
 keeps showing factory-console (stale, then offline) until its credential is
 unenrolled with the Phase 2A rollback.
+
+## Phase 3: factory-kvm
+
+factory-kvm is the PiKVM V4 Mini satellite. Its root filesystem is read-only
+and nothing is installed on it. factory-api runs as `factory-api` with strict
+hardening and never runs SSH. A root timer on factory-gpu,
+`factory-devices-kvm.timer`, runs `kvm-snapshot.py` once a minute. It runs
+one fixed command over SSH and uses no PiKVM web login or credential:
+
+```sh
+ssh -T -o BatchMode=yes -o ConnectTimeout=5 root@factory-kvm 'curl -s --max-time 5 --unix-socket /run/kvmd/kvmd.sock "http://localhost/info?fields=hw"'
+```
+
+The helper publishes `/var/lib/factory-devices/kvm.json`, `root:factory-api`
+0640, with the same atomic writer as SMART. It keeps only these kvmd fields:
+CPU percent, memory available, percent and total, CPU temperature, the three
+throttling flags (`now` and `past`), `raw_flags`, `ignore_past` and the platform
+`model`, `base`, `board`, `type` and `video`. It drops the board serial, and it
+never publishes SSH or curl output text. A failed SSH connection (exit 255) or a
+20 s timeout is `unreachable`. A kvmd answer that is not ok JSON is `error`.
+Either way the unit still succeeds and logs nothing, so an off PiKVM never
+fails a unit or adds journal errors. The host key is pinned on first use in
+`/var/lib/factory-devices/kvm_known_hosts`. `FACTORY_KVM_COMMAND`, a JSON argv
+list, replaces the SSH command for tests and the sandbox.
+
+factory-api reads the file every 15 s in a background task (`kvm` collector),
+so `/v1/devices` and `/v1/fleet` never wait on the PiKVM. It runs only when the
+fleet config has a `factory-kvm` node. `factory-kvm` is a reserved remote
+device id.
+
+| Field | Where |
+| --- | --- |
+| CPU %, CPU temperature, memory total, available and used | `device.cpu`, `device.memory` of `GET /v1/devices/factory-kvm`; `points` of its history (7 days in `device_samples`) |
+| availability (`available`, `unreachable`, `error`, `not_published`, `permission_denied`, `stale`), last reading, detail | `kvm` of the view |
+| CPU %, memory %, memory bytes, CPU °C, throttling flags `now`/`past`, `raw_flags`, `ignore_past` | `kvm.health` |
+| `model`, `base`, `board`, `type`, `video` | `kvm.platform`, kept while unreachable |
+| CPU %, memory %, CPU °C, each flag's `now` | `kvm` points of the history, 24 h in memory, bucketed past 1 h (a flag is true if any sample had it) |
+
+Everything kvmd does not report (uptime, load, swap, disk, network,
+filesystems, drives, fans) is `unsupported` with "not reported by kvmd". A
+snapshot older than 3 minutes is `stale`. Health is `unknown` while
+factory-kvm is unreachable or not yet published, so an off satellite never
+turns the dashboard verdict amber. It is `stale` when the helper stops, and
+`warning` while kvmd reports 80 °C or more or an active throttling flag.
+Otherwise it is `healthy`. The `devices.sample` SSE frame carries each new
+snapshot.
+
+The kiosk's `/devices/factory-kvm` shows the host summary (CPU, memory,
+temperature), a **PiKVM** panel (reachability, temperature, CPU, memory,
+throttling flags, platform, last reading) and **PiKVM history** charts
+(temperature, CPU and memory, throttling timeline). It leaves out panels kvmd
+cannot fill. The fleet tile links to it.
+
+Only the two kvmd alerts in [Alerts](#alerts) exist for factory-kvm. They hold
+while factory-kvm is unreachable, stale or offline in fleet, and they never
+open from missing reads.
+
+### Prerequisite: SSH from factory-gpu to factory-kvm
+
+The tailnet policy (`Metacomet-Technologies/factory-access`) does not allow
+this yet. `tag:factory` reaches `tag:kvm` only on tcp:443, and an invariant
+`sshTests` entry denies `tag:factory` → `tag:kvm` as `root`. Until Devon
+approves a policy change, every snapshot is `unreachable`. The device page says
+so, and no alert fires. The change needs a grant from `factory-gpu` to
+`tag:kvm:22` and an `accept` SSH rule for `root` on `tag:kvm`. PiKVM has only
+root, and an accept rule never waits for a browser check. SSH rules cannot name
+a host, so that rule's source is either `tag:factory` (every factory node) or
+a new tag only factory-gpu carries. It also needs the matching
+`tests`/`sshTests` updates under the repository's `policy-guard` process. Then,
+from Devon's Mac:
+
+```sh
+gpu-ssh 'sudo ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/var/lib/factory-devices/kvm_known_hosts root@factory-kvm true && echo ok'
+gpu-ssh 'sudo systemctl start factory-devices-kvm.service; sudo python3 -m json.tool /var/lib/factory-devices/kvm.json'
+```
+
+### Install and update
+
+`install-devices.sh` installs the kvm helper and timer with SMART and
+maintenance, and its first run succeeds even when factory-kvm is unreachable.
+After that bootstrap, the `devices` config component in
+`deploy/components.conf` updates all three helpers and their units from green
+main (`update-config.py devices`). It snapshots the files, stops and restarts
+only the timers, runs each helper once as its probe, and restores the files on
+failure. Before the bootstrap, autodeploy skips it as not bootstrapped.
+`rollback-devices.sh` disables the kvm timer when the install snapshot had
+none.
+
+Tests: `cargo test -p factory-api kvm` (kvmd parsing, device view, history,
+alert streaks and the two alerts through the engine) and
+`python3 -B deploy/devices/test-install.py` (helper allowlist, unreachable and
+error handling, installer and rollback). The sandbox runs the real helper with
+the recorded kvmd answer instead of SSH. It lists factory-kvm as an offline
+satellite, and `smoke.py` checks its view and history.
 
 ## Rollback of the API
 

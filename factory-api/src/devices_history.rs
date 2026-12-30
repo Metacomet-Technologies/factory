@@ -30,6 +30,14 @@ pub struct DeviceHistory {
     /// Oldest host monitoring collection still held.
     #[serde(default)]
     pub monitoring_since_ms: Option<i64>,
+    /// factory-kvm kvmd samples (temperature, memory, throttling flags), one a minute,
+    /// in memory only like `monitoring`: at most 24 h, empty after a restart. Ranges
+    /// past 1 h are bucketed to about 360 points. Empty for every other device.
+    #[serde(default)]
+    pub kvm: Vec<crate::kvm::KvmPoint>,
+    /// Oldest kvmd sample still held.
+    #[serde(default)]
+    pub kvm_since_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]

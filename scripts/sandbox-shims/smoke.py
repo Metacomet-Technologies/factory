@@ -58,6 +58,18 @@ assert [r["unit"] for r in monitoring["runners"]] == ["amp-runner.service", "fac
 history = get("factory-api", "/v1/devices/factory-gpu/history?range=1h")
 assert history["monitoring"] and history["monitoring"][-1]["cpu_some_avg10"] == 1.25
 evidence["host_monitoring"] = {key: monitoring[key] for key in ("pressure", "ollama", "runners")}
+# factory-kvm: the kvm helper ran once with the recorded kvmd answer instead of SSH.
+deadline = time.monotonic() + 30
+while (kvm := get("factory-api", "/v1/devices/factory-kvm"))["kvm"]["availability"] != "available":
+    assert time.monotonic() < deadline, kvm["kvm"]
+    time.sleep(1)
+assert kvm["satellite"] and kvm["device"]["cpu"]["temperature"]["value"] == 41.868, kvm["device"]["cpu"]
+assert kvm["kvm"]["platform"]["model"] == "v4mini" and "serial" not in json.dumps(kvm)
+listed = {d["device_id"]: d for d in get("factory-api", "/v1/devices")["devices"]}
+assert listed["factory-kvm"]["satellite"] and not listed["factory-gpu"]["satellite"], listed
+kvm_history = get("factory-api", "/v1/devices/factory-kvm/history?range=1h")
+assert kvm_history["kvm"][-1]["cpu_temp_c"] == 41.868 and kvm_history["points"], kvm_history
+evidence["kvm"] = {"view": kvm["kvm"], "health": kvm["device"]["health"], "listed": listed["factory-kvm"]}
 # Extended fields come from meter's in-memory store, filled by the shim's full query.
 details = gpu["details"]
 assert details["status"]["nvidia_smi"] == "ok"

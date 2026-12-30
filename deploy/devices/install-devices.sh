@@ -26,7 +26,7 @@ lib=$root/usr/local/lib/factory-devices
 state=$root/var/lib/factory-devices
 units=$root/etc/systemd/system
 reboot=$root/var/lib/factory-reboot-status/status.json
-artifacts=(smart-snapshot.py maintenance-snapshot.py factory-devices-smart.service factory-devices-smart.timer factory-devices-maintenance.service factory-devices-maintenance.timer)
+artifacts=(smart-snapshot.py maintenance-snapshot.py kvm-snapshot.py factory-devices-smart.service factory-devices-smart.timer factory-devices-maintenance.service factory-devices-maintenance.timer factory-devices-kvm.service factory-devices-kvm.timer)
 
 for name in "${artifacts[@]}"; do
     [[ -f $here/$name && -r $here/$name ]] || { echo "ERROR: missing artifact: $name" >&2; exit 1; }
@@ -76,7 +76,7 @@ if [[ -n $group ]]; then
     getent group "$group" >/dev/null || { echo "ERROR: group $group is missing." >&2; exit 1; }
     chgrp -- "$group" "$state"
     chmod 2750 "$state"
-    for file in smart.json maintenance.json; do
+    for file in smart.json maintenance.json kvm.json kvm_known_hosts; do
         if [[ -f $state/$file && ! -L $state/$file ]]; then
             chgrp -- "$group" "$state/$file"
             chmod 0640 "$state/$file"
@@ -88,8 +88,10 @@ fi
 systemctl daemon-reload
 systemctl enable --now factory-devices-smart.timer
 systemctl enable --now factory-devices-maintenance.timer
-# Oneshot units: start blocks until the first snapshot is written or fails.
-for kind in maintenance smart; do
+systemctl enable --now factory-devices-kvm.timer
+# Oneshot units: start blocks until the first snapshot is written or fails. An
+# unreachable factory-kvm is recorded in kvm.json, not a failure.
+for kind in maintenance smart kvm; do
     systemctl start "factory-devices-$kind.service" || {
         echo "ERROR: first $kind snapshot ($state/$kind.json) failed: factory-devices-$kind.service exited non-zero. See: journalctl -u factory-devices-$kind.service" >&2
         echo "Rollback: sudo bash $here/rollback-devices.sh $snapshot" >&2

@@ -306,6 +306,9 @@ def inside():
         fleet = '[[nodes]]\nname = "sandbox"\n'
         for name, path in [("fake-ollama", "/api/version"), ("meter", "/meter/health"), ("factory-api", "/v1/health")]:
             fleet += f'[[nodes.services]]\nname = "{name}"\nkind = "http"\ntarget = "http://127.0.0.1:{SERVICES[name]}{path}"\n'
+        # factory-kvm is a satellite the tailscale shim never lists: offline, so its
+        # kvmd alerts stay quiet while its device page still reads the snapshot below.
+        fleet += '[[nodes]]\nname = "factory-kvm"\nsatellite = true\nservices = []\n'
         (STATE / "fleet.toml").write_text(fleet)
         with (STATE / "factory-api.log").open("ab") as log:
             migration = subprocess.run([binary / "factory-api", "migrate", "--pricing-db", STATE / "pricing.db"],
@@ -316,6 +319,10 @@ def inside():
         devices_root = STATE / "devices-root"
         write_devices_fixture(devices_root)
         os.environ["FACTORY_DEVICES_ROOT"] = str(devices_root)
+        # The real kvm helper, with the recorded kvmd answer standing in for SSH.
+        kvmd = ROOT / "factory-api/tests/fixtures/kvm/kvmd-info-hw.json"
+        subprocess.run([sys.executable, "-I", ROOT / "deploy/devices/kvm-snapshot.py"], check=True,
+                       env={**os.environ, "FACTORY_KVM_COMMAND": json.dumps(["cat", str(kvmd)])})
         start("factory-api", [binary / "factory-api", "--listen", f"127.0.0.1:{BASE+2}",
                               "--meter-url", f"http://127.0.0.1:{BASE+1}", "--db-path", STATE / "requests.db",
                               "--ollama-url", f"http://127.0.0.1:{BASE}",

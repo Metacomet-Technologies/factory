@@ -10,6 +10,7 @@ pub mod fleet;
 pub mod gpu;
 pub mod host;
 mod kiosk;
+pub mod kvm;
 pub mod network;
 pub mod network_diagnosis;
 pub mod network_history;
@@ -98,6 +99,8 @@ pub struct AppState {
     devices_guard: Arc<AtomicBool>,
     /// factory-gpu host monitoring, in memory only (24 h).
     host: Arc<std::sync::Mutex<host::Store>>,
+    /// factory-kvm's kvmd snapshot reads, in memory only (24 h).
+    kvm: Arc<std::sync::Mutex<kvm::Store>>,
     meter_synced_at_ms: Arc<AtomicI64>,
     retention: Arc<std::sync::Mutex<RequestRetention>>,
     warnings: Arc<RwLock<BTreeMap<String, String>>>,
@@ -178,6 +181,7 @@ impl AppState {
             devices_latest: Default::default(),
             devices_guard: Default::default(),
             host: Default::default(),
+            kvm: Default::default(),
             meter_synced_at_ms: Arc::new(AtomicI64::new(now_ms())),
             retention: Default::default(),
             warnings: Default::default(),
@@ -824,6 +828,58 @@ impl AppState {
     pub fn host_unit_alert_input(&self) -> Option<host::UnitAlertInput> {
         self.host_store().unit_alert_input()
     }
+    /// True when the fleet config marks `id` a satellite.
+    pub fn is_satellite(&self, id: &str) -> bool {
+        self.config
+            .nodes
+            .iter()
+            .any(|n| n.name == id && n.satellite)
+    }
+    /// factory-kvm is served when the fleet config lists it.
+    pub fn kvm_enabled(&self) -> bool {
+        self.config.nodes.iter().any(|n| n.name == kvm::DEVICE_ID)
+    }
+    fn kvm_store(&self) -> std::sync::MutexGuard<'_, kvm::Store> {
+        self.kvm.lock().expect("kvm store")
+    }
+    pub fn kvm_view(&self) -> devices::DeviceView {
+        self.kvm_store().device_view(now_ms())
+    }
+    /// kvmd samples since `since` and the oldest one held.
+    pub fn kvm_history(&self, since: i64, range_ms: i64) -> (Vec<kvm::KvmPoint>, Option<i64>) {
+        let store = self.kvm_store();
+        (store.history(since, range_ms), store.since_ms())
+    }
+    pub fn kvm_alert_input(&self, now: i64) -> Option<kvm::KvmAlertInput> {
+        self.kvm_store().alert_input(now)
+    }
+    /// Reads the kvm snapshot the root helper publishes; never on a request path and
+    /// never SSH itself. A new snapshot is streamed and, with a reading, stored.
+    pub async fn collect_kvm(&self) {
+        let root = self.devices_root.clone();
+        let Ok(read) = tokio::task::spawn_blocking(move || kvm::read_snapshot(&root)).await else {
+            return;
+        };
+        let view = {
+            let mut store = self.kvm_store();
+            if !store.apply(read) {
+                return;
+            }
+            store.device_view(now_ms())
+        };
+        self.emit("devices.sample", &view);
+        if view.kvm.as_ref().is_some_and(|k| k.health.is_some()) {
+            let sample = devices_history::StoredSample::from_view(&view);
+            let result = self
+                .db
+                .write(&self.query_scope, move |db| {
+                    devices_history::record(db, &sample)
+                })
+                .await;
+            self.warning("kvm history", result.err().map(|e| e.to_string()))
+                .await;
+        }
+    }
     /// One host monitoring collection; never on a request path.
     pub async fn collect_host(&self) {
         host::collect(
@@ -1028,6 +1084,7 @@ impl AppState {
             "ups",
             "devices",
             "host",
+            "kvm",
             "network",
             "speedtest",
             "pricing",
@@ -1037,13 +1094,14 @@ impl AppState {
             let seconds = Duration::from_secs;
             let schedule = match kind {
                 "pricing" if self.disable_pricing_collector => None,
+                "kvm" if !self.kvm_enabled() => None,
                 "speedtest" => self
                     .speed_test
                     .as_ref()
                     .map(|c| (network_speed::STARTUP_DELAY, c.interval)),
                 // Retry promptly after clock synchronization; feed attempts stay daily.
                 "pricing" | "clock" => Some((Duration::ZERO, seconds(2))),
-                "gpu" | "devices" => Some((Duration::ZERO, seconds(15))),
+                "gpu" | "devices" | "kvm" => Some((Duration::ZERO, seconds(15))),
                 "ups" => Some((Duration::ZERO, seconds(10))),
                 "database" => Some((Duration::ZERO, seconds(300))),
                 _ => Some((Duration::ZERO, seconds(30))),
@@ -1121,6 +1179,7 @@ impl AppState {
                             }
                             "devices" => state.collect_devices(&mut devices_sampler).await,
                             "host" => state.collect_host().await,
+                            "kvm" => state.collect_kvm().await,
                             "clock" => {
                                 state.check_clock().await;
                             }

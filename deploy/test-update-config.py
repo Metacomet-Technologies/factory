@@ -69,6 +69,29 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(before, {p: p.read_bytes() for p in before})
         self.assertIn(("systemctl", "restart", "factory-backup.timer"), self.calls)
 
+    def test_devices_updates_helpers_and_units_and_runs_each_once(self):
+        for kind in config.DEVICE_HELPERS:
+            self.write(f"usr/local/lib/factory-devices/{kind}-snapshot.py", "old")
+            for suffix in ("service", "timer"):
+                self.write(f"etc/systemd/system/factory-devices-{kind}.{suffix}", "old")
+        self.write("var/lib/factory-devices/kvm.json", "published\n")
+        config.update("devices")
+        root = config.ROOT
+        for path in ("usr/local/lib/factory-devices/kvm-snapshot.py", "etc/systemd/system/factory-devices-kvm.timer"):
+            self.assertEqual((root / path).read_bytes(),
+                             (config.REPO / "deploy/devices" / Path(path).name).read_bytes())
+        # Published snapshots are state, not code.
+        self.assertEqual((root / "var/lib/factory-devices/kvm.json").read_text(), "published\n")
+        for kind in ("smart", "maintenance", "kvm"):
+            self.assertIn(("systemctl", "stop", f"factory-devices-{kind}.timer"), self.calls)
+            self.assertIn(("systemctl", "restart", f"factory-devices-{kind}.timer"), self.calls)
+            self.assertIn(("systemctl", "start", f"factory-devices-{kind}.service"), self.calls)
+        # A running oneshot never blocks the update: only timers are checked and stopped.
+        self.assertFalse(any(c[1:3] == ("stop", "factory-devices-kvm.service") for c in self.calls))
+        snapshot = next((root / "var/backups/factory-config").iterdir())
+        config.restore(snapshot)
+        self.assertEqual((root / "usr/local/lib/factory-devices/kvm-snapshot.py").read_text(), "old")
+
     def test_reboot_preserves_enforce_mode_and_only_probes_observe(self):
         policy = {"node": "factory-gpu", "mode": "enforce", "calendar": "*-*-* 06:00 America/New_York"}
         path = self.write("etc/factory-reboot/node.conf", json.dumps(policy))

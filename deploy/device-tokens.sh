@@ -57,7 +57,7 @@ enroll() {
         esac
     done
     [[ $device =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || fail 'Device id must match ^[a-z0-9][a-z0-9-]{0,62}$.'
-    case $device in factory-gpu|fs|smart|cpu|telemetry) fail "Device id $device is reserved." ;; esac
+    case $device in factory-gpu|factory-kvm|fs|smart|cpu|telemetry) fail "Device id $device is reserved." ;; esac
     [[ $label =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || fail 'Label must be 1-64 characters from A-Z a-z 0-9 . _ : -'
     preflight
     [[ ! -t 0 ]] || fail "Pipe the token on stdin (op read ... | gpu-ssh 'sudo bash ... --enroll-device $device')."

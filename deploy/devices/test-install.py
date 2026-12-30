@@ -79,8 +79,10 @@ class InstallerTest(unittest.TestCase):
             "daemon-reload",
             "enable --now factory-devices-smart.timer",
             "enable --now factory-devices-maintenance.timer",
+            "enable --now factory-devices-kvm.timer",
             "start factory-devices-maintenance.service",
             "start factory-devices-smart.service",
+            "start factory-devices-kvm.service",
         ])
         helper = self.root / "usr/local/lib/factory-devices/smart-snapshot.py"
         self.assertEqual(helper.read_bytes(), (here / "smart-snapshot.py").read_bytes())
@@ -92,7 +94,7 @@ class InstallerTest(unittest.TestCase):
         self.assertNotIn("smartctl", calls)
         self.assertIn("enable --now factory-devices-smart.timer", calls)
         self.assertIn("enable --now factory-devices-maintenance.timer", calls)
-        for name in ("maintenance-snapshot.py", "smart-snapshot.py"):
+        for name in ("maintenance-snapshot.py", "smart-snapshot.py", "kvm-snapshot.py"):
             self.assertEqual((self.root / "usr/local/lib/factory-devices" / name).read_bytes(),
                              (here / name).read_bytes())
         preflight = self.run_install("--preflight")
@@ -103,7 +105,7 @@ class InstallerTest(unittest.TestCase):
         self.assertNotEqual(self.run_install("--preflight").returncode, 0)
 
     def test_failed_first_snapshot_fails_the_install(self):
-        for kind in ("maintenance", "smart"):
+        for kind in ("maintenance", "smart", "kvm"):
             with self.subTest(kind=kind):
                 self.env["FAKE_SYSTEMCTL_FAIL"] = f"start factory-devices-{kind}.service"
                 failed = self.run_install()
@@ -221,6 +223,9 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse((helper.parent / "maintenance-snapshot.py").exists())
         self.assertFalse((self.root / "etc/systemd/system/factory-devices-maintenance.timer").exists())
         self.assertIn("disable --now factory-devices-maintenance.timer", (self.root / "calls").read_text())
+        self.assertFalse((helper.parent / "kvm-snapshot.py").exists())
+        self.assertFalse((self.root / "etc/systemd/system/factory-devices-kvm.timer").exists())
+        self.assertIn("disable --now factory-devices-kvm.timer", (self.root / "calls").read_text())
 
     def test_reinstall_rollback_preserves_existing_maintenance_artifacts(self):
         first = self.run_install()
@@ -400,6 +405,87 @@ class MaintenanceTest(unittest.TestCase):
             self.assertEqual(module.entry("nvme0n1", {
                 "nvme_smart_health_information_log": {"unsafe_shutdowns": value}})["unsafe_shutdowns"], value)
         self.assertNotIn("unsafe_shutdowns", module.entry("sda", {}))
+
+
+class KvmTest(unittest.TestCase):
+    """kvm-snapshot.py with FACTORY_KVM_COMMAND standing in for SSH to factory-kvm."""
+
+    fixture = here.parent.parent / "factory-api/tests/fixtures/kvm/kvmd-info-hw.json"
+
+    def setUp(self):
+        self.assertNotEqual(os.geteuid(), 0, "Run fake-root tests unprivileged")
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def snapshot(self, script):
+        """Runs the helper with a fake remote command; returns the published snapshot."""
+        remote = self.root / "remote.py"
+        remote.write_text(f"import sys, time\n{script}\n")
+        env = {"PATH": os.environ.get("PATH", ""), "FACTORY_DEVICES_ROOT": str(self.root),
+               "FACTORY_KVM_COMMAND": json.dumps([sys.executable, "-I", str(remote)])}
+        result = subprocess.run([sys.executable, "-I", str(here / "kvm-snapshot.py")],
+                                env=env, capture_output=True, text=True, check=False)
+        # Unreachable or broken, the unit still succeeds and stays quiet.
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        destination = self.root / "var/lib/factory-devices/kvm.json"
+        self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o640)
+        text = destination.read_text()
+        self.assertNotIn("secret", text)
+        payload = json.loads(text)
+        self.assertEqual(payload["schema"], 1)
+        self.assertIsInstance(payload["observed_at_ms"], int)
+        return payload
+
+    def test_live_answer_is_allowlisted(self):
+        body = json.loads(self.fixture.read_text())
+        body["result"]["hw"]["health"]["extra"] = "secret"
+        body["result"]["hw"]["health"]["cpu"]["percent"] = True
+        body["result"]["secret"] = {"token": "secret"}
+        payload = self.snapshot(f"sys.stdout.write({json.dumps(body)!r})")
+        self.assertEqual(payload["availability"], "available")
+        hw = payload["kvmd"]["result"]["hw"]
+        self.assertNotIn("serial", hw["platform"])
+        self.assertNotIn("100000007945C068", json.dumps(payload))
+        self.assertEqual(hw["platform"], {"base": "Raspberry Pi Compute Module 4 Rev 1.1", "board": "rpi4",
+                                          "model": "v4mini", "type": "rpi", "video": "hdmi"})
+        # A boolean is not a CPU percentage.
+        self.assertNotIn("percent", hw["health"]["cpu"])
+        self.assertEqual(hw["health"]["mem"], {"available": 1374384128, "percent": 26.9, "total": 1880272896})
+        self.assertEqual(hw["health"]["temp"], {"cpu": 41.868})
+        self.assertEqual(hw["health"]["throttling"]["parsed_flags"]["undervoltage"], {"now": False, "past": False})
+
+    def test_unreachable_and_errors_publish_fixed_text_only(self):
+        cases = [
+            ("sys.stderr.write('secret banner'); sys.exit(255)", "unreachable", "exit 255"),
+            ("sys.stdout.write('secret'); sys.exit(7)", "error", "exited 7"),
+            ("sys.stdout.write('secret not json')", "error", "not JSON"),
+            ("sys.stdout.write('{\"ok\": false, \"result\": {\"error\": \"secret\"}}')", "error", "not ok"),
+            ("sys.stdout.write('[1]')", "error", "not ok"),
+        ]
+        for script, availability, error in cases:
+            with self.subTest(script=script):
+                payload = self.snapshot(script)
+                self.assertEqual(payload["availability"], availability)
+                self.assertIn(error, payload["error"])
+                self.assertNotIn("kvmd", payload)
+
+    def test_hung_ssh_is_unreachable(self):
+        spec = importlib.util.spec_from_file_location("kvm_snapshot", here / "kvm-snapshot.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.TIMEOUT = 0.5
+        result = module.read([sys.executable, "-c", "import time; time.sleep(5)"])
+        self.assertEqual(result["availability"], "unreachable")
+        self.assertEqual(module.read(["/no/such/ssh"])["availability"], "error")
+        argv = module.command(pathlib.Path("/var/lib/factory-devices"))
+        self.assertEqual(argv[0], "ssh")
+        self.assertIn("BatchMode=yes", argv)
+        self.assertIn("root@factory-kvm", argv)
+        self.assertTrue(argv[-1].startswith("curl -s --max-time 5 --unix-socket /run/kvmd/kvmd.sock "))
+        self.assertNotIn("https", " ".join(argv))
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import { chartPoints, metricText } from "../lib/devices";
 import { initialLiveState, parseEvent, streamReducer } from "../api/stream";
 import type { DeviceHistory, DeviceView, Metric } from "../api/types";
 import { fixtures } from "../../mock/fixtures";
+import { siteFixtures } from "../../mock/site-fixtures";
 
 const metric = (
   value: number | null,
@@ -754,5 +755,65 @@ describe("devices page", () => {
     expect(
       screen.getByRole("heading", { name: "Your local compute. In focus." }),
     ).toBeInTheDocument();
+  });
+});
+
+describe("factory-kvm", () => {
+  const page = (outage: boolean, edit?: (view: DeviceView) => void) => {
+    const now = 1_798_600_000_000;
+    const site = siteFixtures(outage, "24h", "1h", now);
+    const view = structuredClone(site.kvmView);
+    edit?.(view);
+    return render(
+      <DevicesPage
+        deviceId="factory-kvm"
+        view={view}
+        history={site.kvmHistory}
+        range="1h"
+        setRange={() => {}}
+        error={null}
+        loading={false}
+        connected
+        live
+        now={now}
+      />,
+    );
+  };
+
+  it("shows kvmd readings, flags and platform, and only the panels kvmd fills", () => {
+    page(false, (view) => {
+      view.kvm!.health!.throttling!.throttled = { now: true, past: true };
+      view.kvm!.health!.throttling!.undervoltage = { now: false, past: true };
+    });
+    const kvm = within(screen.getByRole("region", { name: "PiKVM" }));
+    expect(kvm.getByText("Reachable")).toBeInTheDocument();
+    expect(kvm.getByLabelText("Warning: throttled now")).toHaveTextContent("Now");
+    expect(kvm.getByText("Since boot")).toBeInTheDocument();
+    expect(
+      kvm.getByText("v4mini · Raspberry Pi Compute Module 4 Rev 1.1 · rpi4"),
+    ).toBeInTheDocument();
+    expect(kvm.getByText("1.3 GiB free of 1.8 GiB")).toBeInTheDocument();
+    expect(screen.getByText(/Host summary · Live · PiKVM · satellite/)).toBeInTheDocument();
+    expect(screen.getByText("PiKVM history")).toBeInTheDocument();
+    for (const absent of [
+      "Filesystems",
+      "Drives",
+      "Network & disk I/O",
+      "Pressure & services",
+      "Agent link",
+      "Maintenance",
+      "Load",
+    ])
+      expect(screen.queryByText(absent)).not.toBeInTheDocument();
+  });
+
+  it("shows an unreachable PiKVM as stored and neutral, not failing", () => {
+    page(true);
+    const kvm = within(screen.getByRole("region", { name: "PiKVM" }));
+    expect(kvm.getByText("Unreachable")).toBeInTheDocument();
+    expect(kvm.getByText("ssh could not connect (exit 255)")).toBeInTheDocument();
+    expect(screen.getByText(/Host summary · Stored · PiKVM/)).toBeInTheDocument();
+    expect(screen.getByText("unknown")).toBeInTheDocument();
+    expect(kvm.queryByText("CPU temperature")).not.toBeInTheDocument();
   });
 });

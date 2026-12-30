@@ -145,6 +145,12 @@ async fn dispatch(State(mut state): State<AppState>, request: Request<Body>) -> 
             DeviceRoute::History(id) if id == devices::DEVICE_ID => {
                 device_history(&state, request).await
             }
+            DeviceRoute::Current(id) if id == crate::kvm::DEVICE_ID && state.kvm_enabled() => {
+                Json(state.kvm_view()).into_response()
+            }
+            DeviceRoute::History(id) if id == crate::kvm::DEVICE_ID && state.kvm_enabled() => {
+                history_for(&state, &id, request).await
+            }
             DeviceRoute::Current(id) if state.known_device(&id) => {
                 remote_device_current(&state, &id).await.into_response()
             }
@@ -376,6 +382,12 @@ async fn devices_list(state: &AppState) -> Json<DeviceList> {
     for remote in state.remote_views(view.generated_at_ms).await {
         devices.push(remote.summary());
     }
+    if state.kvm_enabled() {
+        devices.push(state.kvm_view().summary());
+    }
+    for device in &mut devices {
+        device.satellite = state.is_satellite(&device.device_id);
+    }
     Json(crate::devices::DeviceList {
         generated_at_ms: view.generated_at_ms,
         devices,
@@ -384,15 +396,20 @@ async fn devices_list(state: &AppState) -> Json<DeviceList> {
 
 #[utoipa::path(get, path="/v1/devices/factory-gpu", responses((status=200, description="OK", body=DeviceView),(status=404, description="Not found", body=ApiError)))]
 async fn device_current(state: &AppState) -> Json<DeviceView> {
-    Json(state.devices_view().await)
+    let mut view = state.devices_view().await;
+    view.satellite = state.is_satellite(&view.device.device_id);
+    Json(view)
 }
 
 /// An enrolled remote device: stale after 45 s of transport or collection age, and
 /// `unknown` until its first fresh sample since factory-api started. `factory-gpu`
-/// is served the same way at its literal path.
+/// is served the same way at its literal path. `factory-kvm` is read over SSH by a
+/// factory-gpu timer and carries `kvm` (docs/devices.md).
 #[utoipa::path(get, path="/v1/devices/{device_id}", params(("device_id"=String, Path)), responses((status=200, description="OK", body=DeviceView),(status=404, description="Not found", body=ApiError)))]
 async fn remote_device_current(state: &AppState, device_id: &str) -> Json<DeviceView> {
-    Json(state.remote.view(device_id, now_ms()).await)
+    let mut view = state.remote.view(device_id, now_ms()).await;
+    view.satellite = state.is_satellite(device_id);
+    Json(view)
 }
 
 fn device_range(request: &Request<Body>) -> Result<(String, i64, i64, bool), String> {
@@ -441,6 +458,11 @@ async fn history_for(state: &AppState, device_id: &str, request: Request<Body>) 
     } else {
         (vec![], None)
     };
+    let (kvm, kvm_since_ms) = if device_id == crate::kvm::DEVICE_ID {
+        state.kvm_history(since, now - since)
+    } else {
+        (vec![], None)
+    };
     match points {
         Ok(points) => Json(DeviceHistory {
             device_id: device_id.into(),
@@ -449,6 +471,8 @@ async fn history_for(state: &AppState, device_id: &str, request: Request<Body>) 
             points,
             monitoring,
             monitoring_since_ms,
+            kvm,
+            kvm_since_ms,
         })
         .into_response(),
         Err(failure) => error(
@@ -1078,16 +1102,80 @@ mod tests {
     use axum::http::StatusCode;
 
     async fn state() -> AppState {
+        state_with(crate::fleet::Config { nodes: vec![] }).await
+    }
+
+    async fn state_with(config: crate::fleet::Config) -> AppState {
         let directory = tempfile::tempdir().unwrap();
         pricing::migrate(directory.path().join("pricing.db")).unwrap();
         AppState::new(
             "http://127.0.0.1:1".into(),
             directory.path().join("requests.db"),
             directory.path().join("pricing.db"),
-            crate::fleet::Config { nodes: vec![] },
+            config,
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn factory_kvm_is_a_listed_satellite_read_from_the_published_snapshot() {
+        let config = crate::fleet::Config::parse(
+            "[[nodes]]\nname = \"factory-kvm\"\nsatellite = true\nservices = []\n",
+        )
+        .unwrap();
+        let mut state = state_with(config).await;
+        let root = tempfile::tempdir().unwrap();
+        let kvmd: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/kvm/kvmd-info-hw.json")).unwrap();
+        let snapshot = serde_json::json!({
+            "schema": 1, "observed_at_ms": now_ms(), "availability": "available", "kvmd": kvmd,
+        });
+        let path = root.path().join(crate::kvm::SNAPSHOT);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, snapshot.to_string()).unwrap();
+        state.devices_root = root.path().into();
+        // The background collector reads the file; requests only read memory.
+        state.collect_kvm().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server =
+            tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+        let get = |path: &str| {
+            let url = format!("{url}{path}");
+            async move {
+                reqwest::get(url)
+                    .await
+                    .unwrap()
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+        let list = get("/v1/devices").await;
+        let devices = list["devices"].as_array().unwrap();
+        assert_eq!(devices.len(), 2, "{list}");
+        assert_eq!(devices[0]["device_id"], "factory-gpu");
+        assert_eq!(devices[0]["satellite"], false);
+        assert_eq!(devices[1]["device_id"], "factory-kvm");
+        assert_eq!(devices[1]["satellite"], true);
+        assert_eq!(devices[1]["health"], "healthy");
+        assert_eq!(devices[1]["href"], "/devices/factory-kvm");
+        let view = get("/v1/devices/factory-kvm").await;
+        assert_eq!(view["satellite"], true);
+        assert_eq!(view["kvm"]["availability"], "available");
+        assert_eq!(view["kvm"]["health"]["cpu_temp_c"], 41.868);
+        assert_eq!(view["kvm"]["platform"]["model"], "v4mini");
+        assert_eq!(view["device"]["memory"]["total"]["value"], 1_880_272_896.0);
+        assert_eq!(view["ingest"], serde_json::Value::Null);
+        let history = get("/v1/devices/factory-kvm/history?range=24h").await;
+        assert_eq!(history["kvm"].as_array().unwrap().len(), 1, "{history}");
+        assert_eq!(history["kvm"][0]["throttled"], false);
+        assert_eq!(
+            get("/v1/devices/factory-gpu").await["kvm"],
+            serde_json::Value::Null
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -1140,6 +1228,13 @@ mod tests {
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         let body: serde_json::Value = missing.json().await.unwrap();
         assert_eq!(body["error"]["code"], "unknown_device");
+        // Not in the fleet config, so not served.
+        let kvm = client
+            .get(format!("{url}/v1/devices/factory-kvm"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(kvm.status(), StatusCode::NOT_FOUND);
         let range = client
             .get(format!("{url}/v1/devices/factory-gpu/history?range=30d"))
             .send()

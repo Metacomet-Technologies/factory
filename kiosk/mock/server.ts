@@ -112,7 +112,7 @@ createServer((request, response) => {
     (url.pathname.startsWith("/v1/ups/") &&
       range !== null &&
       !["1h", "24h", "7d", "30d", "365d"].includes(range)) ||
-    (url.pathname === "/v1/devices/factory-gpu/history" &&
+    (/^\/v1\/devices\/factory-(gpu|kvm)\/history$/.test(url.pathname) &&
       range !== null &&
       !["1h", "24h", "7d"].includes(range)) ||
     (url.pathname === "/v1/network/history" &&
@@ -150,6 +150,8 @@ createServer((request, response) => {
     "/v1/devices": site.devices,
     "/v1/devices/factory-gpu": site.deviceView,
     "/v1/devices/factory-gpu/history": site.deviceHistory,
+    "/v1/devices/factory-kvm": site.kvmView,
+    "/v1/devices/factory-kvm/history": site.kvmHistory,
     "/v1/network": network.status,
     "/v1/network/history": network.history,
     "/v1/network/speed-tests": network.speedTests,

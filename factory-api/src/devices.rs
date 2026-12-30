@@ -314,6 +314,14 @@ pub struct DeviceView {
     /// remote devices and before the first 30 s collection.
     #[serde(default)]
     pub monitoring: Option<crate::host::HostMonitoring>,
+    /// factory-kvm only: its kvmd reading, read over SSH from factory-gpu
+    /// (docs/devices.md). Null for every other device.
+    #[serde(default)]
+    pub kvm: Option<crate::kvm::KvmView>,
+    /// True for a satellite node (`satellite = true` in the fleet config): optional
+    /// to the factory, so its problems only warn and its being off is expected.
+    #[serde(default)]
+    pub satellite: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -421,6 +429,9 @@ pub struct DeviceSummary {
     pub device_id: String,
     pub health: HealthStatus,
     pub href: String,
+    /// Same as `DeviceView.satellite`.
+    #[serde(default)]
+    pub satellite: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -799,6 +810,8 @@ pub fn unavailable(now: i64) -> DeviceView {
         maintenance: None,
         ingest: None,
         monitoring: None,
+        kvm: None,
+        satellite: false,
     };
     view.device.health = assess(&view.device, now);
     view
@@ -1035,6 +1048,7 @@ impl DeviceView {
             device_id: self.device.device_id.clone(),
             health: self.device.health.status,
             href: format!("/devices/{}", self.device.device_id),
+            satellite: self.satellite,
         }
     }
 }
@@ -2693,6 +2707,8 @@ pub fn sample_timeout(
         maintenance: Some(slow.maintenance.clone()),
         ingest: None,
         monitoring: None,
+        kvm: None,
+        satellite: false,
     }
 }
 

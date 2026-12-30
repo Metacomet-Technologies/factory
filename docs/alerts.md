@@ -96,6 +96,8 @@ test in `#factory-alerts`. Payload tests do not prove Slack's rendered layout.
 | `systemd:restart_loop:<unit>` | systemd restarted the service automatically 3 or more times in 15 min (`NRestarts`); clears once 15 min pass without an automatic restart | warning | `systemctl show` `NRestarts` |
 | `devices:fan:<name>` | a factory-gpu fan that has reported above 0 rpm reads 0 rpm or is missing in 2 consecutive slow samples; clears after 2 spinning samples | warning | `/sys/class/hwmon` fans (5 min slow sample) |
 | `devices:fs:<id>:filling` | 3 consecutive slow samples project the filesystem full within 24 h from a sustained 2 h growth trend while under 25 % is free; clears after 3 samples projecting 48 h or more, or without a sustained trend | warning | factory-gpu filesystem capacity (5 min slow sample) |
+| `devices:factory-kvm:kvmd:temperature` | kvmd's `hw.health.temp.cpu` is 80 °C or more in 3 consecutive fresh samples (1 min apart); clears after 3 consecutive samples below 75 °C, so readings from 75 to 80 °C hold it open | warning | factory-kvm kvmd over SSH (`kvm.json`, 1 min) |
+| `devices:factory-kvm:kvmd:throttling` | kvmd reports `undervoltage`, `freq_capped` or `throttled` with `now: true` in 3 consecutive fresh samples; clears after 3 consecutive samples with every `now` flag false | warning | factory-kvm kvmd over SSH (`kvm.json`, 1 min) |
 | `meter:sync` | no successful meter sync for 5 min (10 cycles) | warning | factory-api meter sync |
 | `pricing:<family>:<model>` | `pricing.changed`: a new reference model is pending | info | pricing DB |
 | `backup:status` | status is unavailable/unreadable, a backup or off-site push failed, a pending marker is stuck for 2 h, local success is older than 26 h, or the off-site recovery point is older than 26 h | warning | `/var/lib/factory-backup-status/status.json` |
@@ -202,6 +204,17 @@ P-state above P8 (P0 to P7); P8 or deeper (P12) is fine. They show
 `hw_slowdown` as soon as a hardware slowdown run is active, before the alert's
 5 min. PCIe current versus max is shown, not flagged: the driver drops the link
 to gen 1 when the bus is idle, so the comparison means something only under load.
+
+### factory-kvm alerts
+
+factory-kvm (the PiKVM) is a satellite. These two keys are its only alerts;
+CPU, memory, platform and past flags are chart only, and its being off is the
+fleet's one-time `node:factory-kvm` info notice. Each needs 3 consecutive fresh
+kvmd readings, counted per helper snapshot, so the 30 s engine never counts one
+snapshot twice. An unreachable or failing read, a snapshot older than 3 min, or
+fleet reporting factory-kvm offline neither opens nor clears either alert:
+open alerts hold, and a missing reading breaks a run, so recovery needs 3 real
+readings. Details are in [devices.md](devices.md#phase-3-factory-kvm).
 
 ### Unclean shutdown notice (MET-217)
 

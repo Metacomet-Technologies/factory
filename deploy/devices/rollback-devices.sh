@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Restore the SMART helper files from an install snapshot. Does not run smartctl.
+# Restore the SMART, maintenance and kvm helper files from an install snapshot.
+# Does not run smartctl or SSH.
 set -Eeuo pipefail
 umask 0027
 root=
@@ -31,5 +32,12 @@ fi
 restore maintenance-snapshot.py "$lib/maintenance-snapshot.py"
 restore factory-devices-maintenance.service "$units/factory-devices-maintenance.service"
 restore factory-devices-maintenance.timer "$units/factory-devices-maintenance.timer"
+if [[ -f $snapshot/factory-devices-kvm.timer.absent ]]; then
+    systemctl disable --now factory-devices-kvm.timer
+    systemctl stop factory-devices-kvm.service
+fi
+restore kvm-snapshot.py "$lib/kvm-snapshot.py"
+restore factory-devices-kvm.service "$units/factory-devices-kvm.service"
+restore factory-devices-kvm.timer "$units/factory-devices-kvm.timer"
 systemctl daemon-reload
 echo "Restored device helper files from $snapshot"

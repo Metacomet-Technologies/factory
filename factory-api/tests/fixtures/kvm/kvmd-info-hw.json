@@ -1,0 +1,29 @@
+{
+  "ok": true,
+  "result": {
+    "hw": {
+      "health": {
+        "cpu": { "percent": 36 },
+        "mem": { "available": 1374384128, "percent": 26.9, "total": 1880272896 },
+        "temp": { "cpu": 41.868 },
+        "throttling": {
+          "ignore_past": true,
+          "parsed_flags": {
+            "freq_capped": { "now": false, "past": false },
+            "throttled": { "now": false, "past": false },
+            "undervoltage": { "now": false, "past": false }
+          },
+          "raw_flags": 0
+        }
+      },
+      "platform": {
+        "base": "Raspberry Pi Compute Module 4 Rev 1.1",
+        "board": "rpi4",
+        "model": "v4mini",
+        "serial": "100000007945C068",
+        "type": "rpi",
+        "video": "hdmi"
+      }
+    }
+  }
+}

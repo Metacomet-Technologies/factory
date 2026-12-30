@@ -21,6 +21,7 @@ import { Panel } from "./ui/panel";
 import { ResourceState } from "./sections";
 import { GpuDetailsPanels } from "./gpu-details";
 import { HostMonitoringPanels } from "./host-monitoring";
+import { KvmPanels } from "./kvm";
 import { RangeToggle } from "./ui/range-toggle";
 import { Stat, StatGrid } from "./ui/stat";
 import { StatusChip, type Tone } from "./ui/status-chip";
@@ -213,10 +214,14 @@ export default function DevicesPage({
   const node =
     posture?.availability === "available" || posture?.availability === "stale" ? posture : null;
   const remote = view?.ingest != null;
+  // factory-kvm: kvmd over SSH, not an agent or the local collector.
+  const kvm = view?.kvm ?? null;
   const link = view && remote ? linkState(view, now) : null;
   const status = host?.health.status;
-  // A remote frame is labeled Live only while its agent link is live.
-  const current = live && (link == null || link === "live");
+  // A remote frame is labeled Live only while its agent link is live, factory-kvm only
+  // while kvmd answers.
+  const current =
+    live && (link == null || link === "live") && (kvm == null || kvm.availability === "available");
   return (
     <main id="main" className="dashboard devices-page">
       <PageHeader
@@ -238,7 +243,9 @@ export default function DevicesPage({
         <div className="device-grid">
           <Panel
             title={host.identity.hostname ?? host.device_id}
-            subtitle={`Host summary · ${current ? "Live" : "Stored"} · up ${metricText(host.identity.uptime)}`}
+            subtitle={`Host summary · ${current ? "Live" : "Stored"} · ${
+              kvm ? "PiKVM · satellite" : `up ${metricText(host.identity.uptime)}`
+            }`}
             icon={<HardDrive />}
             index={0}
             className="device-summary"
@@ -254,7 +261,7 @@ export default function DevicesPage({
             }
             aria-label="Host summary"
           >
-            <StatGrid columns={4}>
+            <StatGrid columns={kvm ? 3 : 4}>
               <MetricStat label="CPU" metric={host.cpu.utilization} size="lg" />
               <MetricStat label="Memory used" metric={host.memory.used} size="lg" />
               <MetricStat
@@ -271,7 +278,7 @@ export default function DevicesPage({
                         : undefined
                 }
               />
-              <MetricStat label="Load" metric={host.cpu.load1} size="lg" />
+              {!kvm && <MetricStat label="Load" metric={host.cpu.load1} size="lg" />}
             </StatGrid>
             <MeterBar
               label="CPU utilization"
@@ -330,7 +337,19 @@ export default function DevicesPage({
             />
           )}
 
-          {!remote && (
+          {kvm && (
+            <KvmPanels
+              kvm={kvm}
+              history={history}
+              historyLoading={historyLoading}
+              historyError={historyError}
+              range={range}
+              setRange={setRange}
+              now={now}
+            />
+          )}
+
+          {!remote && !kvm && (
             <HostMonitoringPanels
               monitoring={view?.monitoring}
               history={history}
@@ -342,12 +361,21 @@ export default function DevicesPage({
             />
           )}
 
-          <Panel title="Memory" subtitle="RAM and swap" icon={<MemoryStick />} index={2}>
+          <Panel
+            title="Memory"
+            subtitle={kvm ? "RAM" : "RAM and swap"}
+            icon={<MemoryStick />}
+            index={2}
+          >
             <StatGrid columns={2}>
               <MetricStat label="Total" metric={host.memory.total} size="sm" />
               <MetricStat label="Available" metric={host.memory.available} size="sm" />
-              <MetricStat label="Swap total" metric={host.memory.swap_total} size="sm" />
-              <MetricStat label="Swap free" metric={host.memory.swap_free} size="sm" />
+              {!kvm && (
+                <>
+                  <MetricStat label="Swap total" metric={host.memory.swap_total} size="sm" />
+                  <MetricStat label="Swap free" metric={host.memory.swap_free} size="sm" />
+                </>
+              )}
             </StatGrid>
             <MeterBar
               label="Memory used"
@@ -366,274 +394,291 @@ export default function DevicesPage({
             />
           </Panel>
 
-          <Panel title="Network & disk I/O" subtitle="Current rates" icon={<Network />} index={3}>
-            <StatGrid columns={2}>
-              <MetricStat label="Net rx" metric={host.network.rx} size="sm" />
-              <MetricStat label="Net tx" metric={host.network.tx} size="sm" />
-              <MetricStat label="Disk read" metric={host.disk_io.read} size="sm" />
-              <MetricStat label="Disk write" metric={host.disk_io.write} size="sm" />
-            </StatGrid>
-            <KeyValue
-              rows={[
-                ["I/O wait", metricText(host.cpu.iowait)],
-                ["Load 5 / 15", `${metricText(host.cpu.load5)} / ${metricText(host.cpu.load15)}`],
-              ]}
-            />
-          </Panel>
-
-          <Panel title="Filesystems" subtitle="Space and inodes" icon={<HardDrive />} index={4}>
-            {host.filesystems.length === 0 ? (
-              <p className="empty">No filesystems reported.</p>
-            ) : (
-              <ul className="device-list">
-                {host.filesystems.map((fs) => (
-                  <li key={fs.id}>
-                    <div className="row">
-                      <strong>{fs.mountpoint}</strong>
-                      <span className="muted">
-                        {metricText(fs.used)} of {metricText(fs.size)} · inodes{" "}
-                        {metricText(fs.inodes_used_percent)}
-                      </span>
-                    </div>
-                    <MeterBar
-                      label={`${fs.mountpoint} used`}
-                      value={fs.used_percent.value}
-                      tone={percentTone(fs.used_percent.value, 80, 90)}
-                    />
-                    {fs.fill && fs.fill.bytes_per_hour > 0 && (
-                      <p
-                        className={
-                          fs.fill.sustained &&
-                          fs.fill.hours_to_full != null &&
-                          fs.fill.hours_to_full < 24
-                            ? "status-warn"
-                            : "muted"
-                        }
-                      >
-                        Growing {metricText({ ...fs.used, value: fs.fill.bytes_per_hour })}/h over{" "}
-                        {ms(fs.fill.window_ms)}
-                        {fs.fill.hours_to_full == null
-                          ? ""
-                          : ` · full in about ${ms(fs.fill.hours_to_full * 3_600_000)}`}
-                        {fs.fill.sustained ? "" : " · one-off writes, not a trend"}
-                      </p>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Panel>
-
-          <Panel title="Drives" subtitle="SMART and wear" icon={<Cpu />} index={5}>
-            {host.drives.length === 0 ? (
-              <p className="empty">No physical drives reported.</p>
-            ) : (
-              <ul className="device-list">
-                {host.drives.map((drive) => (
-                  <li key={drive.id}>
-                    <div className="row">
-                      <strong>{drive.model ?? drive.kernel}</strong>
-                      <StatusChip
-                        tone={
-                          drive.media_critical || drive.smart.passed === false
-                            ? "fail"
-                            : drive.smart.passed
-                              ? "ok"
-                              : "neutral"
-                        }
-                      >
-                        SMART {availabilityText(drive.smart.availability)}
-                        {drive.smart.passed == null
-                          ? ""
-                          : drive.smart.passed
-                            ? " · passed"
-                            : " · failed"}
-                      </StatusChip>
-                    </div>
-                    <p className="muted">
-                      {drive.id} · {metricText(drive.size)} · spare{" "}
-                      {metricText(drive.available_spare)} · media errors{" "}
-                      {metricText(drive.media_errors)} · {metricText(drive.temperature)}
-                      {drive.smart.availability === "unsupported"
-                        ? ". Unsupported SMART is not evidence this drive is healthy."
-                        : ""}
-                    </p>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Panel>
-
-          <Panel title="Cooling" subtitle="Sensors and fans" icon={<Thermometer />} index={6}>
-            {host.cooling.temperatures.length === 0 && host.cooling.fans.length === 0 ? (
-              <p className="empty">
-                Sensors {availabilityText(host.cooling.temperatures_availability)} · fans{" "}
-                {availabilityText(host.cooling.fans_availability)}
-              </p>
-            ) : (
-              <KeyValue
-                rows={[...host.cooling.temperatures, ...host.cooling.fans].map(
-                  (item) => [item.name, metricText(item.metric)] as const,
-                )}
-              />
-            )}
-            {host.gpus.length > 0 && (
-              <KeyValue
-                rows={host.gpus.map(
-                  (gpu) =>
-                    [
-                      `GPU ${gpu.index}`,
-                      `${metricText(gpu.utilization)} · ${metricText(gpu.memory_used)} of ${metricText(gpu.memory_total)} · ${metricText(gpu.temperature)} · ${metricText(gpu.power)}`,
-                    ] as const,
-                )}
-              />
-            )}
-          </Panel>
-
-          {maintenance && (
-            <Panel
-              title="Maintenance"
-              subtitle={
-                remote ? "Backup, reboot, clock" : "Node posture · backup, reboot, clock, power"
-              }
-              icon={<Wrench />}
-              index={7}
-              className="max-sm:col-span-full"
-            >
-              {!remote && (
-                <>
-                  <p className="muted">
-                    Maintenance snapshot:{" "}
-                    {posture?.availability === "not_published"
-                      ? "not yet published"
-                      : `${availabilityText(posture?.availability ?? "unsupported")}${
-                          node
-                            ? ` · observed ${seen(node.observed_at_ms, now)}`
-                            : " · no readable snapshot"
-                        }`}
-                    {posture && "error" in posture ? ` · ${posture.error}` : ""}
-                  </p>
-                  <KeyValue
-                    className={node?.availability === "stale" ? "muted" : undefined}
-                    rows={[
-                      [
-                        "Pending updates",
-                        node?.updates.availability === "available"
-                          ? `${node.updates.security} security · ${node.updates.other} other`
-                          : (node?.updates.availability ?? "unavailable"),
-                      ],
-                      [
-                        "Held packages",
-                        node?.held.availability === "available"
-                          ? node.held.packages.join(", ") || "None"
-                          : (node?.held.availability ?? "unavailable"),
-                      ],
-                      ...(
-                        [
-                          ["unattended_upgrades", "unattended-upgrades"],
-                          ["fstrim_timer", "fstrim.timer"],
-                          ["smartd", "smartd"],
-                        ] as const
-                      ).map(([key, label]) => {
-                        const state = node?.services[key] ?? "unknown";
-                        return [
-                          label,
-                          <StatusChip
-                            key={key}
-                            tone={state === "enabled" ? "ok" : "warn"}
-                            aria-label={
-                              state === "enabled" ? undefined : `Warning: ${label} ${state}`
-                            }
-                          >
-                            {state}
-                          </StatusChip>,
-                        ] as const;
-                      }),
-                      [
-                        "Unattended auto-reboot",
-                        node?.unattended_auto_reboot.availability === "available" ? (
-                          <StatusChip
-                            key="unattended-auto-reboot"
-                            tone={node.unattended_auto_reboot.value ? "warn" : "neutral"}
-                            aria-label={
-                              node.unattended_auto_reboot.value
-                                ? "Warning: unattended auto-reboot enabled"
-                                : undefined
-                            }
-                          >
-                            {node.unattended_auto_reboot.value ? "On" : "Off"}
-                          </StatusChip>
-                        ) : (
-                          (node?.unattended_auto_reboot.availability ?? "unavailable")
-                        ),
-                      ],
-                      [
-                        "Tailscale auto-update",
-                        node?.tailscale_auto_update.availability === "available"
-                          ? `Check ${node.tailscale_auto_update.check ? "on" : "off"} · apply ${node.tailscale_auto_update.apply ? "on" : "off"}`
-                          : (node?.tailscale_auto_update.availability ?? "unavailable"),
-                      ],
-                      [
-                        "Journal size",
-                        node?.journal_bytes.availability === "available"
-                          ? number(node.journal_bytes.value / 1024 ** 2, "MiB")
-                          : (node?.journal_bytes.availability ?? "unavailable"),
-                      ],
-                      ...host.drives.map(
-                        (drive) =>
-                          [
-                            `${drive.kernel} unsafe shutdowns`,
-                            drive.unsafe_shutdowns == null ? "—" : number(drive.unsafe_shutdowns),
-                          ] as const,
-                      ),
-                    ]}
-                  />
-                </>
-              )}
-              <p>
-                Backup {seen(maintenance.backup.last_success_ms, now)}. Reboot{" "}
-                {maintenance.reboot.availability === "available"
-                  ? maintenance.reboot.reboot_required
-                    ? "required"
-                    : "not required"
-                  : availabilityText(maintenance.reboot.availability)}
-                . Clock{" "}
-                {maintenance.clock.synchronized == null
-                  ? "—"
-                  : maintenance.clock.synchronized
-                    ? "synchronized"
-                    : "not synchronized"}
-                .{" "}
-                {remote ? (
-                  "UPS is reported only for factory-gpu."
-                ) : (
-                  <>
-                    <a href={maintenance.ups.href}>UPS</a>
-                    {maintenance.ups.status ? ` ${maintenance.ups.status}` : ""}
-                    {maintenance.ups.charge_percent == null
-                      ? ""
-                      : ` · ${number(maintenance.ups.charge_percent)}%`}
-                  </>
-                )}
-              </p>
-              {maintenance.backup.error && (
-                <p className="status-warn">{maintenance.backup.error}</p>
-              )}
-              {maintenance.reboot.detail && <p className="muted">{maintenance.reboot.detail}</p>}
-              {maintenance.services.length > 0 && (
+          {/* kvmd reports none of the panels below. */}
+          {!kvm && (
+            <>
+              <Panel
+                title="Network & disk I/O"
+                subtitle="Current rates"
+                icon={<Network />}
+                index={3}
+              >
+                <StatGrid columns={2}>
+                  <MetricStat label="Net rx" metric={host.network.rx} size="sm" />
+                  <MetricStat label="Net tx" metric={host.network.tx} size="sm" />
+                  <MetricStat label="Disk read" metric={host.disk_io.read} size="sm" />
+                  <MetricStat label="Disk write" metric={host.disk_io.write} size="sm" />
+                </StatGrid>
                 <KeyValue
-                  rows={maintenance.services.map(
-                    (service) =>
-                      [
-                        service.name,
-                        <StatusChip key={service.name} tone={service.ok ? "ok" : "fail"} dot>
-                          {service.ok ? "ok" : "failing"}
-                        </StatusChip>,
-                      ] as const,
-                  )}
+                  rows={[
+                    ["I/O wait", metricText(host.cpu.iowait)],
+                    [
+                      "Load 5 / 15",
+                      `${metricText(host.cpu.load5)} / ${metricText(host.cpu.load15)}`,
+                    ],
+                  ]}
                 />
+              </Panel>
+
+              <Panel title="Filesystems" subtitle="Space and inodes" icon={<HardDrive />} index={4}>
+                {host.filesystems.length === 0 ? (
+                  <p className="empty">No filesystems reported.</p>
+                ) : (
+                  <ul className="device-list">
+                    {host.filesystems.map((fs) => (
+                      <li key={fs.id}>
+                        <div className="row">
+                          <strong>{fs.mountpoint}</strong>
+                          <span className="muted">
+                            {metricText(fs.used)} of {metricText(fs.size)} · inodes{" "}
+                            {metricText(fs.inodes_used_percent)}
+                          </span>
+                        </div>
+                        <MeterBar
+                          label={`${fs.mountpoint} used`}
+                          value={fs.used_percent.value}
+                          tone={percentTone(fs.used_percent.value, 80, 90)}
+                        />
+                        {fs.fill && fs.fill.bytes_per_hour > 0 && (
+                          <p
+                            className={
+                              fs.fill.sustained &&
+                              fs.fill.hours_to_full != null &&
+                              fs.fill.hours_to_full < 24
+                                ? "status-warn"
+                                : "muted"
+                            }
+                          >
+                            Growing {metricText({ ...fs.used, value: fs.fill.bytes_per_hour })}/h
+                            over {ms(fs.fill.window_ms)}
+                            {fs.fill.hours_to_full == null
+                              ? ""
+                              : ` · full in about ${ms(fs.fill.hours_to_full * 3_600_000)}`}
+                            {fs.fill.sustained ? "" : " · one-off writes, not a trend"}
+                          </p>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </Panel>
+
+              <Panel title="Drives" subtitle="SMART and wear" icon={<Cpu />} index={5}>
+                {host.drives.length === 0 ? (
+                  <p className="empty">No physical drives reported.</p>
+                ) : (
+                  <ul className="device-list">
+                    {host.drives.map((drive) => (
+                      <li key={drive.id}>
+                        <div className="row">
+                          <strong>{drive.model ?? drive.kernel}</strong>
+                          <StatusChip
+                            tone={
+                              drive.media_critical || drive.smart.passed === false
+                                ? "fail"
+                                : drive.smart.passed
+                                  ? "ok"
+                                  : "neutral"
+                            }
+                          >
+                            SMART {availabilityText(drive.smart.availability)}
+                            {drive.smart.passed == null
+                              ? ""
+                              : drive.smart.passed
+                                ? " · passed"
+                                : " · failed"}
+                          </StatusChip>
+                        </div>
+                        <p className="muted">
+                          {drive.id} · {metricText(drive.size)} · spare{" "}
+                          {metricText(drive.available_spare)} · media errors{" "}
+                          {metricText(drive.media_errors)} · {metricText(drive.temperature)}
+                          {drive.smart.availability === "unsupported"
+                            ? ". Unsupported SMART is not evidence this drive is healthy."
+                            : ""}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </Panel>
+
+              <Panel title="Cooling" subtitle="Sensors and fans" icon={<Thermometer />} index={6}>
+                {host.cooling.temperatures.length === 0 && host.cooling.fans.length === 0 ? (
+                  <p className="empty">
+                    Sensors {availabilityText(host.cooling.temperatures_availability)} · fans{" "}
+                    {availabilityText(host.cooling.fans_availability)}
+                  </p>
+                ) : (
+                  <KeyValue
+                    rows={[...host.cooling.temperatures, ...host.cooling.fans].map(
+                      (item) => [item.name, metricText(item.metric)] as const,
+                    )}
+                  />
+                )}
+                {host.gpus.length > 0 && (
+                  <KeyValue
+                    rows={host.gpus.map(
+                      (gpu) =>
+                        [
+                          `GPU ${gpu.index}`,
+                          `${metricText(gpu.utilization)} · ${metricText(gpu.memory_used)} of ${metricText(gpu.memory_total)} · ${metricText(gpu.temperature)} · ${metricText(gpu.power)}`,
+                        ] as const,
+                    )}
+                  />
+                )}
+              </Panel>
+
+              {maintenance && (
+                <Panel
+                  title="Maintenance"
+                  subtitle={
+                    remote ? "Backup, reboot, clock" : "Node posture · backup, reboot, clock, power"
+                  }
+                  icon={<Wrench />}
+                  index={7}
+                  className="max-sm:col-span-full"
+                >
+                  {!remote && (
+                    <>
+                      <p className="muted">
+                        Maintenance snapshot:{" "}
+                        {posture?.availability === "not_published"
+                          ? "not yet published"
+                          : `${availabilityText(posture?.availability ?? "unsupported")}${
+                              node
+                                ? ` · observed ${seen(node.observed_at_ms, now)}`
+                                : " · no readable snapshot"
+                            }`}
+                        {posture && "error" in posture ? ` · ${posture.error}` : ""}
+                      </p>
+                      <KeyValue
+                        className={node?.availability === "stale" ? "muted" : undefined}
+                        rows={[
+                          [
+                            "Pending updates",
+                            node?.updates.availability === "available"
+                              ? `${node.updates.security} security · ${node.updates.other} other`
+                              : (node?.updates.availability ?? "unavailable"),
+                          ],
+                          [
+                            "Held packages",
+                            node?.held.availability === "available"
+                              ? node.held.packages.join(", ") || "None"
+                              : (node?.held.availability ?? "unavailable"),
+                          ],
+                          ...(
+                            [
+                              ["unattended_upgrades", "unattended-upgrades"],
+                              ["fstrim_timer", "fstrim.timer"],
+                              ["smartd", "smartd"],
+                            ] as const
+                          ).map(([key, label]) => {
+                            const state = node?.services[key] ?? "unknown";
+                            return [
+                              label,
+                              <StatusChip
+                                key={key}
+                                tone={state === "enabled" ? "ok" : "warn"}
+                                aria-label={
+                                  state === "enabled" ? undefined : `Warning: ${label} ${state}`
+                                }
+                              >
+                                {state}
+                              </StatusChip>,
+                            ] as const;
+                          }),
+                          [
+                            "Unattended auto-reboot",
+                            node?.unattended_auto_reboot.availability === "available" ? (
+                              <StatusChip
+                                key="unattended-auto-reboot"
+                                tone={node.unattended_auto_reboot.value ? "warn" : "neutral"}
+                                aria-label={
+                                  node.unattended_auto_reboot.value
+                                    ? "Warning: unattended auto-reboot enabled"
+                                    : undefined
+                                }
+                              >
+                                {node.unattended_auto_reboot.value ? "On" : "Off"}
+                              </StatusChip>
+                            ) : (
+                              (node?.unattended_auto_reboot.availability ?? "unavailable")
+                            ),
+                          ],
+                          [
+                            "Tailscale auto-update",
+                            node?.tailscale_auto_update.availability === "available"
+                              ? `Check ${node.tailscale_auto_update.check ? "on" : "off"} · apply ${node.tailscale_auto_update.apply ? "on" : "off"}`
+                              : (node?.tailscale_auto_update.availability ?? "unavailable"),
+                          ],
+                          [
+                            "Journal size",
+                            node?.journal_bytes.availability === "available"
+                              ? number(node.journal_bytes.value / 1024 ** 2, "MiB")
+                              : (node?.journal_bytes.availability ?? "unavailable"),
+                          ],
+                          ...host.drives.map(
+                            (drive) =>
+                              [
+                                `${drive.kernel} unsafe shutdowns`,
+                                drive.unsafe_shutdowns == null
+                                  ? "—"
+                                  : number(drive.unsafe_shutdowns),
+                              ] as const,
+                          ),
+                        ]}
+                      />
+                    </>
+                  )}
+                  <p>
+                    Backup {seen(maintenance.backup.last_success_ms, now)}. Reboot{" "}
+                    {maintenance.reboot.availability === "available"
+                      ? maintenance.reboot.reboot_required
+                        ? "required"
+                        : "not required"
+                      : availabilityText(maintenance.reboot.availability)}
+                    . Clock{" "}
+                    {maintenance.clock.synchronized == null
+                      ? "—"
+                      : maintenance.clock.synchronized
+                        ? "synchronized"
+                        : "not synchronized"}
+                    .{" "}
+                    {remote ? (
+                      "UPS is reported only for factory-gpu."
+                    ) : (
+                      <>
+                        <a href={maintenance.ups.href}>UPS</a>
+                        {maintenance.ups.status ? ` ${maintenance.ups.status}` : ""}
+                        {maintenance.ups.charge_percent == null
+                          ? ""
+                          : ` · ${number(maintenance.ups.charge_percent)}%`}
+                      </>
+                    )}
+                  </p>
+                  {maintenance.backup.error && (
+                    <p className="status-warn">{maintenance.backup.error}</p>
+                  )}
+                  {maintenance.reboot.detail && (
+                    <p className="muted">{maintenance.reboot.detail}</p>
+                  )}
+                  {maintenance.services.length > 0 && (
+                    <KeyValue
+                      rows={maintenance.services.map(
+                        (service) =>
+                          [
+                            service.name,
+                            <StatusChip key={service.name} tone={service.ok ? "ok" : "fail"} dot>
+                              {service.ok ? "ok" : "failing"}
+                            </StatusChip>,
+                          ] as const,
+                      )}
+                    />
+                  )}
+                </Panel>
               )}
-            </Panel>
+            </>
           )}
         </div>
       )}

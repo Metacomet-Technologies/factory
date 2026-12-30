@@ -5,6 +5,7 @@ import type {
   DeviceView,
   Endpoints,
   HostMonitoring,
+  KvmPoint,
   MonitoringPoint,
   NetworkEvent,
   NetworkLinkState,
@@ -16,6 +17,7 @@ import type {
 } from "../src/api/types.ts";
 import type { ControlState } from "../src/api/ups-control.ts";
 import deviceSnapshot from "./device-view.json" with { type: "json" };
+import kvmSnapshot from "./kvm-view.json" with { type: "json" };
 
 /** Window and bucket count per history range, shared by UPS and device history. */
 const windows: Record<UpsRange, { span_ms: number; buckets: number }> = {
@@ -123,7 +125,27 @@ function monitoringHistory(now: number, range: DeviceRange): MonitoringPoint[] {
   });
 }
 
-/** UPS and device fixtures for the mock API; the device view is a captured sandbox snapshot. */
+/** One kvmd sample a minute; a short warm spell with frequency capping, and one missed read. */
+function kvmHistory(now: number, range: DeviceRange): KvmPoint[] {
+  const span = Math.min(windows[range].span_ms, 86_400_000);
+  const count = range === "1h" ? 60 : 360;
+  return Array.from({ length: count }, (_, index) => {
+    const warm = index > count * 0.55 && index < count * 0.62;
+    const missed = index === Math.floor(count * 0.3);
+    return {
+      ts_ms: now - span + ((index + 1) * span) / count,
+      available: !missed,
+      cpu_percent: missed ? null : 30 + Math.round(Math.abs(Math.sin(index / 7)) * 25),
+      memory_percent: missed ? null : 26 + Math.sin(index / 20) * 2,
+      cpu_temp_c: missed ? null : (warm ? 78 : 42) + Math.sin(index / 5) * 2,
+      undervoltage: missed ? null : false,
+      freq_capped: missed ? null : warm,
+      throttled: missed ? null : false,
+    };
+  });
+}
+
+/** UPS and device fixtures for the mock API; device views are captured sandbox snapshots. */
 export function siteFixtures(
   outage = false,
   upsRange: UpsRange = "24h",
@@ -221,6 +243,13 @@ export function siteFixtures(
         device_id: "factory-gpu",
         health: outage ? "unknown" : "healthy",
         href: "/devices/factory-gpu",
+        satellite: false,
+      },
+      {
+        device_id: "factory-kvm",
+        health: outage ? "unknown" : "healthy",
+        href: "/devices/factory-kvm",
+        satellite: true,
       },
     ],
   };
@@ -245,6 +274,63 @@ export function siteFixtures(
       ),
     },
     monitoring: outage ? null : hostMonitoring(now),
+  };
+  // factory-kvm read over SSH; in the outage fixtures it is unreachable (an off satellite).
+  const kvmFresh = shift(kvmSnapshot as DeviceView, now - kvmSnapshot.generated_at_ms - 20_000);
+  const kvmView: DeviceView = outage
+    ? {
+        ...kvmFresh,
+        warnings: ["kvm: ssh could not connect (exit 255)"],
+        device: {
+          ...kvmFresh.device,
+          cpu: {
+            ...kvmFresh.device.cpu,
+            utilization: {
+              ...kvmFresh.device.cpu.utilization,
+              value: null,
+              availability: "unsupported",
+            },
+            temperature: {
+              ...kvmFresh.device.cpu.temperature,
+              value: null,
+              availability: "unsupported",
+            },
+          },
+          memory: {
+            ...kvmFresh.device.memory,
+            used: { ...kvmFresh.device.memory.used, value: null, availability: "unsupported" },
+          },
+          health: {
+            status: "unknown",
+            reasons: [
+              {
+                status: "unknown",
+                metric: "kvm.snapshot",
+                threshold: "available",
+                value: null,
+                detail: "ssh could not connect (exit 255)",
+              },
+            ],
+          },
+        },
+        kvm: {
+          ...kvmFresh.kvm!,
+          availability: "unreachable",
+          detail: "ssh could not connect (exit 255)",
+          health: null,
+          last_available_ms: now - 3_600_000,
+        },
+      }
+    : kvmFresh;
+  const kvmHistoryView: DeviceHistory = {
+    device_id: "factory-kvm",
+    range: deviceRange,
+    generated_at_ms: now,
+    points: [],
+    monitoring: [],
+    monitoring_since_ms: null,
+    kvm: kvmHistory(now, deviceRange),
+    kvm_since_ms: now - 86_400_000,
   };
   const deviceWindow = windows[deviceRange];
   const deviceHistory: DeviceHistory = {
@@ -367,6 +453,8 @@ export function siteFixtures(
     devices,
     deviceView,
     deviceHistory,
+    kvmView,
+    kvmHistory: kvmHistoryView,
     control,
   };
 }

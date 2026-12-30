@@ -67,7 +67,7 @@ for component in "$@"; do
             [[ -n $peer && -n $logins ]] || fail 'Cannot read existing UPS identity policy.'
             installer=(bash deploy/ups/install-ups-control.sh target/release/factory-ups-control "$peer" "$logins")
             rollback=(bash deploy/ups/rollback-ups-control.sh) ;;
-        backup|alerts|reboot)
+        backup|alerts|reboot|devices)
             installer=(python3 -I deploy/update-config.py "$component")
             rollback=(python3 -I deploy/update-config.py --rollback) ;;
     esac
