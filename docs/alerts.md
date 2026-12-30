@@ -273,7 +273,9 @@ volume is not `available`, an open alert holds and nothing opens or clears; a
 gap restarts a pending timer. CPU, memory and thermal pressure, filesystems,
 clock skew, failed launchd jobs, crashes, updates, SSD, Time Machine, the
 runner, DerivedData and simulators are chart only: the phase 1 device keys
-(telemetry, CPU, memory, filesystem space) never fire for factory-mac. The
+(telemetry, CPU, memory, filesystem space) never fire for factory-mac. FileVault is
+intentionally off on factory-mac (it must log in unattended after a power
+loss); nothing reads or alerts on it. The
 Slack title is "factory-mac low on disk space", and the link opens
 `/devices/factory-mac`. The agent's offline cache cleanup uses the same 10 %
 ([devices-ingest.md](devices-ingest.md#offline-cache-cleanup)) and notifies

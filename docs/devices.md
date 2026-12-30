@@ -824,7 +824,9 @@ op read 'op://Factory/factory-mac devices token/credential' | ssh agent@factory-
 ```
 
 The installer refuses any host but factory-mac and a binary not built from
-the clean checkout, runs the binary only as `agent`, writes the token
+the clean checkout, only ever loads and unloads its own label, and prints the
+GitHub runner LaunchDaemon's pid before (`--check-only`) and after the install
+as `GitHub runner untouched: actions.runner.… pid N` (a warning if it changed). It runs the binary only as `agent`, writes the token
 root:wheel 0600 to `/usr/local/etc/factory-devices-agent/token`, loads the
 daemon and waits up to 30 s for `agent started`. It prints a backup path and
 the exact rollback command; save them. To update later, build again and rerun

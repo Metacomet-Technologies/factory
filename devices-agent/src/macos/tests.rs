@@ -180,10 +180,11 @@ fn time_machine_and_runner_report_unsupported_when_absent() {
     let ps = || out("/Users/agent/actions-runner/bin/Runner.Listener\n", 0);
     let missing = runner(AT, &paths, ps());
     assert_eq!(missing.availability, Availability::Unsupported);
-    let agents = root.path().join("Users/agent/Library/LaunchAgents");
-    fs::create_dir_all(&agents).unwrap();
+    // factory-mac installs its runner as a system LaunchDaemon.
+    let daemons = root.path().join("Library/LaunchDaemons");
+    fs::create_dir_all(&daemons).unwrap();
     fs::write(
-        agents.join("actions.runner.Metacomet-Technologies-ranger-stations.mac-mini.plist"),
+        daemons.join("actions.runner.Metacomet-Technologies-ranger-stations.mac-mini.plist"),
         "",
     )
     .unwrap();
@@ -443,6 +444,12 @@ fn fixture() -> Fixture {
 }
 
 fn cleanup(f: &Fixture, free: f64, ps: &'static str) -> CacheCleanup {
+    cleanup_with(f, free, Arc::new(move || Ok(ps.into())))
+}
+
+type Ps = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+
+fn cleanup_with(f: &Fixture, free: f64, processes: Ps) -> CacheCleanup {
     let deleted = f.deleted.clone();
     CacheCleanup {
         paths: Paths {
@@ -450,7 +457,7 @@ fn cleanup(f: &Fixture, free: f64, ps: &'static str) -> CacheCleanup {
             ci_user: Some("agent".into()),
         },
         free_percent: Box::new(move |_| Some(free)),
-        processes: Box::new(move || Ok(ps.into())),
+        processes,
         delete_unavailable: Arc::new(move |user| {
             deleted.lock().unwrap().push(user.into());
             Ok(())
@@ -523,5 +530,53 @@ fn offline_cleanup_never_follows_a_derived_data_symlink() {
     std::os::unix::fs::symlink(f.root.join("elsewhere"), developer.join("DerivedData")).unwrap();
     check(&mut cleanup(&f, 5.0, ""), &f.queue);
     assert_eq!(entries(&f.root.join("elsewhere")), 4);
-    assert!(empty_dir(&developer.join("DerivedData")).is_err());
+    assert!(empty_dir(&developer.join("DerivedData"), &|| false).is_err());
+}
+
+#[test]
+fn offline_cleanup_stops_when_a_runner_job_starts() {
+    let f = fixture();
+    let derived = f
+        .root
+        .join("Users/agent/Library/Developer/Xcode/DerivedData");
+    // Idle for the start check and the first entry, then a job starts.
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = calls.clone();
+    let ps: Ps = Arc::new(move || {
+        Ok(if seen.fetch_add(1, Ordering::SeqCst) < 2 {
+            "/sbin/launchd\n".into()
+        } else {
+            "/Users/agent/actions-runner/bin/Runner.Worker\n".into()
+        })
+    });
+    check(&mut cleanup_with(&f, 9.9, ps), &f.queue).unwrap();
+    assert_eq!(
+        entries(&derived),
+        3,
+        "only the entry before the job started"
+    );
+    assert!(
+        f.deleted.lock().unwrap().is_empty(),
+        "simulators left alone"
+    );
+    // `ps` failing counts as busy: nothing is removed.
+    let f = fixture();
+    let failing: Ps = {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        Arc::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(String::new())
+            } else {
+                Err("ps timed out".into())
+            }
+        })
+    };
+    check(&mut cleanup_with(&f, 9.9, failing), &f.queue).unwrap();
+    assert_eq!(
+        entries(
+            &f.root
+                .join("Users/agent/Library/Developer/Xcode/DerivedData")
+        ),
+        4
+    );
 }

@@ -1620,7 +1620,9 @@ section 1 upload rules and the section 4 queue. It runs as root because
   `softwareupdate -l --no-scan`, `tmutil destinationinfo` and
   `tmutil status`, and `ps` for the runner. None of them changes anything.
   `--ci-user agent` names the user whose DerivedData, simulators, crash
-  reports and GUI launchd domain are read.
+  reports and GUI launchd domain are read. The runner is found from its
+  LaunchDaemon plist (`/Library/LaunchDaemons/actions.runner.*.plist`, or the
+  CI user's LaunchAgents) and only observed. FileVault is not read.
 - The token is read once from `--token-file`, which must be owned by the
   daemon's user and mode 0600; it is never in the plist, the environment,
   argv or the log.
@@ -1647,7 +1649,9 @@ free (the alert's threshold), it removes only regenerable caches:
   unavailable` run as the CI user in that user's session.
 
 It skips the run while `xcodebuild`, `Runner.Worker` or another build is
-running, runs at most once an hour, and works on its own thread so the queue is
-never held. It never deletes anything else: no archives, no device support
-files, no available simulators, no user files. The log gets one line with what
-it freed.
+running, and checks again before each DerivedData entry and before `simctl`:
+when a runner job or build starts (or `ps` fails), it stops at once. It runs at
+most once an hour on its own thread, so the queue is never held. It never
+deletes anything else: no archives, no device support files, no available
+simulators, no user files. It never loads, unloads or signals the GitHub
+runner's LaunchDaemon. The log gets one line with what it freed.

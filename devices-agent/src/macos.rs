@@ -1372,14 +1372,16 @@ pub type DeleteUnavailable = Arc<dyn Fn(&str) -> Result<(), String> + Send + Syn
 /// Offline self-check (docs/devices-ingest.md, "Local self-checks"): when the data
 /// volume is under 10 % free, remove regenerable caches: every entry in the CI user's
 /// Xcode DerivedData and the simulators Xcode marks unavailable. Never while a build or
-/// runner job runs, at most once an hour, on its own thread so the queue is not held.
-/// Nothing else is ever deleted, and nobody is notified; the journal gets one line.
+/// runner job runs: it checks before starting and again before each deletion, and stops
+/// as soon as one starts. At most once an hour, on its own thread so the queue is not
+/// held. Nothing else is ever deleted, the runner's launchd job is never touched, and
+/// nobody is notified; the journal gets one line.
 pub struct CacheCleanup {
     pub paths: Paths,
     /// Data volume free %, None when unreadable.
     pub free_percent: FreePercent,
     /// `ps -axo comm=` output.
-    pub processes: Box<dyn Fn() -> Result<String, String> + Send>,
+    pub processes: Arc<dyn Fn() -> Result<String, String> + Send + Sync>,
     /// `xcrun simctl delete unavailable` as the CI user.
     pub delete_unavailable: DeleteUnavailable,
     pub last_run: Option<Instant>,
@@ -1395,7 +1397,7 @@ impl CacheCleanup {
                 ci_user,
             },
             free_percent: Box::new(sys::free_percent),
-            processes: Box::new(|| {
+            processes: Arc::new(|| {
                 ok(
                     run("/bin/ps", &["-axo", "comm="], Duration::from_secs(10)),
                     "ps",
@@ -1438,8 +1440,9 @@ pub fn delete_unavailable_simulators(user: &str) -> Result<(), String> {
 }
 
 /// Remove every entry of `dir`, which must be a real directory, not a symlink. Entries
-/// that are symlinks are removed as links. Returns (entries removed, bytes freed).
-pub fn empty_dir(dir: &Path) -> Result<(u64, u64), String> {
+/// that are symlinks are removed as links. `stop` is asked before each entry; when it
+/// says yes nothing more is removed. Returns (entries removed, bytes freed, stopped).
+pub fn empty_dir(dir: &Path, stop: &dyn Fn() -> bool) -> Result<(u64, u64, bool), String> {
     let meta = dir
         .symlink_metadata()
         .map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -1449,6 +1452,9 @@ pub fn empty_dir(dir: &Path) -> Result<(u64, u64), String> {
     let (mut removed, mut freed) = (0, 0);
     let mut errors = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+        if stop() {
+            return Ok((removed, freed, true));
+        }
         let path = entry.path();
         let Ok(meta) = path.symlink_metadata() else {
             continue;
@@ -1474,7 +1480,7 @@ pub fn empty_dir(dir: &Path) -> Result<(u64, u64), String> {
     if removed == 0 && !errors.is_empty() {
         return Err(errors.join("; "));
     }
-    Ok((removed, freed))
+    Ok((removed, freed, false))
 }
 
 impl LocalCheck for CacheCleanup {
@@ -1514,19 +1520,28 @@ impl LocalCheck for CacheCleanup {
         self.running.store(true, Ordering::Release);
         let running = self.running.clone();
         let delete = self.delete_unavailable.clone();
+        let ps = self.processes.clone();
+        // A job or build that starts meanwhile stops the cleanup; unreadable `ps` too.
+        let busy = move || ps().map_or(true, |text| processes(&text).building);
         std::thread::Builder::new()
             .name("macos-cleanup".into())
             .spawn(move || {
-                let derived_result = match empty_dir(&derived) {
-                    Ok((0, _)) => "DerivedData already empty".to_string(),
-                    Ok((n, bytes)) => format!(
+                let derived_result = match empty_dir(&derived, &busy) {
+                    Ok((_, _, true)) => "stopped: a build or runner job started".to_string(),
+                    Ok((0, _, _)) => "DerivedData already empty".to_string(),
+                    Ok((n, bytes, _)) => format!(
                         "removed {n} DerivedData entries ({:.1} GiB)",
                         bytes as f64 / 1024f64.powi(3)
                     ),
                     Err(error) if error.contains("No such file") => "no DerivedData".into(),
                     Err(error) => format!("DerivedData not cleaned: {error}"),
                 };
-                match delete(&user) {
+                let simulators = if busy() {
+                    Err("skipped: a build or runner job is running".to_string())
+                } else {
+                    delete(&user)
+                };
+                match simulators {
                     Ok(()) => info!(
                         check = "macos-cache-cleanup",
                         free_percent = free,
