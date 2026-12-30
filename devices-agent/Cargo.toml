@@ -9,7 +9,7 @@ factory-api = { path = "../factory-api" }
 anyhow = "1"
 # The durable queue. factory-api already links this bundled SQLite and factory-db.
 factory-db = { path = "../factory-db" }
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 clap = { version = "4", features = ["derive", "env"] }
 libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
