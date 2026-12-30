@@ -181,6 +181,10 @@ Ollama latency and runner states are chart only: see
   `factory-api/config/services.toml`), and `factory-backup.service` and
   `factory-autodeploy.service`, which `backup:status` and the `deploy:` alerts
   cover. A read older than 2 min holds open alerts.
+- Transient `systemd-run` units (named `run-*` with a description starting
+  `[systemd-run]`, such as the CI runner's podman probes) are not host units:
+  they are never listed as failed and never open `systemd:failed:<unit>` or
+  `systemd:restart_loop:<unit>`. An alert already open for one clears.
 - `systemd:restart_loop:<unit>` compares each service's `NRestarts` with the
   previous reads in a 15 min window. A lower count, as after a manual restart,
   resets the baseline. A stopped or manually restarted unit never counts.

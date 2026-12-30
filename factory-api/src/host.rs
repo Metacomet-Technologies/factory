@@ -180,6 +180,7 @@ pub struct UnitAlertInput {
 #[derive(Debug, Clone, Default, PartialEq)]
 struct UnitShow {
     id: String,
+    description: String,
     load_state: String,
     active_state: String,
     sub_state: String,
@@ -346,6 +347,9 @@ impl Store {
                 let mut restarting = vec![];
                 let mut windows = HashMap::new();
                 for show in &shows {
+                    if systemd_run_unit(&show.id, &show.description) {
+                        continue;
+                    }
                     if let Some(count) = show.restarts {
                         let recent = self.restarts_since(&show.id, now, count);
                         windows.insert(show.id.clone(), recent);
@@ -690,13 +694,24 @@ async fn probe_ollama(client: &reqwest::Client, url: &str, now: i64) -> OllamaLa
     }
 }
 
-/// Units listed by `systemctl list-units --state=failed --plain --no-legend`.
+/// A transient unit `systemd-run` created, such as the CI runner's podman probes:
+/// named `run-*` with systemd's `[systemd-run]` description prefix. It is not a host
+/// service, so it is never a failed host unit or a restart loop.
+fn systemd_run_unit(id: &str, description: &str) -> bool {
+    id.starts_with("run-") && description.starts_with("[systemd-run]")
+}
+
+/// Units listed by `systemctl list-units --state=failed --plain --no-legend`
+/// (unit, load, active, sub, description), without transient `systemd-run` units.
 pub fn parse_failed(stdout: &str) -> Vec<String> {
     stdout
         .lines()
-        .filter_map(|line| line.split_whitespace().next())
-        .filter(|unit| unit.contains('.'))
-        .map(str::to_owned)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let unit = *fields.first()?;
+            let description = fields.get(4).copied().unwrap_or_default();
+            (unit.contains('.') && !systemd_run_unit(unit, description)).then(|| unit.to_owned())
+        })
         .collect()
 }
 
@@ -711,6 +726,7 @@ fn parse_show(stdout: &str) -> Vec<UnitShow> {
             };
             match key {
                 "Id" => unit.id = value.into(),
+                "Description" => unit.description = value.into(),
                 "LoadState" => unit.load_state = value.into(),
                 "ActiveState" => unit.active_state = value.into(),
                 "SubState" => unit.sub_state = value.into(),
@@ -869,7 +885,7 @@ async fn read_units(root: &Path) -> Result<UnitRead, String> {
             &[
                 "show",
                 "--no-pager",
-                "--property=Id,LoadState,ActiveState,SubState,NRestarts,MainPID,ControlGroup",
+                "--property=Id,Description,LoadState,ActiveState,SubState,NRestarts,MainPID,ControlGroup",
                 "*.service",
                 AMP_RUNNER,
                 STANDBY_RUNNER,
@@ -1151,6 +1167,7 @@ mod tests {
     fn show(id: &str, active: &str, sub: &str, restarts: u64) -> UnitShow {
         UnitShow {
             id: id.into(),
+            description: String::new(),
             load_state: "loaded".into(),
             active_state: active.into(),
             sub_state: sub.into(),
@@ -1370,6 +1387,43 @@ mod tests {
             (Some(2), None, None)
         );
         assert_eq!((shows[1].restarts, shows[1].main_pid), (None, Some(42)));
+    }
+
+    #[test]
+    fn systemd_run_units_are_not_host_units() {
+        // factory-gpu, 2026-12-30: the CI runner's podman probes leave these failed.
+        let failed = parse_failed(concat!(
+            "run-p88512-i111133.service loaded failed failed [systemd-run] /usr/bin/podman info\n",
+            "run-u7.service loaded failed failed [systemd-run] /bin/true\n",
+            "run-backup.service loaded failed failed Nightly run backup\n",
+            "apt-daily.service loaded failed failed [systemd-run] lookalike\n",
+        ));
+        assert_eq!(failed, vec!["run-backup.service", "apt-daily.service"]);
+        let shows = parse_show(
+            "Id=run-p88758-i85363.service\nDescription=[systemd-run] /usr/bin/podman ps\nNRestarts=0\n",
+        );
+        assert_eq!(shows[0].description, "[systemd-run] /usr/bin/podman ps");
+        let mut store = Store::default();
+        for (minute, count) in [(0, 0), (1, 3)] {
+            let transient = UnitShow {
+                description: "[systemd-run] /usr/bin/podman ps".into(),
+                ..show(
+                    "run-p88758-i85363.service",
+                    "activating",
+                    "auto-restart",
+                    count,
+                )
+            };
+            let named = show("run-backup.service", "activating", "auto-restart", count);
+            store.record(
+                minute * 60_000,
+                collected(minute * 60_000, vec![transient, named], None),
+            );
+        }
+        assert_eq!(
+            store.unit_alert_input().unwrap().restarting,
+            vec![("run-backup.service".to_string(), 3)]
+        );
     }
 
     #[test]
