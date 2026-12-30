@@ -14,10 +14,12 @@ import type {
   NetworkRange,
   NetworkSample,
   NetworkSpeedTest,
+  Platform,
   UpsCurrent,
   UpsRange,
 } from "../src/api/types.ts";
 import type { ControlState } from "../src/api/ups-control.ts";
+import type { QueueReport } from "../src/lib/devices.ts";
 import deviceSnapshot from "./device-view.json" with { type: "json" };
 import kvmSnapshot from "./kvm-view.json" with { type: "json" };
 
@@ -275,6 +277,92 @@ function macHistory(now: number, range: DeviceRange): MacPoint[] {
   });
 }
 
+/** An agent's queue report measured at `at`, received at `received`, `backlog` samples behind. */
+function queueReport(at: number, received: number, backlog: number): QueueReport {
+  return {
+    received_at_ms: received,
+    observed_at_ms: at,
+    backlog_samples: backlog,
+    oldest_backlog_age_ms: backlog > 0 ? backlog * 15_000 : null,
+    stored_samples: 5_760 + backlog,
+    used_bytes: 41_943_040,
+    max_bytes: 402_653_184,
+    evicted_samples: 0,
+    expired_samples: 0,
+    discarded_samples: 0,
+    since_ms: at - 2 * 86_400_000,
+  };
+}
+
+/** factory-console's platform block: the 2019 MacBook Pro kiosk with its T2 drivers. */
+function consolePlatform(at: number): Platform {
+  const reading = (value: number, unit: string) => ({
+    value,
+    unit,
+    observed_at_ms: at,
+    availability: "available" as const,
+    detail: null,
+  });
+  return {
+    observed_at_ms: at,
+    kernel: "7.2.9-2-t2-resolute",
+    battery: {
+      availability: "available",
+      cycle_count: 193,
+      full: 7_603_000,
+      full_design: 8_790_000,
+      unit: "uAh",
+      health_percent: 86.5,
+      detail: "BAT0",
+    },
+    charge_limit: {
+      availability: "available",
+      percent: 80,
+      source: "/sys/bus/acpi/devices/APP0001:00/battery_charge_limit",
+      detail: null,
+    },
+    cpu_package: reading(51, "C"),
+    chassis_fans: [
+      { name: "applesmc fan1", metric: reading(1834, "rpm") },
+      { name: "applesmc fan2", metric: reading(1693, "rpm") },
+    ],
+    gpu_temperature: reading(52, "C"),
+    throttling: { availability: "available", core_events: 8, package_events: 7, detail: null },
+    memory_pressure: pressure(1.5, 0.25),
+    t2: {
+      availability: "available",
+      components: ["t2bce_core", "t2bce_vhci", "applesmc", "fans", "keyboard", "sensors"].map(
+        (name) => ({ name, present: true, detail: null }),
+      ),
+      detail: null,
+    },
+    oom_kills: { availability: "available", count: 0, detail: null },
+    units: { availability: "available", failed: [], detail: null },
+    ssd: [
+      {
+        kernel: "nvme0n1",
+        availability: "available",
+        percentage_used: 3,
+        unsafe_shutdowns: 42,
+        detail: null,
+      },
+    ],
+    kiosk: {
+      availability: "available",
+      browser_running: true,
+      browser_user: "console",
+      app_host: "factory-gpu.bearded-pompano.ts.net",
+      panel: "eDP-1",
+      panel_status: "connected",
+      panel_dpms: "On",
+      backlight: "gmux_backlight",
+      backlight_percent: 8.2,
+      screen_on: true,
+      detail: null,
+    },
+  };
+}
+
 /** UPS and device fixtures for the mock API; device views are captured sandbox snapshots. */
 export function siteFixtures(
   outage = false,
@@ -387,6 +475,12 @@ export function siteFixtures(
         href: "/devices/factory-mac",
         satellite: true,
       },
+      {
+        device_id: "factory-console",
+        health: "healthy",
+        href: "/devices/factory-console",
+        satellite: true,
+      },
     ],
   };
   const snapshot = deviceSnapshot as DeviceView;
@@ -487,6 +581,8 @@ export function siteFixtures(
       clock_skew_flagged: false,
       dropped_samples: 0,
       identity_conflict: false,
+      // Reconnected after a network outage: the backlog is still draining.
+      queue: queueReport(macAt, macAt + 300, 12),
     },
     device: {
       ...macBase.device,
@@ -541,6 +637,56 @@ export function siteFixtures(
         used_percent: { ...fs.used_percent, value: 58.8 },
       })),
       macos: macBlock(macAt, 41.2),
+    },
+  };
+  // factory-console through the Linux agent, with its platform block; current in both
+  // fixture sets, since the console shows the dashboard.
+  const consoleAt = now - 6_000;
+  const consoleBase = shift(snapshot, consoleAt - snapshot.device.observed_at_ms);
+  const consoleView: DeviceView = {
+    generated_at_ms: now,
+    warnings: [],
+    satellite: true,
+    maintenance: null,
+    monitoring: null,
+    dashboard_refresh: {
+      availability: "available",
+      last_refresh_ms: now - 9_000,
+      tracking_since_ms: now - 86_400_000,
+      detail: null,
+    },
+    ingest: {
+      source: "remote",
+      agent_version: "0.2.0",
+      session_id: "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+      seq: 8812,
+      last_received_at_ms: consoleAt + 200,
+      clock_skew_ms: -40,
+      clock_skew_flagged: false,
+      dropped_samples: 0,
+      identity_conflict: false,
+      queue: queueReport(consoleAt, consoleAt + 200, 0),
+    },
+    device: {
+      ...consoleBase.device,
+      device_id: "factory-console",
+      identity: {
+        ...consoleBase.device.identity,
+        hostname: "factory-console",
+        boot_id: "console-boot",
+      },
+      gpus: [],
+      memory: {
+        ...consoleBase.device.memory,
+        total: { ...consoleBase.device.memory.total, value: 16 * GIB },
+        used: { ...consoleBase.device.memory.used, value: 5.2 * GIB },
+        available: { ...consoleBase.device.memory.available, value: 10.8 * GIB },
+      },
+      cpu: {
+        ...consoleBase.device.cpu,
+        utilization: { ...consoleBase.device.cpu.utilization, value: 9.5 },
+      },
+      platform: consolePlatform(consoleAt),
     },
   };
   const deviceWindow = windows[deviceRange];
@@ -678,6 +824,15 @@ export function siteFixtures(
     kvmHistory: kvmHistoryView,
     macView,
     macHistory: macHistoryView,
+    consoleView,
+    consoleHistory: {
+      device_id: "factory-console",
+      range: deviceRange,
+      generated_at_ms: now,
+      points: deviceHistory.points,
+      monitoring: [],
+      monitoring_since_ms: null,
+    } satisfies DeviceHistory,
     control,
   };
 }

@@ -120,8 +120,21 @@ Other ranges return 400. Unknown device ids return 404. The list is
 the fleet config lists it. Each summary and view has `satellite`, true for a
 fleet node with `satellite = true` (factory-console, factory-kvm). A remote device's
 response has an `ingest` object (last received time, session, seq, agent
-version, clock skew, dropped samples, identity conflict); it is null for
-factory-gpu.
+version, clock skew, dropped samples, identity conflict, and `queue`, the
+agent's local queue report: unsent backlog, stored samples, size and cap,
+evicted, expired and discarded counts, and when it last got through; see
+[Queue report](devices-ingest.md#queue-report)); it is null for
+factory-gpu. `ingest.queue` is null for an agent that predates the report.
+
+The overview's Fleet tiles summarize each device from `/v1/devices/{id}`,
+fetched once a minute and on reconnect, plus `devices.sample` pushes;
+`/v1/fleet` is unchanged. factory-gpu shows GPU, host, pressure stall and the
+latest speed test; factory-console its battery, charge limit and kiosk
+browser; factory-mac thermal pressure and the GitHub runner; factory-kvm
+temperature, throttling and undervoltage; the agent hosts a one-line queue
+summary. A reading that is missing or unsupported says so, a stale or off
+device's last frame is muted and never warns, and the device page has the
+full readings, including the queue under Agent link.
 
 A metric value is null unless its availability is `available`. Unknown is
 never stored as zero. A failed probe leaves unrelated good readings in place.

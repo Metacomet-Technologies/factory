@@ -2,7 +2,7 @@ import { render, screen, within, fireEvent, waitFor, act } from "@testing-librar
 import { describe, it, expect, vi, beforeEach } from "vite-plus/test";
 import App from "./App";
 import { fixtures } from "../mock/fixtures";
-import { networkFixtures } from "../mock/site-fixtures";
+import { networkFixtures, siteFixtures } from "../mock/site-fixtures";
 import { streamReducer, initialLiveState, parseEvent, STREAM_SILENCE_MS } from "./api/stream";
 import type { StreamEvent, UpsCurrent } from "./api/types";
 import { UpsBadge, UpsSection } from "./components/ups";
@@ -685,7 +685,7 @@ describe("dashboard contract", () => {
       { device_id: "factory-gpu", health: "healthy" as const, href: "/devices/factory-gpu" },
     ];
     const { rerender } = render(
-      <FleetSection resource={fleet(long, true)} devices={devices} icon={null} />,
+      <FleetSection resource={fleet(long, true)} devices={devices} now={Date.now()} icon={null} />,
     );
     const region = within(screen.getByRole("region", { name: "Fleet" }));
     const backup = region.getByRole("group", { name: "backup-timer failure detail" });
@@ -698,11 +698,18 @@ describe("dashboard contract", () => {
     expect(link).toHaveAttribute("href", "/devices/factory-gpu");
     expect(link).not.toContainElement(meter);
     const rows = region.getAllByRole("listitem").length;
-    rerender(<FleetSection resource={fleet(null, false)} devices={devices} icon={null} />);
+    rerender(
+      <FleetSection resource={fleet(null, false)} devices={devices} now={Date.now()} icon={null} />,
+    );
     expect(region.queryByRole("group", { name: /failure detail/ })).not.toBeInTheDocument();
     expect(region.getAllByRole("listitem")).toHaveLength(rows);
     rerender(
-      <FleetSection resource={fleet("Unit is inactive", false)} devices={devices} icon={null} />,
+      <FleetSection
+        resource={fleet("Unit is inactive", false)}
+        devices={devices}
+        now={Date.now()}
+        icon={null}
+      />,
     );
     expect(region.getByRole("group", { name: "backup-timer failure detail" })).toHaveTextContent(
       "Unit is inactive",
@@ -728,6 +735,7 @@ describe("dashboard contract", () => {
         devices={[
           { device_id: "collector-only", health: "healthy", href: "/devices/collector-only" },
         ]}
+        now={Date.now()}
         icon={null}
       />,
     );
@@ -742,6 +750,90 @@ describe("dashboard contract", () => {
     expect(nodes[1]).toHaveTextContent("seen —");
     expect(nodes[2]).toHaveTextContent(`seen ${seen(0)}`);
     expect(nodes[2]).not.toHaveTextContent("seen now");
+  });
+  it("summarizes each node from its device view, neutral when off and honest when missing", () => {
+    const now = 1_798_600_000_000;
+    const site = siteFixtures(false, "24h", "1h", now);
+    const test = networkFixtures("healthy", false, "24h", "7d", now).status.latest_speed_test!;
+    const data = fixtures().fleet;
+    for (const node of data.nodes) node.online = true;
+    const devices = data.nodes.map((node) => ({
+      device_id: node.name,
+      health: "healthy" as const,
+      href: `/devices/${node.name}`,
+    }));
+    const views = {
+      "factory-gpu": site.deviceView,
+      "factory-console": site.consoleView,
+      "factory-mac": site.macView,
+      "factory-kvm": site.kvmView,
+    };
+    const fleet = (props: Partial<Parameters<typeof FleetSection>[0]> = {}) => (
+      <FleetSection
+        resource={{ data, error: null, loading: false }}
+        devices={devices}
+        views={views}
+        speedTest={{ node: "factory-gpu", test }}
+        now={now}
+        icon={null}
+        {...props}
+      />
+    );
+    const { rerender } = render(fleet());
+    const tile = (name: string) =>
+      screen.getAllByRole("article").find((node) => within(node).queryByText(name))!;
+    const gpu = tile("factory-gpu");
+    expect(within(gpu).getByText("GPU")).toBeInTheDocument();
+    expect(within(gpu).getByText("Pressure")).toBeInTheDocument();
+    expect(within(gpu).getByText(/^↓ .* · ↑ .* ago$/)).toBeInTheDocument();
+    // Summaries sit above the services, which keep their own rows and the device link.
+    expect(within(gpu).getByText("backup-timer")).toBeInTheDocument();
+    expect(within(gpu).getByRole("link", { name: /factory-gpu/ })).toHaveAttribute(
+      "href",
+      "/devices/factory-gpu",
+    );
+    const console = tile("factory-console");
+    expect(console).toHaveTextContent("Battery86.5 % health · 193 cycles");
+    expect(console).toHaveTextContent("Kioskbrowser running · screen on");
+    expect(console).toHaveTextContent("QueueNothing unsent");
+    const mac = tile("factory-mac");
+    expect(within(mac).getByText("tech.metacomet.factory-mac-runner")).toBeInTheDocument();
+    expect(mac).toHaveTextContent("Runneronline · busy");
+    expect(mac).toHaveTextContent("Queue12 unsent · oldest 3 min");
+    const kvm = tile("factory-kvm");
+    expect(within(kvm).getByText("Throttling")).toBeInTheDocument();
+    expect(within(kvm).getByText("Undervoltage")).toBeInTheDocument();
+    // Only devices-agent hosts have a queue; factory-gpu and the PiKVM never get a fake one.
+    for (const name of ["factory-gpu", "factory-kvm"])
+      expect(within(tile(name)).queryByText("Queue")).not.toBeInTheDocument();
+    for (const name of ["factory-console", "factory-mac", "factory-kvm"])
+      expect(tile(name)).not.toHaveTextContent("Tailscale reachability only.");
+
+    // factory-mac off: its last frame is muted, with no warnings. An older console agent
+    // reports no queue, so the tile says so instead of claiming an empty one.
+    data.nodes.find((node) => node.name === "factory-mac")!.online = false;
+    const oldAgent = structuredClone(site.consoleView);
+    oldAgent.ingest!.queue = null;
+    const offMac = structuredClone(site.macView);
+    offMac.device.macos!.runner.online = false;
+    rerender(fleet({ views: { ...views, "factory-console": oldAgent, "factory-mac": offMac } }));
+    expect(tile("factory-console")).toHaveTextContent("QueueNot reported by this agent");
+    expect(tile("factory-mac")).toHaveTextContent("Off · satellite");
+    expect(tile("factory-mac")).toHaveTextContent("Runneroffline · busy");
+    expect(tile("factory-mac").querySelector(".node-summary.muted")).not.toBeNull();
+    expect(tile("factory-mac").querySelector(".status-warn")).toBeNull();
+    expect(tile("factory-mac")).toHaveTextContent(/Last sample .* ago/);
+
+    // No view yet keeps the reachability text; a failed read says why instead.
+    rerender(
+      fleet({
+        views: { "factory-gpu": site.deviceView },
+        viewErrors: { "factory-kvm": "HTTP 502" },
+      }),
+    );
+    expect(tile("factory-console")).toHaveTextContent("Tailscale reachability only.");
+    expect(tile("factory-kvm")).toHaveTextContent("Host details unavailable · HTTP 502");
+    expect(tile("factory-kvm")).not.toHaveTextContent("Tailscale reachability only.");
   });
   it("confirms a pending reference model from its banner and drops the banner", async () => {
     const fetch = api();

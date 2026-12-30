@@ -8,10 +8,10 @@ import {
   type ReactNode,
 } from "react";
 import { Activity, Cpu, Moon, Mountain, Server, Sun, Info, Waypoints } from "lucide-react";
-import { useApi } from "./api/client";
+import { useApi, useDeviceViews } from "./api/client";
 import { useStream } from "./api/stream";
 import { useBuildUpdate } from "./api/build-update";
-import type { UsageRange, GpuRange, DeviceRange } from "./api/types";
+import type { UsageRange, GpuRange, DeviceRange, DeviceView } from "./api/types";
 import { FleetSection, GpuSection, UsageSection, TickerSection } from "./components/sections";
 import { Button } from "./components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
@@ -215,6 +215,24 @@ export default function App() {
     remoteLive && remoteLive.generated_at_ms > (deviceCurrent.data?.generated_at_ms ?? 0)
       ? remoteLive
       : deviceCurrent.data;
+  // Fleet tiles: one read per device at load and on reconnect (60 s fallback), then the
+  // stream's frames. factory-gpu reuses the view above.
+  const tileIds =
+    path === "/"
+      ? (devices.data?.devices ?? [])
+          .map((device) => device.device_id)
+          .filter((id) => id !== "factory-gpu")
+      : [];
+  const tileFetched = useDeviceViews(tileIds, live.snapshotRevision);
+  const tileViews: Record<string, DeviceView | null> = { "factory-gpu": deviceView };
+  for (const id of tileIds) {
+    const fetched = tileFetched.views[id];
+    const pushed = live.connected ? live.remoteDevices[id] : undefined;
+    tileViews[id] =
+      pushed && pushed.generated_at_ms > (fetched?.generated_at_ms ?? 0)
+        ? pushed
+        : (fetched ?? null);
+  }
   useBuildUpdate(live.snapshotRevision, usage.loading || gpu.loading);
   // One pulse per refresh: every revision that triggers a refetch or a pushed frame, but
   // not the per-second GPU samples. The first render is the initial load, not an event.
@@ -402,12 +420,30 @@ export default function App() {
             }}
           </Clock>
           <div className="dashboard-grid">
-            <FleetSection
-              resource={fleet}
-              devices={devices.data?.devices}
-              icon={<Server />}
-              index={0}
-            />
+            <Clock>
+              {(now) => (
+                <FleetSection
+                  resource={fleet}
+                  devices={devices.data?.devices}
+                  views={tileViews}
+                  viewErrors={{
+                    ...tileFetched.errors,
+                    ...(deviceError ? { "factory-gpu": deviceError } : {}),
+                  }}
+                  speedTest={
+                    network.data
+                      ? {
+                          node: network.data.device_id,
+                          test: network.data.latest_speed_test ?? null,
+                        }
+                      : undefined
+                  }
+                  now={now}
+                  icon={<Server />}
+                  index={0}
+                />
+              )}
+            </Clock>
             <GpuSection
               resource={gpu}
               live={live.gpu}

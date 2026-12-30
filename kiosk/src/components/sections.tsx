@@ -14,14 +14,17 @@ import type { Resource } from "../api/client";
 import type { LiveState } from "../api/stream";
 import type {
   DeviceList,
+  DeviceView,
   Fleet,
   Gpu,
   GpuSample,
+  NetworkSpeedTest,
   Usage,
   Pricing,
   UsageRange,
   GpuRange,
 } from "../api/types";
+import { NodeSummary, NodeSummaryError } from "./fleet-summary";
 import { count, ms, number, seen, time, usd } from "../lib/format";
 import { Panel, Tile } from "./ui/panel";
 import { Stat, StatGrid } from "./ui/stat";
@@ -171,18 +174,46 @@ const healthTone = (health: DeviceList["devices"][number]["health"]) =>
         ? "ok"
         : "neutral";
 
-/** Nodes with a device page (matched by name) render as links to their host health page. */
+/**
+ * Nodes with a device page (matched by name) render as links to their host health page,
+ * with a compact reading from that device's view (`NodeSummary`).
+ */
 export function FleetSection({
   resource,
   devices = [],
+  views = {},
+  viewErrors = {},
+  speedTest,
+  now,
   icon,
   index,
 }: {
   resource: Resource<Fleet>;
   devices?: DeviceList["devices"] | undefined;
+  /** `/v1/devices/{id}` per device, newest of fetched and pushed. */
+  views?: Record<string, DeviceView | null | undefined> | undefined;
+  /** Why a device's view could not be read, while there is none to show. */
+  viewErrors?: Record<string, string> | undefined;
+  /** The latest speed test and the node that ran it. */
+  speedTest?: { node: string; test: NetworkSpeedTest | null } | undefined;
+  now: number;
   icon: ReactNode;
   index?: number;
 }) {
+  const summary = (id: string, standby: boolean) => {
+    const view = views[id];
+    if (view)
+      return (
+        <NodeSummary
+          view={view}
+          standby={standby}
+          speedTest={speedTest?.node === id ? speedTest.test : undefined}
+          now={now}
+        />
+      );
+    const error = viewErrors[id];
+    return error ? <NodeSummaryError error={error} /> : null;
+  };
   const data = resource.data;
   const online = data?.nodes.filter((node) => node.online).length ?? 0;
   // A satellite being off is expected, so it neither fails its tile nor the header chip.
@@ -242,10 +273,13 @@ export function FleetSection({
                 {node.online && node.last_seen_ms == null ? "now" : seen(node.last_seen_ms)}
               </p>
               <Separator className="node-separator" />
+              {device && summary(device.device_id, standby)}
               {node.services.length === 0 ? (
-                <p className="muted">
-                  {node.satellite ? "Tailscale reachability only." : "No services reported."}
-                </p>
+                device && (views[device.device_id] || viewErrors[device.device_id]) ? null : (
+                  <p className="muted">
+                    {node.satellite ? "Tailscale reachability only." : "No services reported."}
+                  </p>
+                )
               ) : (
                 <ul className="services">
                   {node.services.map((service) => (
@@ -297,6 +331,7 @@ export function FleetSection({
                   </StatusChip>
                 </div>
                 <p className="muted node-meta">Device collector only · not a fleet node</p>
+                {summary(device.device_id, false)}
               </Tile>
             ))}
       </div>

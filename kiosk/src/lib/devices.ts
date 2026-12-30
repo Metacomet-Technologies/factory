@@ -193,3 +193,49 @@ export function freshenRemote(view: DeviceView, now: number): DeviceView {
 }
 
 export const DEVICE_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
+type Ingest = NonNullable<DeviceView["ingest"]>;
+export type QueueReport = NonNullable<Ingest["queue"]>;
+
+/** A reading, or why there is none: availability words, never a made-up value. */
+export function reading(metric: Metric | undefined) {
+  if (!metric) return "—";
+  const { value, unit } = metric;
+  if (value != null)
+    return unit === "C"
+      ? number(value, "°C")
+      : unit === "MiB"
+        ? number(value / 1024, "GiB")
+        : metricText(metric);
+  return metric.availability === "available" ? "—" : metric.availability.replaceAll("_", " ");
+}
+
+/** Used share of total memory, as a percentage reading; null while either is missing. */
+export function memoryPercent(view: DeviceView) {
+  const { used, total } = view.device.memory;
+  return used.value != null && total.value ? (100 * used.value) / total.value : null;
+}
+
+/**
+ * The agent's queue, as the dashboard states it. Null `ingest.queue` is never an empty
+ * queue: before any upload it is unknown, after one it means the agent does not report.
+ * `stale` is true once the report is older than 45 s: nothing has got through since.
+ */
+export function queueState(ingest: Ingest, now: number) {
+  const queue = ingest.queue ?? null;
+  if (!queue)
+    return {
+      queue,
+      stale: false,
+      text:
+        ingest.last_received_at_ms == null
+          ? "No upload since factory-api started"
+          : "Not reported by this agent",
+    };
+  const stale = now - queue.received_at_ms > REMOTE_STALE_MS;
+  const backlog =
+    queue.backlog_samples === 0
+      ? "Nothing unsent"
+      : `${number(queue.backlog_samples)} unsent · oldest ${ms(queue.oldest_backlog_age_ms)}`;
+  return { queue, stale, text: backlog };
+}

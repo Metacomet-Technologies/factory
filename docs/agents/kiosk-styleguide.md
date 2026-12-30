@@ -297,7 +297,10 @@ stacks; numbers get `tabular-nums` from `body`.
   scrolling at the kiosk size), with Live requests alone in the fourth column
   (the sidebar), top to bottom. Its request log fills the panel, so the main
   columns set the height. The sidebar is one column wide, not the spec's
-  wider share, so four fleet nodes fit on one row from 1512 px. Sections with
+  wider share, so four fleet nodes fit on one row from 1512 px. Each node's
+  host reading (`NodeSummary`) is one line per label that ends in an ellipsis
+  with the full text in its tooltip, never a wrap; from 1700 px the node with
+  services gets a wider column so the overview still fits 1728×1117. Sections with
   a details page render as `<a className="panel-link">` wrapping a compact
   `Panel`.
 - Details pages (`/ups`, `/llm`, `/network`, `/devices/<id>`): `PageHeader`

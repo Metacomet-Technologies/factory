@@ -12,7 +12,7 @@ import {
 import type { Resource } from "../api/client";
 import type { DeviceHistory, DeviceRange, DeviceView, Gpu, GpuRange, Metric } from "../api/types";
 import type { components } from "../api/generated";
-import { freshenRemote, linkState, metricText, type LinkState } from "../lib/devices";
+import { freshenRemote, linkState, metricText, queueState, type LinkState } from "../lib/devices";
 import { ms, number, seen } from "../lib/format";
 import { KeyValue } from "./ui/key-value";
 import { MeterBar } from "./ui/meter-bar";
@@ -52,6 +52,15 @@ const percentTone = (value: number | null | undefined, warn = 80, fail = 95) =>
   value == null ? "muted" : value >= fail ? "fail" : value >= warn ? "warn" : "ok";
 
 const availabilityText = (value: Availability) => value.replaceAll("_", " ");
+
+/** A byte count in the units metricText uses for byte metrics. */
+const bytes = (value: number): Metric => ({
+  value,
+  unit: "bytes",
+  observed_at_ms: 0,
+  availability: "available",
+  detail: null,
+});
 
 /** Numeric stat that tweens on live updates while keeping the metric's unit formatting. */
 function MetricStat({
@@ -110,6 +119,25 @@ function AgentLink({ view, now }: { view: DeviceView; now: number }) {
   }
   const waiting = state === "waiting";
   const skew = ingest.clock_skew_ms;
+  // The agent's local queue as its last upload reported it; null is unknown, never empty.
+  const { queue, stale, text: backlog } = queueState(ingest, now);
+  const queueRows: [string, string][] = queue
+    ? [
+        [
+          "Unsent backlog",
+          stale ? `${backlog} · as of ${seen(queue.received_at_ms, now)}` : backlog,
+        ],
+        [
+          "Queue",
+          `${number(queue.stored_samples)} samples · ${metricText(bytes(queue.used_bytes))} of ${metricText(bytes(queue.max_bytes))} cap`,
+        ],
+        [
+          "Lost unsent",
+          `${number(queue.evicted_samples)} evicted · ${number(queue.expired_samples)} expired · ${number(queue.discarded_samples)} discarded · since agent start ${seen(queue.since_ms, now)}`,
+        ],
+        ["Last sync", seen(queue.received_at_ms, now)],
+      ]
+    : [["Queue", backlog]];
   return (
     <Panel
       title="Agent link"
@@ -142,6 +170,7 @@ function AgentLink({ view, now }: { view: DeviceView; now: number }) {
             skew == null ? "—" : `${skew > 0 ? "+" : skew < 0 ? "−" : ""}${ms(Math.abs(skew))}`,
           ],
           ["Dropped samples", number(ingest.dropped_samples)],
+          ...queueRows,
           [
             "Capabilities",
             waiting

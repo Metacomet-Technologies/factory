@@ -288,6 +288,49 @@ describe("remote devices", () => {
     expect(link.queryByText(/Recovered/)).not.toBeInTheDocument();
   });
 
+  it("shows the agent's queue report, its age when stale, and never invents an empty queue", () => {
+    const t = 1_792_238_415_000;
+    const reported = (backlog: number, at = t) => {
+      const data = remoteView(at);
+      data.ingest!.queue = {
+        received_at_ms: at + 150,
+        observed_at_ms: at,
+        backlog_samples: backlog,
+        oldest_backlog_age_ms: backlog ? 600_000 : null,
+        stored_samples: 5_772,
+        used_bytes: 41_943_040,
+        max_bytes: 402_653_184,
+        evicted_samples: 3,
+        expired_samples: 0,
+        discarded_samples: 1,
+        since_ms: at - 3_600_000,
+      };
+      return data;
+    };
+    const { rerender } = render(remotePage(reported(40), t + 10_000));
+    const link = within(screen.getByRole("region", { name: "Agent link" }));
+    expect(link.getByText("40 unsent · oldest 10 min")).toBeInTheDocument();
+    expect(link.getByText("5,772 samples · 40 MiB of 384 MiB cap")).toBeInTheDocument();
+    expect(
+      link.getByText("3 evicted · 0 expired · 1 discarded · since agent start 1 h ago"),
+    ).toBeInTheDocument();
+    expect(link.getByText("9.9 s ago")).toBeInTheDocument();
+    // The next upload after reconnect reports the drained backlog.
+    rerender(remotePage(reported(0, t + 20_000), t + 21_000));
+    expect(link.getByText("Nothing unsent")).toBeInTheDocument();
+    // A silent agent's last report keeps its age instead of passing for current.
+    rerender(remotePage(reported(40), t + 200_000));
+    expect(link.getByText("40 unsent · oldest 10 min · as of 3.3 min ago")).toBeInTheDocument();
+    // An agent that predates the report, and a server with no upload yet, say so.
+    rerender(remotePage(remoteView(t), t + 10_000));
+    expect(link.getByText("Not reported by this agent")).toBeInTheDocument();
+    expect(link.queryByText("Nothing unsent")).not.toBeInTheDocument();
+    const waiting = remoteView(t);
+    waiting.ingest = { ...waiting.ingest!, last_received_at_ms: null, session_id: null, seq: null };
+    rerender(remotePage(waiting, t + 1_000));
+    expect(link.getByText("No upload since factory-api started")).toBeInTheDocument();
+  });
+
   it("shows waiting, capability limits and no UPS or GPU claims", () => {
     const t = 1_792_238_415_000;
     const waiting = remoteView(t);

@@ -88,6 +88,9 @@ createServer((request, response) => {
       const live = siteFixtures(outage);
       send({ type: "ups.sample", ts_ms: Date.now(), data: live.ups.current ?? null });
       send({ type: "devices.sample", ts_ms: Date.now(), data: live.deviceView });
+      // The agents push every 15 s too; factory-mac's outage frame stays an hour old.
+      send({ type: "devices.sample", ts_ms: Date.now(), data: live.consoleView });
+      send({ type: "devices.sample", ts_ms: Date.now(), data: live.macView });
       const network = networkFixtures(networkMode, outage).status;
       send({
         type: "network.sample",
@@ -154,6 +157,8 @@ createServer((request, response) => {
     "/v1/devices/factory-kvm/history": site.kvmHistory,
     "/v1/devices/factory-mac": site.macView,
     "/v1/devices/factory-mac/history": site.macHistory,
+    "/v1/devices/factory-console": site.consoleView,
+    "/v1/devices/factory-console/history": site.consoleHistory,
     "/v1/network": network.status,
     "/v1/network/history": network.history,
     "/v1/network/speed-tests": network.speedTests,
