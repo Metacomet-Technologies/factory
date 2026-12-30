@@ -22,6 +22,9 @@ Defaults and environment equivalents (CLI flags take precedence):
 
 - `--listen` / `FACTORY_API_LISTEN`: `127.0.0.1:8080` (MET-84; Serve is the tailnet entry point).
 - `--meter-url` / `FACTORY_API_METER_URL`: `http://127.0.0.1:11434`.
+- `--ollama-url` / `FACTORY_API_OLLAMA_URL`: `http://127.0.0.1:11435`, Ollama
+  itself rather than meter's proxy. The host collector times `GET /api/tags`
+  there every 30 s; see [host monitoring](../docs/devices.md#host-monitoring).
 - `--db-path` / `FACTORY_API_DB_PATH`: `/var/lib/factory-api/requests.db`.
 - `--pricing-db-path` / `FACTORY_API_PRICING_DB_PATH`: `/var/lib/factory-api/pricing.db`.
 - `--openrouter-feed-url` / `FACTORY_API_OPENROUTER_FEED_URL`:

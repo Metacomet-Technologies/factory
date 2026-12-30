@@ -64,6 +64,9 @@ struct Args {
     backup_status: PathBuf,
     #[arg(long, env = "FACTORY_API_DEPLOY_STATUS", default_value = alerts::DEFAULT_DEPLOY_STATUS)]
     deploy_status: PathBuf,
+    /// Ollama itself, behind meter's proxy; the host collector times its /api/tags.
+    #[arg(long, env = "FACTORY_API_OLLAMA_URL", default_value = factory_api::host::DEFAULT_OLLAMA_URL)]
+    ollama_url: String,
     #[arg(long, env = "FACTORY_DEVICES_ROOT", default_value = "/")]
     devices_root: PathBuf,
     #[arg(long, env = "FACTORY_API_REBOOT_STATUS", default_value = devices::DEFAULT_REBOOT_STATUS)]
@@ -223,6 +226,7 @@ async fn main() -> anyhow::Result<()> {
     state.backup_status = args.backup_status;
     state.deploy_status = args.deploy_status;
     state.devices_root = args.devices_root;
+    state.ollama_url = args.ollama_url.trim_end_matches('/').into();
     state.reboot_status = args.reboot_status;
     state.remote = std::sync::Arc::new(factory_api::devices_ingest::Registry::new(
         factory_api::device_auth::Tokens::new(args.device_tokens),

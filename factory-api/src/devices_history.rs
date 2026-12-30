@@ -22,6 +22,14 @@ pub struct DeviceHistory {
     pub range: String,
     pub generated_at_ms: i64,
     pub points: Vec<DevicePoint>,
+    /// factory-gpu host monitoring (pressure, journal error rate, Ollama latency, runner
+    /// state), kept in memory only: at most the last 24 h and empty after a factory-api
+    /// restart. Ranges past 1 h are bucketed to about 360 points. Empty for remote devices.
+    #[serde(default)]
+    pub monitoring: Vec<crate::host::MonitoringPoint>,
+    /// Oldest host monitoring collection still held.
+    #[serde(default)]
+    pub monitoring_since_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]

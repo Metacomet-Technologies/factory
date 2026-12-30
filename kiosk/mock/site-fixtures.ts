@@ -4,6 +4,8 @@ import type {
   DeviceRange,
   DeviceView,
   Endpoints,
+  HostMonitoring,
+  MonitoringPoint,
   NetworkEvent,
   NetworkLinkState,
   NetworkRange,
@@ -41,6 +43,84 @@ function shift<T>(value: T, delta: number): T {
       ]),
     ) as T;
   return value;
+}
+
+const pressure = (avg10: number, full: number | null) => ({
+  availability: "available" as const,
+  some: { avg10, avg60: avg10 * 0.8, avg300: avg10 * 0.6, total_us: 1_234_567 },
+  full:
+    full == null ? null : { avg10: full, avg60: full * 0.8, avg300: full * 0.6, total_us: 345_678 },
+  detail: null,
+});
+
+/** The latest 30 s host collection: healthy, the runner busy, the standby runner idle. */
+function hostMonitoring(now: number): HostMonitoring {
+  return {
+    observed_at_ms: now - 12_000,
+    pressure: { cpu: pressure(3.2, 0), memory: pressure(0.4, 0.1), io: pressure(1.8, 0.6) },
+    journal_errors: {
+      availability: "available",
+      last_15m: 2,
+      last_hour: 7,
+      capped: false,
+      top_sources: [
+        { name: "smartd.service", count: 4 },
+        { name: "kernel", count: 3 },
+      ],
+      detail: null,
+    },
+    ollama: {
+      availability: "available",
+      latency_ms: 148,
+      http_status: 200,
+      observed_at_ms: now - 12_000,
+      detail: null,
+    },
+    runners: [
+      {
+        unit: "amp-runner.service",
+        status: "busy",
+        active_state: "active",
+        sub_state: "running",
+        restarts_15m: 0,
+        work_processes: 3,
+        detail: null,
+      },
+      {
+        unit: "factory-linux-runner.service",
+        status: "standby",
+        active_state: "inactive",
+        sub_state: "dead",
+        restarts_15m: 0,
+        work_processes: null,
+        detail: null,
+      },
+    ],
+    units: { availability: "available", failed: [], restarting: [], detail: null },
+  };
+}
+
+/** Host monitoring is kept in memory for 24 h: every 30 s up to 1 h, else 360 buckets. */
+function monitoringHistory(now: number, range: DeviceRange): MonitoringPoint[] {
+  const span = Math.min(windows[range].span_ms, 86_400_000);
+  const count = range === "1h" ? 120 : 360;
+  return Array.from({ length: count }, (_, index) => {
+    const busy = Math.floor(index / 30) % 3 === 1;
+    const failed = index === Math.floor(count * 0.7);
+    return {
+      ts_ms: now - span + ((index + 1) * span) / count,
+      cpu_some_avg10: 2 + Math.abs(Math.sin(index / 9)) * (busy ? 18 : 4),
+      memory_some_avg10: 0.3 + Math.abs(Math.sin(index / 13)) * 1.5,
+      memory_full_avg10: Math.abs(Math.sin(index / 13)) * 0.4,
+      io_some_avg10: 1 + Math.abs(Math.cos(index / 7)) * (busy ? 9 : 2),
+      io_full_avg10: Math.abs(Math.cos(index / 7)) * (busy ? 3 : 0.5),
+      journal_errors: index % 37 === 5 ? 4 : index % 11 === 0 ? 1 : 0,
+      journal_errors_per_min: index % 37 === 5 ? 8 : index % 11 === 0 ? 2 : 0,
+      ollama_latency_ms: failed ? null : 130 + Math.round(Math.abs(Math.sin(index / 5)) * 60),
+      ollama_ok: !failed,
+      amp_runner: busy ? "busy" : "idle",
+    };
+  });
 }
 
 /** UPS and device fixtures for the mock API; the device view is a captured sandbox snapshot. */
@@ -145,7 +225,27 @@ export function siteFixtures(
     ],
   };
   const snapshot = deviceSnapshot as DeviceView;
-  const deviceView = shift(snapshot, now - snapshot.generated_at_ms - 5_000);
+  const shifted = shift(snapshot, now - snapshot.generated_at_ms - 5_000);
+  const deviceView: DeviceView = {
+    ...shifted,
+    device: {
+      ...shifted.device,
+      filesystems: shifted.device.filesystems.map((fs, index) =>
+        index === 0
+          ? {
+              ...fs,
+              fill: {
+                bytes_per_hour: 1.3e9,
+                window_ms: 7_200_000,
+                hours_to_full: 910,
+                sustained: true,
+              },
+            }
+          : fs,
+      ),
+    },
+    monitoring: outage ? null : hostMonitoring(now),
+  };
   const deviceWindow = windows[deviceRange];
   const deviceHistory: DeviceHistory = {
     device_id: "factory-gpu",
@@ -165,6 +265,8 @@ export function siteFixtures(
           net_rx_bps: metric(3e6 + Math.round(Math.sin(index / 4) * 2e6 + 2e6), 5e5),
           net_tx_bps: metric(8e5 + (index % 9) * 1e5, 1e5),
         })),
+    monitoring: outage ? [] : monitoringHistory(now, deviceRange),
+    monitoring_since_ms: outage ? null : now - 86_400_000,
   };
   // Read-only in the mock: the server answers control POSTs with 405, so no action can be confirmed.
   const control: ControlState = {

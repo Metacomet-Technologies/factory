@@ -44,6 +44,20 @@ assert gpu["current"]["memory_used_mib"] == 9255
 assert gpu["current"]["memory_total_mib"] == 12288
 assert gpu["current"]["power_w"] == 135.5
 evidence["gpu"] = gpu["current"]
+# Host monitoring: the 30 s collector reads the fixture's /proc/pressure and times the
+# fake Ollama's /api/tags; history is in factory-api memory.
+deadline = time.monotonic() + 60
+while (monitoring := get("factory-api", "/v1/devices/factory-gpu")["monitoring"]) is None:
+    assert time.monotonic() < deadline, "no host monitoring collection"
+    time.sleep(1)
+assert monitoring["pressure"]["cpu"]["some"]["avg10"] == 1.25
+assert monitoring["pressure"]["io"]["full"]["avg10"] == 0.75
+assert monitoring["ollama"]["availability"] == "available", monitoring["ollama"]
+assert monitoring["ollama"]["latency_ms"] > 0
+assert [r["unit"] for r in monitoring["runners"]] == ["amp-runner.service", "factory-linux-runner.service"]
+history = get("factory-api", "/v1/devices/factory-gpu/history?range=1h")
+assert history["monitoring"] and history["monitoring"][-1]["cpu_some_avg10"] == 1.25
+evidence["host_monitoring"] = {key: monitoring[key] for key in ("pressure", "ollama", "runners")}
 # Extended fields come from meter's in-memory store, filled by the shim's full query.
 details = gpu["details"]
 assert details["status"]["nvidia_smi"] == "ok"

@@ -504,6 +504,17 @@ export interface components {
       device_id: string;
       /** Format: int64 */
       generated_at_ms: number;
+      /**
+       * @description factory-gpu host monitoring (pressure, journal error rate, Ollama latency, runner
+       *     state), kept in memory only: at most the last 24 h and empty after a factory-api
+       *     restart. Ranges past 1 h are bucketed to about 360 points. Empty for remote devices.
+       */
+      monitoring?: components["schemas"]["MonitoringPoint"][];
+      /**
+       * Format: int64
+       * @description Oldest host monitoring collection still held.
+       */
+      monitoring_since_ms?: number | null;
       points: components["schemas"]["DevicePoint"][];
       range: string;
     };
@@ -597,6 +608,7 @@ export interface components {
       generated_at_ms: number;
       ingest?: components["schemas"]["IngestView"] | null;
       maintenance?: components["schemas"]["NodeMaintenance"] | null;
+      monitoring?: components["schemas"]["HostMonitoring"] | null;
       warnings: string[];
     };
     DiskIo: {
@@ -629,6 +641,7 @@ export interface components {
       selected?: components["schemas"]["Selection"] | null;
     };
     Filesystem: {
+      fill?: components["schemas"]["FilesystemFill"] | null;
       fstype: string;
       id: string;
       inodes_used_percent: components["schemas"]["Metric"];
@@ -637,6 +650,28 @@ export interface components {
       source: string;
       used: components["schemas"]["Metric"];
       used_percent: components["schemas"]["Metric"];
+    };
+    FilesystemFill: {
+      /**
+       * Format: double
+       * @description Used-space change per hour over the window; negative while shrinking.
+       */
+      bytes_per_hour: number;
+      /**
+       * Format: double
+       * @description Hours until full at that rate; null unless growing.
+       */
+      hours_to_full?: number | null;
+      /**
+       * @description At least two thirds of the window's sample intervals grew, so the rate is a
+       *     trend rather than one large write.
+       */
+      sustained: boolean;
+      /**
+       * Format: int64
+       * @description Span of the samples the rate covers, at most 2 h.
+       */
+      window_ms: number;
     };
     Fleet: {
       /** Format: int64 */
@@ -844,6 +879,16 @@ export interface components {
       hostname?: string | null;
       uptime: components["schemas"]["Metric"];
     };
+    /** @description The latest 30 s host collection (factory-gpu only). */
+    HostMonitoring: {
+      journal_errors: components["schemas"]["JournalErrors"];
+      /** Format: int64 */
+      observed_at_ms: number;
+      ollama: components["schemas"]["OllamaLatency"];
+      pressure: components["schemas"]["Pressure"];
+      runners: components["schemas"]["RunnerState"][];
+      units: components["schemas"]["SystemdUnits"];
+    };
     HostSnapshot: {
       collector: components["schemas"]["CollectorHealth"];
       cooling: components["schemas"]["Cooling"];
@@ -901,6 +946,25 @@ export interface components {
       session_id?: string | null;
       /** @description Always `remote`. */
       source: string;
+    };
+    /** @description Journal entries at priority err or worse (0 to 3), every unit and the kernel. */
+    JournalErrors: {
+      availability: components["schemas"]["Availability"];
+      /** @description The last hour had more than 5000 entries; the counts are a lower bound. */
+      capped: boolean;
+      detail?: string | null;
+      /** Format: int64 */
+      last_15m?: number | null;
+      /** Format: int64 */
+      last_hour?: number | null;
+      /** @description Busiest sources over the last hour, at most five. */
+      top_sources: components["schemas"]["JournalSource"][];
+    };
+    JournalSource: {
+      /** Format: int64 */
+      count: number;
+      /** @description systemd unit, else syslog identifier, else command. */
+      name: string;
     };
     /**
      * @description Declaration order is registry order; diagnosis blames the first down layer, else the first failing one.
@@ -1061,6 +1125,36 @@ export interface components {
       requests: number;
       /** Format: double */
       total_load_ms: number;
+    };
+    /** @description One collection, or a bucket of them for ranges past 1 h. Null: unreadable. */
+    MonitoringPoint: {
+      amp_runner?: components["schemas"]["RunnerStatus"] | null;
+      /** Format: double */
+      cpu_some_avg10?: number | null;
+      /** Format: double */
+      io_full_avg10?: number | null;
+      /** Format: double */
+      io_some_avg10?: number | null;
+      /**
+       * Format: int64
+       * @description New error-priority journal entries in this point's span.
+       */
+      journal_errors?: number | null;
+      /** Format: double */
+      journal_errors_per_min?: number | null;
+      /** Format: double */
+      memory_full_avg10?: number | null;
+      /** Format: double */
+      memory_some_avg10?: number | null;
+      /**
+       * Format: double
+       * @description Mean successful `/api/tags` latency.
+       */
+      ollama_latency_ms?: number | null;
+      /** @description False when any probe in the span failed. */
+      ollama_ok?: boolean | null;
+      /** Format: int64 */
+      ts_ms: number;
     };
     NamedMetric: {
       metric: components["schemas"]["Metric"];
@@ -1264,6 +1358,17 @@ export interface components {
           availability: "error";
           error: string;
         };
+    /** @description `GET /api/tags` on Ollama itself; lists installed models without loading one. */
+    OllamaLatency: {
+      availability: components["schemas"]["Availability"];
+      detail?: string | null;
+      /** Format: int32 */
+      http_status?: number | null;
+      /** Format: double */
+      latency_ms?: number | null;
+      /** Format: int64 */
+      observed_at_ms: number;
+    };
     Power: {
       adapter_online?: boolean | null;
       availability: components["schemas"]["Availability"];
@@ -1275,6 +1380,37 @@ export interface components {
       detail?: string | null;
       /** Format: int64 */
       observed_at_ms: number;
+    };
+    Pressure: {
+      cpu: components["schemas"]["PressureResource"];
+      io: components["schemas"]["PressureResource"];
+      memory: components["schemas"]["PressureResource"];
+    };
+    PressureAverages: {
+      /**
+       * Format: double
+       * @description Percent of time stalled over the last 10, 60 and 300 s.
+       */
+      avg10: number;
+      /** Format: double */
+      avg300: number;
+      /** Format: double */
+      avg60: number;
+      /**
+       * Format: int64
+       * @description Total stall time since boot, microseconds.
+       */
+      total_us: number;
+    };
+    /**
+     * @description One `/proc/pressure/<resource>` file. `some`: at least one task stalled;
+     *     `full`: all non-idle tasks stalled (absent for CPU on older kernels).
+     */
+    PressureResource: {
+      availability: components["schemas"]["Availability"];
+      detail?: string | null;
+      full?: components["schemas"]["PressureAverages"] | null;
+      some?: components["schemas"]["PressureAverages"] | null;
     };
     Pricing: {
       families: components["schemas"]["Family"][];
@@ -1364,6 +1500,13 @@ export interface components {
     };
     /** @enum {string} */
     Resolution: "raw" | "hourly";
+    RestartingUnit: {
+      active_state: string;
+      /** Format: int64 */
+      restarts_15m: number;
+      sub_state: string;
+      unit: string;
+    };
     Rtt: {
       /** Format: int64 */
       avg_us: number;
@@ -1377,6 +1520,25 @@ export interface components {
       /** Format: int64 */
       min_us: number;
     };
+    RunnerState: {
+      active_state?: string | null;
+      detail?: string | null;
+      /**
+       * Format: int64
+       * @description Automatic restarts within the last 15 min.
+       */
+      restarts_15m?: number | null;
+      status: components["schemas"]["RunnerStatus"];
+      sub_state?: string | null;
+      unit: string;
+      /**
+       * Format: int32
+       * @description Processes in the unit's control group besides the runner's idle ones.
+       */
+      work_processes?: number | null;
+    };
+    /** @enum {string} */
+    RunnerStatus: "busy" | "idle" | "failing" | "standby" | "stopped" | "unknown";
     Sample: components["schemas"]["Burst"] & {
       /**
        * @description What was probed: the gateway or WAN IP, the resolved name, or the
@@ -1458,6 +1620,14 @@ export interface components {
        *     network.speedtest data is the NetworkSpeedTest row, sent once after it is stored.
        */
       type: string;
+    };
+    SystemdUnits: {
+      availability: components["schemas"]["Availability"];
+      detail?: string | null;
+      /** @description Units in the failed state, every type. */
+      failed: string[];
+      /** @description Services with at least one automatic restart in the last 15 min. */
+      restarting: components["schemas"]["RestartingUnit"][];
     };
     Totals: {
       /** Format: int64 */

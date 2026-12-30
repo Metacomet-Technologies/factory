@@ -315,6 +315,21 @@
             "format": "int64",
             "type": "integer"
           },
+          "monitoring": {
+            "description": "factory-gpu host monitoring (pressure, journal error rate, Ollama latency, runner\nstate), kept in memory only: at most the last 24 h and empty after a factory-api\nrestart. Ranges past 1 h are bucketed to about 360 points. Empty for remote devices.",
+            "items": {
+              "$ref": "#/components/schemas/MonitoringPoint"
+            },
+            "type": "array"
+          },
+          "monitoring_since_ms": {
+            "description": "Oldest host monitoring collection still held.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "points": {
             "items": {
               "$ref": "#/components/schemas/DevicePoint"
@@ -587,6 +602,17 @@
               }
             ]
           },
+          "monitoring": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HostMonitoring",
+                "description": "factory-gpu host monitoring: pressure stall information, journal error rate,\nOllama response time, runner and systemd unit state (docs/devices.md). Null for\nremote devices and before the first 30 s collection."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "warnings": {
             "items": {
               "type": "string"
@@ -734,6 +760,17 @@
       },
       "Filesystem": {
         "properties": {
+          "fill": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FilesystemFill",
+                "description": "Server-computed for factory-gpu only: how fast used space grows (docs/devices.md,\nHost monitoring). Absent until an hour of samples is held; remote samples never\ncarry it, and ingest ignores it."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "fstype": {
             "type": "string"
           },
@@ -768,6 +805,38 @@
           "used",
           "used_percent",
           "inodes_used_percent"
+        ],
+        "type": "object"
+      },
+      "FilesystemFill": {
+        "properties": {
+          "bytes_per_hour": {
+            "description": "Used-space change per hour over the window; negative while shrinking.",
+            "format": "double",
+            "type": "number"
+          },
+          "hours_to_full": {
+            "description": "Hours until full at that rate; null unless growing.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "sustained": {
+            "description": "At least two thirds of the window's sample intervals grew, so the rate is a\ntrend rather than one large write.",
+            "type": "boolean"
+          },
+          "window_ms": {
+            "description": "Span of the samples the rate covers, at most 2 h.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bytes_per_hour",
+          "window_ms",
+          "sustained"
         ],
         "type": "object"
       },
@@ -1403,6 +1472,42 @@
         ],
         "type": "object"
       },
+      "HostMonitoring": {
+        "description": "The latest 30 s host collection (factory-gpu only).",
+        "properties": {
+          "journal_errors": {
+            "$ref": "#/components/schemas/JournalErrors"
+          },
+          "observed_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ollama": {
+            "$ref": "#/components/schemas/OllamaLatency"
+          },
+          "pressure": {
+            "$ref": "#/components/schemas/Pressure"
+          },
+          "runners": {
+            "items": {
+              "$ref": "#/components/schemas/RunnerState"
+            },
+            "type": "array"
+          },
+          "units": {
+            "$ref": "#/components/schemas/SystemdUnits"
+          }
+        },
+        "required": [
+          "observed_at_ms",
+          "pressure",
+          "journal_errors",
+          "ollama",
+          "runners",
+          "units"
+        ],
+        "type": "object"
+      },
       "HostSnapshot": {
         "properties": {
           "collector": {
@@ -1590,6 +1695,71 @@
           "source",
           "dropped_samples",
           "identity_conflict"
+        ],
+        "type": "object"
+      },
+      "JournalErrors": {
+        "description": "Journal entries at priority err or worse (0 to 3), every unit and the kernel.",
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/Availability"
+          },
+          "capped": {
+            "description": "The last hour had more than 5000 entries; the counts are a lower bound.",
+            "type": "boolean"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_15m": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_hour": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "top_sources": {
+            "description": "Busiest sources over the last hour, at most five.",
+            "items": {
+              "$ref": "#/components/schemas/JournalSource"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "availability",
+          "capped",
+          "top_sources"
+        ],
+        "type": "object"
+      },
+      "JournalSource": {
+        "properties": {
+          "count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "description": "systemd unit, else syslog identifier, else command.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "count"
         ],
         "type": "object"
       },
@@ -2226,6 +2396,96 @@
           "prompt_tokens",
           "output_tokens",
           "total_load_ms"
+        ],
+        "type": "object"
+      },
+      "MonitoringPoint": {
+        "description": "One collection, or a bucket of them for ranges past 1 h. Null: unreadable.",
+        "properties": {
+          "amp_runner": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RunnerStatus",
+                "description": "A bucket reports failing if any collection was failing, else busy if any was busy."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cpu_some_avg10": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "io_full_avg10": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "io_some_avg10": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "journal_errors": {
+            "description": "New error-priority journal entries in this point's span.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "journal_errors_per_min": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "memory_full_avg10": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "memory_some_avg10": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "ollama_latency_ms": {
+            "description": "Mean successful `/api/tags` latency.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "ollama_ok": {
+            "description": "False when any probe in the span failed.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "ts_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ts_ms"
         ],
         "type": "object"
       },
@@ -2892,6 +3152,44 @@
           }
         ]
       },
+      "OllamaLatency": {
+        "description": "`GET /api/tags` on Ollama itself; lists installed models without loading one.",
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/Availability"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "http_status": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "latency_ms": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "observed_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "availability",
+          "observed_at_ms"
+        ],
+        "type": "object"
+      },
       "Power": {
         "properties": {
           "adapter_online": {
@@ -2937,6 +3235,93 @@
         "required": [
           "availability",
           "observed_at_ms"
+        ],
+        "type": "object"
+      },
+      "Pressure": {
+        "properties": {
+          "cpu": {
+            "$ref": "#/components/schemas/PressureResource"
+          },
+          "io": {
+            "$ref": "#/components/schemas/PressureResource"
+          },
+          "memory": {
+            "$ref": "#/components/schemas/PressureResource"
+          }
+        },
+        "required": [
+          "cpu",
+          "memory",
+          "io"
+        ],
+        "type": "object"
+      },
+      "PressureAverages": {
+        "properties": {
+          "avg10": {
+            "description": "Percent of time stalled over the last 10, 60 and 300 s.",
+            "format": "double",
+            "type": "number"
+          },
+          "avg300": {
+            "format": "double",
+            "type": "number"
+          },
+          "avg60": {
+            "format": "double",
+            "type": "number"
+          },
+          "total_us": {
+            "description": "Total stall time since boot, microseconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "avg10",
+          "avg60",
+          "avg300",
+          "total_us"
+        ],
+        "type": "object"
+      },
+      "PressureResource": {
+        "description": "One `/proc/pressure/<resource>` file. `some`: at least one task stalled;\n`full`: all non-idle tasks stalled (absent for CPU on older kernels).",
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/Availability"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "full": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PressureAverages"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "some": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PressureAverages"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "availability"
         ],
         "type": "object"
       },
@@ -3189,6 +3574,31 @@
         ],
         "type": "string"
       },
+      "RestartingUnit": {
+        "properties": {
+          "active_state": {
+            "type": "string"
+          },
+          "restarts_15m": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sub_state": {
+            "type": "string"
+          },
+          "unit": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "unit",
+          "restarts_15m",
+          "active_state",
+          "sub_state"
+        ],
+        "type": "object"
+      },
       "Rtt": {
         "properties": {
           "avg_us": {
@@ -3216,6 +3626,68 @@
           "mdev_us"
         ],
         "type": "object"
+      },
+      "RunnerState": {
+        "properties": {
+          "active_state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "restarts_15m": {
+            "description": "Automatic restarts within the last 15 min.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/RunnerStatus"
+          },
+          "sub_state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unit": {
+            "type": "string"
+          },
+          "work_processes": {
+            "description": "Processes in the unit's control group besides the runner's idle ones.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "unit",
+          "status"
+        ],
+        "type": "object"
+      },
+      "RunnerStatus": {
+        "enum": [
+          "busy",
+          "idle",
+          "failing",
+          "standby",
+          "stopped",
+          "unknown"
+        ],
+        "type": "string"
       },
       "Sample": {
         "allOf": [
@@ -3463,6 +3935,39 @@
           "type",
           "ts_ms",
           "data"
+        ],
+        "type": "object"
+      },
+      "SystemdUnits": {
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/Availability"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failed": {
+            "description": "Units in the failed state, every type.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "restarting": {
+            "description": "Services with at least one automatic restart in the last 15 min.",
+            "items": {
+              "$ref": "#/components/schemas/RestartingUnit"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "availability",
+          "failed",
+          "restarting"
         ],
         "type": "object"
       },

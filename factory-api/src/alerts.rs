@@ -49,6 +49,25 @@ const GPU_SLOWDOWN_MS: i64 = 5 * 60_000;
 const GPU_RECOVERED_MS: i64 = 2 * 60_000;
 /// An Xid alert clears after 30 min without a new Xid line.
 const GPU_XID_QUIET_MS: i64 = 30 * 60_000;
+/// kernel:oom and kernel:hardware clear after 30 min without a new matching line.
+const KERNEL_QUIET_MS: i64 = 30 * 60_000;
+/// systemd:failed opens once a unit has stayed failed for 1 min, clears after 2 min not failed.
+const UNIT_FAILED_MS: i64 = 60_000;
+const UNIT_RECOVERED_MS: i64 = 2 * 60_000;
+/// A systemd read older than this neither opens nor clears an alert.
+const UNIT_STALE_MS: i64 = 2 * 60_000;
+/// Failed units already reported by the backup:status and deploy:* alerts.
+const ALERTED_UNITS: [&str; 2] = ["factory-backup.service", "factory-autodeploy.service"];
+/// A previously spinning fan that reads 0 rpm or is missing in this many consecutive
+/// slow (5 min) samples; it clears after the same number spinning again.
+const FAN_SAMPLES: u32 = 2;
+/// Disk filling fast: a sustained trend projecting full within 24 h with under 25 %
+/// free, in 3 consecutive slow samples. Clears after 3 samples projecting 48 h or
+/// more, or without a sustained trend.
+const FILL_FIRE_HOURS: f64 = 24.0;
+const FILL_CLEAR_HOURS: f64 = 48.0;
+const FILL_FREE_PERCENT: f64 = 25.0;
+const FILL_SAMPLES: u32 = 3;
 pub const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 /// Meter sync runs every 30 s; ten missed cycles is a gap.
 const METER_GAP_MS: i64 = 5 * 60_000;
@@ -61,10 +80,12 @@ const BACKUP_RUN_MS: i64 = 2 * 3_600_000;
 const DEPLOY_STALE_MS: i64 = 15 * 60_000;
 const MAX_BACKOFF_MS: i64 = 15 * 60_000;
 const MAX_RECOVERY_ATTEMPTS: u32 = 12;
-const SOURCES: [&str; 12] = [
+const SOURCES: [&str; 14] = [
     "node",
     "service",
     "gpu",
+    "kernel",
+    "systemd",
     "meter",
     "pricing",
     "backup",
@@ -219,7 +240,12 @@ pub struct Signals {
     pub gpu_health: Option<GpuHealth>,
     /// The current boot's "NVRM: Xid" kernel lines after the stored cursor; None when
     /// the journal cannot be read.
-    pub xid: Option<crate::gpu::XidRead>,
+    pub xid: Option<crate::host::KernelRead>,
+    /// The current boot's OOM and hardware error candidate lines after the stored
+    /// cursor; None when the journal cannot be read.
+    pub kernel: Option<crate::host::KernelRead>,
+    /// Failed units and restart loops from the host collector; None when unreadable.
+    pub systemd: Option<crate::host::UnitAlertInput>,
     pub meter_synced_at_ms: Option<i64>,
     /// (family, pending model id) for every family with a pending reference change.
     pub pricing_pending: Option<Vec<(String, String)>>,
@@ -297,21 +323,83 @@ struct Stored {
     ups_test_result: Option<String>,
     unsafe_shutdowns: BTreeMap<String, u64>,
     xid: Option<XidMark>,
+    kernel: Option<KernelMark>,
+    /// Fans that have reported a nonzero speed, keyed `devices:<fan name>`, with the
+    /// first speed seen. Headers that always read 0 rpm never get here.
+    fans: BTreeMap<String, f64>,
 }
 
-/// How far the kernel Xid lines have been read. Lines at or before `after_us` (the
-/// first read's time, or the start of a new boot) or before `cursor` never alert,
-/// so a restart does not repeat an Xid and old lines from before deployment stay quiet.
+/// How far kernel lines have been read. Lines at or before `after_us` (the first
+/// read's time, or the start of a new boot) or before `cursor` never alert, so a
+/// restart does not repeat a line and old lines from before deployment stay quiet.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct XidMark {
+struct ReadMark {
     boot_id: String,
     cursor: Option<String>,
     after_us: i64,
+}
+impl ReadMark {
+    /// The first read after deployment: everything already logged is the baseline.
+    fn baseline(read: &crate::host::KernelRead, now: i64) -> Self {
+        Self {
+            boot_id: read.boot_id.clone(),
+            cursor: None,
+            after_us: now.saturating_mul(1000),
+        }
+    }
+    /// Lines newer than the mark, oldest first, and whether the mark moved. A new boot
+    /// makes every line of that boot new; earlier boots are never read.
+    fn advance<'a>(
+        &mut self,
+        read: &'a crate::host::KernelRead,
+    ) -> (Vec<&'a crate::host::KernelLine>, bool) {
+        let mut moved = false;
+        if self.boot_id != read.boot_id {
+            self.boot_id = read.boot_id.clone();
+            self.cursor = None;
+            self.after_us = 0;
+            moved = true;
+        }
+        let fresh = read
+            .lines
+            .iter()
+            .filter(|line| line.realtime_us > self.after_us)
+            .collect();
+        if let Some(last) = read.lines.last()
+            && self.cursor.as_deref() != Some(last.cursor.as_str())
+        {
+            self.cursor = Some(last.cursor.clone());
+            self.after_us = self.after_us.max(last.realtime_us);
+            moved = true;
+        }
+        (fresh, moved)
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct XidMark {
+    #[serde(flatten)]
+    read: ReadMark,
     /// When new Xid lines last arrived, and their summary.
     #[serde(default)]
     seen_ms: Option<i64>,
     #[serde(default)]
     summary: Option<String>,
+}
+/// When new lines of a kind last arrived, and their summary.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Seen {
+    at_ms: i64,
+    summary: String,
+}
+/// The kernel:oom and kernel:hardware read position, shared by both keys.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct KernelMark {
+    #[serde(flatten)]
+    read: ReadMark,
+    #[serde(default)]
+    oom: Option<Seen>,
+    #[serde(default)]
+    hardware: Option<Seen>,
 }
 
 pub struct Engine {
@@ -320,6 +408,8 @@ pub struct Engine {
     stored: Stored,
     pending_since: HashMap<String, i64>,
     device_sample_ms: HashMap<String, i64>,
+    /// (last sample time, consecutive samples) per sample-counted condition.
+    streaks: HashMap<String, (i64, u32)>,
     failures: HashMap<String, u32>,
     fleet_seen_ms: i64,
     unavailable: BTreeSet<&'static str>,
@@ -533,6 +623,16 @@ impl Message {
                 "gpu:xid" => ("NVIDIA Xid error", summary),
                 "gpu:unavailable" => ("GPU unavailable", summary),
                 "gpu:hw_slowdown" => ("GPU hardware slowdown", summary),
+                "kernel:oom" => ("OOM kill on factory-gpu", summary),
+                "kernel:hardware" => ("Kernel hardware error on factory-gpu", summary),
+                _ if key.starts_with("systemd:failed:") => ("systemd unit failed", summary),
+                _ if key.starts_with("systemd:restart_loop:") => {
+                    ("systemd unit restart loop", summary)
+                }
+                _ if key.starts_with("devices:fan:") => ("Fan stopped", summary),
+                _ if key.starts_with("devices:fs:") && key.ends_with(":filling") => {
+                    ("Filesystem filling fast", summary)
+                }
                 "deploy:main_red" => ("main failed CI", summary),
                 "deploy:failed" => ("Auto-deploy rolled back", summary),
                 "clock:ntp" => (
@@ -575,6 +675,10 @@ impl Message {
             .unwrap_or("factory-gpu");
         let (path, page) = if key.starts_with("node:")
             || key.starts_with("gpu:")
+            || key.starts_with("kernel:")
+            || key.starts_with("systemd:")
+            || key.starts_with("devices:fan:")
+            || (key.starts_with("devices:fs:") && key.ends_with(":filling"))
             || key.starts_with("devices:unsafe_shutdowns:")
         {
             let segment: String = node
@@ -752,6 +856,7 @@ impl Engine {
             },
             pending_since: HashMap::new(),
             device_sample_ms: HashMap::new(),
+            streaks: HashMap::new(),
             failures: HashMap::new(),
             fleet_seen_ms: 0,
             unavailable: BTreeSet::new(),
@@ -922,7 +1027,12 @@ impl Engine {
     }
     /// The (boot, cursor) the next Xid read continues after, once one line was read.
     pub fn xid_cursor(&self) -> Option<(String, String)> {
-        let mark = self.stored.xid.as_ref()?;
+        let mark = &self.stored.xid.as_ref()?.read;
+        Some((mark.boot_id.clone(), mark.cursor.clone()?))
+    }
+    /// The (boot, cursor) the next OOM and hardware error read continues after.
+    pub fn kernel_cursor(&self) -> Option<(String, String)> {
+        let mark = &self.stored.kernel.as_ref()?.read;
         Some((mark.boot_id.clone(), mark.cursor.clone()?))
     }
     /// Temperature, nvidia-smi/PCI availability, sustained hardware slowdown and
@@ -974,8 +1084,13 @@ impl Engine {
     /// Called while `key`'s condition is absent: an open alert clears once that has
     /// held for GPU_RECOVERED_MS and is kept open until then.
     fn gpu_recovery(&mut self, key: &str, now: i64, out: &mut Findings) {
+        self.recovery(key, now, GPU_RECOVERED_MS, out);
+    }
+    /// Called while `key`'s condition is absent: an open alert clears once that has
+    /// held for `hold_ms` and is kept open until then.
+    fn recovery(&mut self, key: &str, now: i64, hold_ms: i64, out: &mut Findings) {
         let clear = format!("{key}:clear");
-        if self.alert_open(key) && !self.held(&clear, now, GPU_RECOVERED_MS) {
+        if self.alert_open(key) && !self.held(&clear, now, hold_ms) {
             out.insert(key.into(), Verdict::Hold);
         } else {
             self.pending_since.remove(&clear);
@@ -1043,35 +1158,15 @@ impl Engine {
             Slowdown::Clear => self.gpu_recovery(key, now, out),
         }
     }
-    fn gpu_xid(&mut self, now: i64, read: &crate::gpu::XidRead, out: &mut Findings) {
+    fn gpu_xid(&mut self, now: i64, read: &crate::host::KernelRead, out: &mut Findings) {
         let key = "gpu:xid";
         let mark = self.stored.xid.get_or_insert_with(|| XidMark {
-            boot_id: read.boot_id.clone(),
-            cursor: None,
-            // First read after deployment: everything already logged is the baseline.
-            after_us: now.saturating_mul(1000),
+            read: ReadMark::baseline(read, now),
             seen_ms: None,
             summary: None,
         });
-        if mark.boot_id != read.boot_id {
-            // A new boot: every Xid line of this boot is new; earlier boots are not read.
-            mark.boot_id = read.boot_id.clone();
-            mark.cursor = None;
-            mark.after_us = 0;
-            self.dirty = true;
-        }
-        let fresh: Vec<_> = read
-            .lines
-            .iter()
-            .filter(|line| line.realtime_us > mark.after_us)
-            .collect();
-        if let Some(last) = read.lines.last()
-            && mark.cursor.as_deref() != Some(last.cursor.as_str())
-        {
-            mark.cursor = Some(last.cursor.clone());
-            mark.after_us = mark.after_us.max(last.realtime_us);
-            self.dirty = true;
-        }
+        let (fresh, moved) = mark.read.advance(read);
+        self.dirty |= moved;
         if let Some(newest) = fresh.last() {
             let codes: BTreeSet<_> = fresh
                 .iter()
@@ -1108,6 +1203,256 @@ impl Engine {
     }
     fn alert_open(&self, key: &str) -> bool {
         self.stored.active.iter().any(|open| open.key == key)
+    }
+    /// Consecutive distinct samples (by sample time) in which `key`'s condition held;
+    /// a repeated sample time leaves the count unchanged.
+    fn sample_streak(&mut self, key: &str, sample_ms: i64, holds: bool) -> u32 {
+        let entry = self.streaks.entry(key.into()).or_insert((i64::MIN, 0));
+        if entry.0 != sample_ms {
+            *entry = (sample_ms, if holds { entry.1 + 1 } else { 0 });
+        }
+        entry.1
+    }
+    /// kernel:oom (warning) and kernel:hardware (critical): new matching kernel lines of
+    /// the current boot. Each stays open until 30 min pass without a new line.
+    fn kernel_findings(&mut self, now: i64, read: &crate::host::KernelRead) -> Findings {
+        use crate::host::{KernelEvent, classify};
+        let mark = self.stored.kernel.get_or_insert_with(|| KernelMark {
+            read: ReadMark::baseline(read, now),
+            oom: None,
+            hardware: None,
+        });
+        let (fresh, moved) = mark.read.advance(read);
+        self.dirty |= moved;
+        let mut killed = BTreeSet::new();
+        let mut kills = 0;
+        let mut newest_kill = None;
+        let mut kinds = BTreeSet::new();
+        let mut errors = 0;
+        let mut newest_error = None;
+        for line in fresh {
+            match classify(&line.message) {
+                Some(KernelEvent::Oom(process)) => {
+                    killed.insert(process.unwrap_or_else(|| "unknown process".into()));
+                    kills += 1;
+                    newest_kill = Some(line);
+                }
+                Some(KernelEvent::Hardware(kind)) => {
+                    kinds.insert(match kind {
+                        "mce" => "machine check",
+                        "edac" => "EDAC memory",
+                        "disk_io" => "disk I/O",
+                        _ => "PCIe AER",
+                    });
+                    errors += 1;
+                    newest_error = Some(line);
+                }
+                None => {}
+            }
+        }
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        if let Some(newest) = newest_kill {
+            mark.oom = Some(Seen {
+                at_ms: now,
+                summary: format!(
+                    "OOM killer killed {} ({kills} kill{} in the kernel log): {}",
+                    killed.into_iter().collect::<Vec<_>>().join(", "),
+                    plural(kills),
+                    one_line(&newest.message, 200)
+                ),
+            });
+            self.dirty = true;
+        }
+        if let Some(newest) = newest_error {
+            mark.hardware = Some(Seen {
+                at_ms: now,
+                summary: format!(
+                    "kernel hardware errors ({}): {errors} new kernel log line{}; newest: {}",
+                    kinds.into_iter().collect::<Vec<_>>().join(", "),
+                    plural(errors),
+                    one_line(&newest.message, 200)
+                ),
+            });
+            self.dirty = true;
+        }
+        let mut out = Findings::new();
+        for (key, seen, severity) in [
+            ("kernel:oom", &mark.oom, AlertSeverity::Warning),
+            ("kernel:hardware", &mark.hardware, AlertSeverity::Critical),
+        ] {
+            if let Some(seen) = seen.as_ref().filter(|s| now - s.at_ms < KERNEL_QUIET_MS) {
+                out.insert(key.into(), Verdict::Fire(severity, seen.summary.clone()));
+            }
+        }
+        out
+    }
+    /// systemd:failed:<unit> and systemd:restart_loop:<unit>. The standby runner and
+    /// units another alert covers never open systemd:failed.
+    fn unit_findings(&mut self, now: i64, input: &crate::host::UnitAlertInput) -> Findings {
+        let mut out = Findings::new();
+        let failed: BTreeSet<String> = input
+            .failed
+            .iter()
+            .filter(|unit| {
+                unit.as_str() != crate::host::STANDBY_RUNNER
+                    && !input.covered.contains(*unit)
+                    && !ALERTED_UNITS.contains(&unit.as_str())
+            })
+            .map(|unit| format!("systemd:failed:{}", one_line(unit, 160)))
+            .collect();
+        // A unit that stopped failing before its minute restarts that minute next time.
+        self.pending_since.retain(|key, _| {
+            !key.starts_with("systemd:failed:") || key.ends_with(":clear") || failed.contains(key)
+        });
+        for key in &failed {
+            self.pending_since.remove(&format!("{key}:clear"));
+            let unit = &key["systemd:failed:".len()..];
+            if self.held(key, now, UNIT_FAILED_MS) {
+                out.insert(
+                    key.clone(),
+                    Verdict::Fire(
+                        AlertSeverity::Warning,
+                        format!("systemd unit {unit} failed"),
+                    ),
+                );
+            } else if self.alert_open(key) {
+                out.insert(key.clone(), Verdict::Hold);
+            }
+        }
+        let recovered: Vec<_> = self
+            .stored
+            .active
+            .iter()
+            .filter(|open| open.key.starts_with("systemd:failed:") && !failed.contains(&open.key))
+            .map(|open| open.key.clone())
+            .collect();
+        for key in recovered {
+            self.recovery(&key, now, UNIT_RECOVERED_MS, &mut out);
+        }
+        for (unit, restarts) in &input.restarting {
+            if unit == crate::host::STANDBY_RUNNER {
+                continue;
+            }
+            let key = format!("systemd:restart_loop:{}", one_line(unit, 160));
+            if *restarts >= crate::host::RESTART_LOOP {
+                out.insert(
+                    key,
+                    Verdict::Fire(
+                        AlertSeverity::Warning,
+                        format!("systemd unit {unit} restarted {restarts} times in 15 min"),
+                    ),
+                );
+            } else if self.alert_open(&key) {
+                // Clears only once 15 min pass without an automatic restart.
+                out.insert(key, Verdict::Hold);
+            }
+        }
+        out
+    }
+    /// devices:fan:<name>: a fan that has reported a nonzero speed reads 0 rpm or is
+    /// gone in consecutive slow samples. Headers that always read 0 rpm never alert.
+    fn fan_findings(
+        &mut self,
+        out: &mut Findings,
+        prefix: &str,
+        label: &str,
+        sample: Option<&crate::devices::FanSample>,
+    ) {
+        let fan_prefix = format!("{prefix}fan:");
+        let Some(sample) = sample else {
+            for open in &self.stored.active {
+                if open.key.starts_with(&fan_prefix) {
+                    out.insert(open.key.clone(), Verdict::Hold);
+                }
+            }
+            return;
+        };
+        for (name, rpm) in &sample.fans {
+            if let Some(rpm) = rpm.filter(|rpm| *rpm > 0.0)
+                && let std::collections::btree_map::Entry::Vacant(entry) =
+                    self.stored.fans.entry(format!("{prefix}{name}"))
+            {
+                entry.insert(rpm);
+                self.dirty = true;
+            }
+        }
+        let tracked: Vec<(String, f64)> = self
+            .stored
+            .fans
+            .iter()
+            .filter_map(|(key, rpm)| {
+                let name = key.strip_prefix(prefix)?;
+                (!name.contains(':')).then(|| (name.to_string(), *rpm))
+            })
+            .collect();
+        for (name, first_rpm) in tracked {
+            let key = format!("{fan_prefix}{}", one_line(&name, 120));
+            let reading = match sample.fans.iter().find(|(fan, _)| *fan == name) {
+                None => Some((true, "no longer reported".to_string())),
+                Some((_, None)) => None,
+                Some((_, Some(rpm))) => Some((*rpm <= 0.0, format!("{rpm:.0} rpm"))),
+            };
+            let Some((stopped, now_reading)) = reading else {
+                if self.alert_open(&key) {
+                    out.insert(key, Verdict::Hold);
+                }
+                continue;
+            };
+            let down = self.sample_streak(&key, sample.sample_ms, stopped);
+            let up = self.sample_streak(&format!("{key}:clear"), sample.sample_ms, !stopped);
+            if down >= FAN_SAMPLES {
+                out.insert(
+                    key,
+                    Verdict::Fire(
+                        AlertSeverity::Warning,
+                        format!(
+                            "{label}fan {name} stopped: {now_reading} in {down} consecutive samples; it reported {first_rpm:.0} rpm before"
+                        ),
+                    ),
+                );
+            } else if self.alert_open(&key) && up < FAN_SAMPLES {
+                out.insert(key, Verdict::Hold);
+            }
+        }
+    }
+    /// devices:fs:<id>:filling from the slow-sample fill trend.
+    fn fill_findings(
+        &mut self,
+        out: &mut Findings,
+        key: String,
+        label: &str,
+        id: &str,
+        fill: Option<&crate::devices::FillPressure>,
+    ) {
+        let Some(fill) = fill else {
+            // No trend yet (first hour after a restart): neither fire nor clear.
+            if self.alert_open(&key) {
+                out.insert(key, Verdict::Hold);
+            }
+            return;
+        };
+        let fire = fill.sustained
+            && fill.hours_to_full.is_some_and(|h| h < FILL_FIRE_HOURS)
+            && fill.free_percent.is_some_and(|p| p < FILL_FREE_PERCENT);
+        let clear = !fill.sustained || fill.hours_to_full.is_none_or(|h| h >= FILL_CLEAR_HOURS);
+        let up = self.sample_streak(&key, fill.sample_ms, fire);
+        let down = self.sample_streak(&format!("{key}:clear"), fill.sample_ms, clear);
+        if up >= FILL_SAMPLES {
+            let gib = fill.bytes_per_hour / 1024f64.powi(3);
+            out.insert(
+                key,
+                Verdict::Fire(
+                    AlertSeverity::Warning,
+                    format!(
+                        "{label}filesystem {id} filling fast: {gib:.1} GiB/h, full in about {:.0} h ({:.0}% free)",
+                        fill.hours_to_full.unwrap_or_default(),
+                        fill.free_percent.unwrap_or_default()
+                    ),
+                ),
+            );
+        } else if self.alert_open(&key) && down < FILL_SAMPLES {
+            out.insert(key, Verdict::Hold);
+        }
     }
     fn device_level(
         &mut self,
@@ -1386,6 +1731,13 @@ impl Engine {
                         &FS_BAND,
                         &format!("{label}filesystem {id} inodes"),
                     );
+                    self.fill_findings(
+                        &mut out,
+                        format!("{fs_prefix}{id}:filling"),
+                        label,
+                        &id,
+                        fs.fill.as_ref(),
+                    );
                 }
             }
         }
@@ -1440,6 +1792,7 @@ impl Engine {
                 }
             }
         }
+        self.fan_findings(&mut out, prefix, label, input.fans.as_ref());
         out
     }
     fn network_findings(&self, now: i64, input: &NetworkAlertInput) -> Findings {
@@ -1730,6 +2083,14 @@ impl Engine {
                 self.failures.retain(|key, _| seen.contains(key));
             }
             "gpu" => out = self.gpu_findings(now, signals)?,
+            "kernel" => out = self.kernel_findings(now, signals.kernel.as_ref()?),
+            "systemd" => {
+                let input = signals
+                    .systemd
+                    .as_ref()
+                    .filter(|input| (0..=UNIT_STALE_MS).contains(&(now - input.observed_at_ms)))?;
+                out = self.unit_findings(now, input);
+            }
             "meter" => {
                 let at = signals.meter_synced_at_ms?;
                 if now - at > METER_GAP_MS {
@@ -1796,8 +2157,17 @@ impl Engine {
                         problems.push(format!("{} failed: {}", entry.name, one_line(error, 120)));
                     } else if let Some(at) = success {
                         if now - at > BACKUP_STALE_MS {
+                            // A recovery point is never newer than its push, so a push
+                            // older than 26 h always lands here too.
+                            let push = entry
+                                .last_success_ms
+                                .filter(|_| entry.name == "r2")
+                                .map(|push| {
+                                    format!(" (last successful push {} ago)", duration(now - push))
+                                })
+                                .unwrap_or_default();
                             problems.push(format!(
-                                "{} {} {} ago",
+                                "{} {} {} ago{push}",
                                 entry.name,
                                 description,
                                 duration(now - at)
@@ -2228,6 +2598,27 @@ impl AppState {
         );
         let ups = Some(self.ups_latest.read().await.clone());
         let gpu = *self.gpu_latest.lock().expect("GPU sample lock");
+        let systemd = self.host_unit_alert_input().map(|mut input| {
+            input.covered = self
+                .config
+                .nodes
+                .iter()
+                .filter(|node| node.name == crate::devices::DEVICE_ID)
+                .flat_map(|node| &node.services)
+                .filter_map(|service| match service.kind {
+                    crate::types::ServiceKind::Systemd => Some(service.target.clone()),
+                    _ => service.unit.clone(),
+                })
+                .map(|unit| {
+                    if unit.contains('.') {
+                        unit
+                    } else {
+                        format!("{unit}.service")
+                    }
+                })
+                .collect();
+            input
+        });
         Signals {
             fleet: (fleet.generated_at_ms != 0).then_some(fleet),
             fleet_discovered: self.fleet_discovered.load(Ordering::Acquire),
@@ -2254,6 +2645,7 @@ impl AppState {
             ups_events: vec![],
             network,
             retention: vec![("api", Some(self.retention())), ("meter", meter_retention)],
+            systemd,
             ..Signals::default()
         }
     }
@@ -2274,6 +2666,7 @@ impl AppState {
             let mut signals = Signals::default();
             let mut next_collection = 0;
             let mut xid_error = None::<String>;
+            let mut kernel_error = None::<String>;
             loop {
                 tokio::select! { biased;
                     _ = state.shutdown.cancelled() => break,
@@ -2297,6 +2690,20 @@ impl AppState {
                             xid_error = error;
                         }
                         signals.xid = read.ok();
+                        let after = engine.kernel_cursor();
+                        let read =
+                            crate::host::read_kernel_events(BOOT_ID_PATH, after.as_ref()).await;
+                        let error = read.as_ref().err().map(|e| format!("{e:#}"));
+                        if error != kernel_error {
+                            match &error {
+                                Some(error) => {
+                                    tracing::warn!(%error, "kernel OOM/hardware lines unreadable; kernel alerts hold")
+                                }
+                                None => tracing::info!("kernel OOM/hardware lines readable"),
+                            }
+                            kernel_error = error;
+                        }
+                        signals.kernel = read.ok();
                         next_collection = now_ms() + INTERVAL.as_millis() as i64;
                     }
                     signals.ups = Some(state.ups_latest.read().await.clone());
@@ -4584,6 +4991,7 @@ mod tests {
                 id: "root".into(),
                 space_percent: Some(space),
                 inode_percent: Some(10.0),
+                fill: None,
             }]),
             smart: Some(vec![]),
             unsafe_shutdowns: BTreeMap::new(),
@@ -4725,6 +5133,7 @@ mod tests {
             id: "root".into(),
             space_percent: Some(10.0),
             inode_percent: Some(10.0),
+            fill: None,
         }]);
         let quiet_smart = Some(vec![SmartPressure {
             id: "wwn-a".into(),
@@ -4839,6 +5248,7 @@ mod tests {
                 id: "root".into(),
                 space_percent: Some(96.0),
                 inode_percent: Some(96.0),
+                fill: None,
             }]),
             quiet_smart.clone(),
         );
@@ -5319,12 +5729,12 @@ mod tests {
         assert!(active(&engine).is_empty());
     }
 
-    fn xid(boot: &str, lines: Vec<(u32, i64)>) -> crate::gpu::XidRead {
-        crate::gpu::XidRead {
+    fn xid(boot: &str, lines: Vec<(u32, i64)>) -> crate::host::KernelRead {
+        crate::host::KernelRead {
             boot_id: boot.into(),
             lines: lines
                 .into_iter()
-                .map(|(n, us)| crate::gpu::XidLine {
+                .map(|(n, us)| crate::host::KernelLine {
                     cursor: format!("{boot};i={n}"),
                     realtime_us: us,
                     message: format!(
@@ -5344,7 +5754,7 @@ mod tests {
             ..Config::default()
         };
         let mut engine = Engine::load(cfg.clone());
-        let read = |read: crate::gpu::XidRead| Signals {
+        let read = |read: crate::host::KernelRead| Signals {
             xid: Some(read),
             ..Default::default()
         };
@@ -5427,6 +5837,18 @@ mod tests {
             ("gpu:xid", "NVIDIA Xid error"),
             ("gpu:unavailable", "GPU unavailable"),
             ("gpu:hw_slowdown", "GPU hardware slowdown"),
+            ("kernel:oom", "OOM kill on factory-gpu"),
+            ("kernel:hardware", "Kernel hardware error on factory-gpu"),
+            ("systemd:failed:apt-daily.service", "systemd unit failed"),
+            (
+                "systemd:restart_loop:meter.service",
+                "systemd unit restart loop",
+            ),
+            ("devices:fan:nct6687 fan2", "Fan stopped"),
+            (
+                "devices:fs:/dev/nvme0n1p2\t/:filling",
+                "Filesystem filling fast",
+            ),
         ] {
             let message = Message::alert(key, "summary <x>");
             assert_eq!(message.title, title);
@@ -5443,5 +5865,356 @@ mod tests {
             );
             assert!(payload.contains("summary &lt;x&gt;"), "{payload}");
         }
+    }
+
+    fn kernel(boot: &str, lines: &[(u32, i64, &str)]) -> Signals {
+        Signals {
+            kernel: Some(crate::host::KernelRead {
+                boot_id: boot.into(),
+                lines: lines
+                    .iter()
+                    .map(|(n, us, message)| crate::host::KernelLine {
+                        cursor: format!("{boot};i={n}"),
+                        realtime_us: *us,
+                        message: (*message).into(),
+                    })
+                    .collect(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn kernel_oom_and_hardware_alert_once_per_new_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            state_path: Some(dir.path().join("alerts.json")),
+            ..Config::default()
+        };
+        let mut engine = Engine::load(cfg.clone());
+        let us = |ms: i64| ms * 1000;
+        let oom = "Out of memory: Killed process 4321 (ollama_llama_se) total-vm:9kB";
+        // Lines logged before deployment are the baseline, never an alert.
+        engine.evaluate(T0, &kernel("boot-a", &[(1, us(T0 - MIN), oom)]));
+        assert!(active(&engine).is_empty());
+        // Corrected AER and boot banners advance the cursor without alerting.
+        let quiet = kernel(
+            "boot-a",
+            &[
+                (
+                    2,
+                    us(T0 + 10_000),
+                    "pcieport 0000:00:01.1: AER: Corrected error received: 0000:01:00.0",
+                ),
+                (3, us(T0 + 11_000), "EDAC MC: Ver: 3.0.0"),
+            ],
+        );
+        engine.evaluate(T0 + 30_000, &quiet);
+        assert!(active(&engine).is_empty());
+        assert_eq!(
+            engine.kernel_cursor(),
+            Some(("boot-a".into(), "boot-a;i=3".into()))
+        );
+        let new = kernel(
+            "boot-a",
+            &[
+                (4, us(T0 + MIN), oom),
+                (
+                    5,
+                    us(T0 + MIN + 1),
+                    "Memory cgroup out of memory: Killed process 77 (cargo) total-vm:1kB",
+                ),
+                (
+                    6,
+                    us(T0 + MIN + 2),
+                    "blk_update_request: I/O error, dev nvme0n1, sector 2048 op 0x0:(READ)",
+                ),
+            ],
+        );
+        engine.evaluate(T0 + 90_000, &new);
+        let opened = active(&engine);
+        assert_eq!(
+            opened,
+            [
+                (
+                    "kernel:hardware".into(),
+                    AlertSeverity::Critical,
+                    "kernel hardware errors (disk I/O): 1 new kernel log line; newest: blk_update_request: I/O error, dev nvme0n1, sector 2048 op 0x0:(READ)".into(),
+                    T0 + 90_000
+                ),
+                (
+                    "kernel:oom".into(),
+                    AlertSeverity::Warning,
+                    "OOM killer killed cargo, ollama_llama_se (2 kills in the kernel log): Memory cgroup out of memory: Killed process 77 (cargo) total-vm:1kB".into(),
+                    T0 + 90_000
+                ),
+            ]
+        );
+        // Re-evaluating the same read, and a restart, repost nothing.
+        engine.evaluate(T0 + 100_000, &new);
+        engine.persist();
+        drop(engine);
+        let mut engine = Engine::load(cfg.clone());
+        engine.evaluate(T0 + 2 * MIN, &new);
+        assert_eq!(active(&engine), opened);
+        // A new OOM line 20 min later keeps kernel:oom open 30 min past it; the
+        // hardware alert clears 30 min after its own last line. An unreadable journal holds.
+        engine.evaluate(
+            T0 + 20 * MIN,
+            &kernel("boot-a", &[(7, us(T0 + 20 * MIN), oom)]),
+        );
+        engine.evaluate(T0 + 25 * MIN, &Signals::default());
+        assert_eq!(active(&engine).len(), 2);
+        engine.evaluate(T0 + 32 * MIN, &kernel("boot-a", &[]));
+        assert_eq!(
+            active(&engine)
+                .iter()
+                .map(|a| a.0.as_str())
+                .collect::<Vec<_>>(),
+            ["kernel:oom"]
+        );
+        engine.evaluate(T0 + 50 * MIN, &kernel("boot-a", &[]));
+        assert!(active(&engine).is_empty());
+        // After a reboot every line of the new boot counts, including the MCE logged at boot.
+        engine.evaluate(
+            T0 + 60 * MIN,
+            &kernel(
+                "boot-b",
+                &[(
+                    1,
+                    us(T0 + 55 * MIN),
+                    "mce: [Hardware Error]: Machine check events logged",
+                )],
+            ),
+        );
+        assert_eq!(active(&engine)[0].0, "kernel:hardware");
+        assert!(active(&engine)[0].2.contains("(machine check)"));
+    }
+
+    fn units(at: i64, failed: &[&str], restarting: &[(&str, u64)]) -> Signals {
+        Signals {
+            systemd: Some(crate::host::UnitAlertInput {
+                observed_at_ms: at,
+                failed: failed.iter().map(|u| u.to_string()).collect(),
+                restarting: restarting
+                    .iter()
+                    .map(|(u, n)| (u.to_string(), *n))
+                    .collect(),
+                covered: ["meter.service".to_string()].into(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn systemd_failed_units_and_restart_loops() {
+        let mut engine = Engine::load(Config::default());
+        let keys = |engine: &Engine| {
+            active(engine)
+                .into_iter()
+                .map(|a| (a.0, a.2))
+                .collect::<Vec<_>>()
+        };
+        // Covered, standby and backup/deploy units never open systemd:failed.
+        let failed = [
+            "apt-daily.service",
+            "meter.service",
+            "factory-linux-runner.service",
+            "factory-backup.service",
+        ];
+        engine.evaluate(T0, &units(T0, &failed, &[]));
+        engine.evaluate(T0 + 59_000, &units(T0 + 59_000, &failed, &[]));
+        assert!(keys(&engine).is_empty());
+        // A failure that clears before its minute restarts the minute.
+        engine.evaluate(T0 + 61_000, &units(T0 + 61_000, &["meter.service"], &[]));
+        engine.evaluate(T0 + 70_000, &units(T0 + 70_000, &failed, &[]));
+        engine.evaluate(T0 + 129_000, &units(T0 + 129_000, &failed, &[]));
+        assert!(keys(&engine).is_empty());
+        engine.evaluate(T0 + 130_000, &units(T0 + 130_000, &failed, &[]));
+        assert_eq!(
+            keys(&engine),
+            [(
+                "systemd:failed:apt-daily.service".into(),
+                "systemd unit apt-daily.service failed".into()
+            )]
+        );
+        // Stale reads hold it; it clears after 2 min not failed, and a relapse resets that.
+        engine.evaluate(T0 + 10 * MIN, &units(T0 + 7 * MIN, &[], &[]));
+        engine.evaluate(T0 + 11 * MIN, &units(T0 + 11 * MIN, &[], &[]));
+        engine.evaluate(T0 + 12 * MIN, &units(T0 + 12 * MIN, &failed, &[]));
+        engine.evaluate(T0 + 13 * MIN, &units(T0 + 13 * MIN, &[], &[]));
+        engine.evaluate(
+            T0 + 14 * MIN + 59_000,
+            &units(T0 + 14 * MIN + 59_000, &[], &[]),
+        );
+        assert_eq!(keys(&engine).len(), 1);
+        engine.evaluate(T0 + 15 * MIN, &units(T0 + 15 * MIN, &[], &[]));
+        assert!(keys(&engine).is_empty());
+        // Restart loops: 3 automatic restarts in 15 min open it, even for covered units;
+        // fewer hold it; none clears it. The standby runner never alerts.
+        let at = T0 + 20 * MIN;
+        engine.evaluate(
+            at,
+            &units(
+                at,
+                &[],
+                &[("meter.service", 2), ("factory-linux-runner.service", 9)],
+            ),
+        );
+        assert!(keys(&engine).is_empty());
+        engine.evaluate(at + MIN, &units(at + MIN, &[], &[("meter.service", 3)]));
+        assert_eq!(
+            keys(&engine),
+            [(
+                "systemd:restart_loop:meter.service".into(),
+                "systemd unit meter.service restarted 3 times in 15 min".into()
+            )]
+        );
+        engine.evaluate(
+            at + 10 * MIN,
+            &units(at + 10 * MIN, &[], &[("meter.service", 1)]),
+        );
+        assert_eq!(keys(&engine).len(), 1);
+        engine.evaluate(at + 20 * MIN, &units(at + 20 * MIN, &[], &[]));
+        assert!(keys(&engine).is_empty());
+    }
+
+    fn fans(sample_ms: i64, fans: &[(&str, Option<f64>)]) -> Signals {
+        Signals {
+            devices: Some(crate::devices::DeviceAlertInput {
+                fast_success_ms: Some(sample_ms),
+                fans: Some(crate::devices::FanSample {
+                    sample_ms,
+                    fans: fans.iter().map(|(n, r)| (n.to_string(), *r)).collect(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fans_alert_only_when_a_previously_spinning_fan_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            state_path: Some(dir.path().join("alerts.json")),
+            ..Config::default()
+        };
+        let mut engine = Engine::load(cfg.clone());
+        let slow = 5 * MIN;
+        let fan_keys = |engine: &Engine| {
+            active(engine)
+                .into_iter()
+                .filter(|a| a.0.starts_with("devices:fan:"))
+                .map(|a| (a.0, a.2))
+                .collect::<Vec<_>>()
+        };
+        let spinning = [
+            ("nct6687 fan1", Some(0.0)),
+            ("nct6687 fan2", Some(2316.0)),
+            ("nct6687 fan3", Some(0.0)),
+        ];
+        engine.evaluate(T0, &fans(T0, &spinning));
+        // Unused headers stay at 0 rpm forever without alerting; repeated evaluations
+        // of one slow sample count once.
+        for i in 1..=4 {
+            engine.evaluate(T0 + i * slow, &fans(T0 + i * slow, &spinning));
+        }
+        let stopped = [
+            ("nct6687 fan1", Some(0.0)),
+            ("nct6687 fan2", Some(0.0)),
+            ("nct6687 fan3", Some(0.0)),
+        ];
+        let t = T0 + 5 * slow;
+        engine.evaluate(t, &fans(t, &stopped));
+        engine.evaluate(t + 15_000, &fans(t, &stopped));
+        assert!(fan_keys(&engine).is_empty());
+        // A malformed reading neither fires nor clears; then a second 0 rpm sample fires.
+        engine.evaluate(t + slow, &fans(t + slow, &[("nct6687 fan2", None)]));
+        assert!(fan_keys(&engine).is_empty());
+        engine.persist();
+        drop(engine);
+        // The spinning fan is remembered across a restart.
+        let mut engine = Engine::load(cfg.clone());
+        engine.evaluate(t + 2 * slow, &fans(t + 2 * slow, &stopped));
+        engine.evaluate(t + 3 * slow, &fans(t + 3 * slow, &stopped));
+        assert_eq!(
+            fan_keys(&engine),
+            [(
+                "devices:fan:nct6687 fan2".into(),
+                "fan nct6687 fan2 stopped: 0 rpm in 2 consecutive samples; it reported 2316 rpm before".into()
+            )]
+        );
+        // One spinning sample holds it open; two clear it. Unreadable fans hold it.
+        let t = t + 4 * slow;
+        engine.evaluate(t, &fans(t, &spinning));
+        engine.evaluate(
+            t + MIN,
+            &Signals {
+                devices: Some(Default::default()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(fan_keys(&engine).len(), 1);
+        engine.evaluate(t + slow, &fans(t + slow, &spinning));
+        assert!(fan_keys(&engine).is_empty());
+        // A fan that disappears (driver gone) counts as stopped.
+        let gone = [("nct6687 fan1", Some(0.0))];
+        engine.evaluate(t + 2 * slow, &fans(t + 2 * slow, &gone));
+        engine.evaluate(t + 3 * slow, &fans(t + 3 * slow, &[]));
+        assert!(fan_keys(&engine)[0].1.contains("no longer reported"));
+    }
+
+    #[test]
+    fn disk_filling_needs_three_sustained_samples_under_the_free_guard() {
+        let mut engine = Engine::load(Config::default());
+        let fs = |sample_ms: i64, hours: Option<f64>, sustained: bool, free: f64| Signals {
+            devices: Some(crate::devices::DeviceAlertInput {
+                fast_success_ms: Some(sample_ms),
+                filesystems: Some(vec![crate::devices::FsPressure {
+                    id: "data".into(),
+                    space_percent: Some(100.0 - free),
+                    inode_percent: Some(1.0),
+                    fill: Some(crate::devices::FillPressure {
+                        sample_ms,
+                        bytes_per_hour: 40.0 * 1024f64.powi(3),
+                        hours_to_full: hours,
+                        sustained,
+                        free_percent: Some(free),
+                    }),
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let key = "devices:fs:data:filling";
+        let open = |engine: &Engine| active(engine).iter().any(|a| a.0 == key);
+        let slow = 5 * MIN;
+        // Plenty free, or a one-off write (not sustained): never.
+        for i in 0..4 {
+            engine.evaluate(T0 + i * slow, &fs(T0 + i * slow, Some(10.0), true, 40.0));
+            engine.evaluate(
+                T0 + i * slow + 1,
+                &fs(T0 + i * slow + 1, Some(10.0), false, 20.0),
+            );
+        }
+        assert!(!open(&engine));
+        let t = T0 + 10 * slow;
+        engine.evaluate(t, &fs(t, Some(20.0), true, 20.0));
+        engine.evaluate(t + slow, &fs(t + slow, Some(18.0), true, 19.0));
+        assert!(!open(&engine));
+        engine.evaluate(t + 2 * slow, &fs(t + 2 * slow, Some(16.0), true, 18.0));
+        assert!(open(&engine));
+        assert!(
+            active(&engine).iter().any(|a| a.2
+                == "filesystem data filling fast: 40.0 GiB/h, full in about 16 h (18% free)")
+        );
+        // Between 24 and 48 h holds; three samples at 48 h or more, or no trend, clear.
+        engine.evaluate(t + 3 * slow, &fs(t + 3 * slow, Some(30.0), true, 18.0));
+        engine.evaluate(t + 4 * slow, &fs(t + 4 * slow, Some(50.0), true, 18.0));
+        engine.evaluate(t + 5 * slow, &fs(t + 5 * slow, None, false, 18.0));
+        assert!(open(&engine));
+        engine.evaluate(t + 6 * slow, &fs(t + 6 * slow, Some(60.0), true, 18.0));
+        assert!(!open(&engine));
     }
 }

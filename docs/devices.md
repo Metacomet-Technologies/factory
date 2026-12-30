@@ -133,6 +133,55 @@ drive. Unsupported SMART is not evidence the drive is healthy.
 Immediate health thresholds match the alerts: CPU temperature warning 80 °C
 and critical 95 °C, filesystem space and inodes warning 85% and critical 95%.
 
+## Host monitoring
+
+A separate `host` collector in factory-api reads factory-gpu every 30 seconds,
+off every request path. A slow or failed part marks only itself unavailable.
+Its readings are chart only and never change host health. Alerts that read
+the same probes are in [alerts.md](alerts.md#host-alerts).
+
+| Reading | Source |
+| --- | --- |
+| CPU, memory and I/O pressure | `/proc/pressure/{cpu,memory,io}` under `FACTORY_DEVICES_ROOT`: `some` and `full` avg10, avg60, avg300 and the total stall time |
+| Journal error rate | `journalctl --priority=err --since=-1h` (at most 5000 entries): counts for the last 15 min and hour, and the 5 busiest units |
+| Ollama response time | `GET {--ollama-url}/api/tags`, 3 s timeout; lists models without loading any |
+| Runner states | `systemctl show` for `amp-runner.service` and `factory-linux-runner.service`, plus the processes in amp-runner's control group |
+| Failed units, restart counts | `systemctl list-units --state=failed` and `NRestarts` from `systemctl show` |
+
+`--ollama-url` defaults to `http://127.0.0.1:11435`, Ollama itself. meter
+listens on `:11434` and proxies to it, so probing meter would time meter too.
+
+amp-runner is `busy` while its main process has a work child (a
+`plugin-runtime.ts official-modes@` process, the same rule the reboot policy
+uses for idle), `idle` without one, `failing` when failed, waiting to restart, or
+restarted automatically 3 or more times in 15 min, and `stopped` when
+inactive. `factory-linux-runner.service` is `standby` whenever it is not
+running, so its disabled standby state never reads as failing.
+
+`GET /v1/devices/factory-gpu` returns the latest collection as `monitoring`
+(null for remote devices and before the first collection), and the
+`devices.sample` SSE frame carries the same object. The history response adds
+`monitoring`, a list of points with the pressure avg10 values, journal errors
+per minute, Ollama latency and the amp-runner state, plus
+`monitoring_since_ms`. The collector keeps 24 hours in memory, so history
+restarts empty with factory-api and `7d` shows at most the last day. Ranges
+longer than 1 hour are bucketed to at most 360 points; a bucket reports
+`failing` if any collection in it was failing, else `busy` if any was busy.
+
+Each filesystem of factory-gpu also carries `fill`: the growth in bytes per
+hour over the last 2 hours of 5 minute slow samples, the window it covers,
+`hours_to_full` when it is growing, and `sustained` when the trend spans at
+least an hour and at least two thirds of its intervals grew. Remote devices
+and ingest payloads leave `fill` null.
+
+The kiosk shows a **Pressure & services** panel on the factory-gpu device page:
+current pressure, journal errors with their top units, Ollama latency, the
+runner states and any failed or restarting units. The **Pressure & services
+history** panel charts CPU and I/O pressure, memory pressure, journal errors
+per minute, Ollama latency and the amp-runner state over the page's range. The
+Filesystems panel adds a "Growing …/h over 2 h · full in about …" line under a
+filesystem with a sustained growth trend.
+
 ## Alerts
 
 These keys are new. Fleet already covers the other host alerts.
@@ -149,6 +198,8 @@ These keys are new. Fleet already covers the other host alerts.
 | `devices:smart:{id}` | unhealthy for 60 seconds | healthy for 2 minutes |
 | `devices:telemetry` | no fast sample for 2 minutes | a fresh fast sample |
 | `devices:unsafe_shutdowns:{id}:{count}` | one notice per counter increase after the first baseline | one-shot, no recovery |
+| `devices:fan:{name}` (factory-gpu) | Warning when a fan that has reported above 0 rpm reads 0 rpm or is missing in 2 consecutive slow samples | 2 consecutive spinning samples |
+| `devices:fs:{id}:filling` (factory-gpu) | Warning when a sustained trend projects full within 24 hours, under 25% is free, for 3 consecutive slow samples | 3 consecutive samples projecting 48 hours or more, or no sustained trend |
 
 An unreadable source holds open alerts. It does not clear them. A fast sample
 older than 2 minutes does not open a new temperature or filesystem alert from

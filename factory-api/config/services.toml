@@ -1,13 +1,13 @@
 [[nodes]]
 name = "factory-gpu"
 services = [
-  { name = "meter-http", kind = "http", target = "http://127.0.0.1:11434/meter/health" },
-  { name = "ollama-http", kind = "http", target = "http://127.0.0.1:11435/api/version" },
+  { name = "meter-http", kind = "http", target = "http://127.0.0.1:11434/meter/health", unit = "meter.service" },
+  { name = "ollama-http", kind = "http", target = "http://127.0.0.1:11435/api/version", unit = "ollama.service" },
   # Tailscale SSH does not answer this node's own port-22 connections.
   { name = "tailscaled", kind = "systemd", target = "tailscaled" },
   { name = "amp-runner", kind = "systemd", target = "amp-runner" },
-  { name = "factory-api", kind = "http", target = "http://127.0.0.1:8080/v1/health" },
-  { name = "kiosk-static", kind = "http", target = "http://127.0.0.1:8080/version.json" },
+  { name = "factory-api", kind = "http", target = "http://127.0.0.1:8080/v1/health", unit = "factory-api.service" },
+  { name = "kiosk-static", kind = "http", target = "http://127.0.0.1:8080/version.json", unit = "factory-api.service" },
   { name = "backup-timer", kind = "systemd", target = "factory-backup.timer" },
   { name = "rdp", kind = "rdp", target = "factory-gpu:3389", interval_s = 300 },
 ]

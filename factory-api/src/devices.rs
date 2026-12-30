@@ -19,6 +19,9 @@ pub const SLOW_INTERVAL_MS: i64 = 300_000;
 pub const MAINTENANCE_STALE_MS: i64 = 2 * 3_600_000;
 pub const DEFAULT_REBOOT_STATUS: &str = "/var/lib/factory-reboot-status/status.json";
 pub const READ_CAP: usize = 1_048_576;
+/// Disk fill trend: used space over the last 2 h of slow samples, once they span 1 h.
+pub const FILL_WINDOW_MS: i64 = 2 * 3_600_000;
+pub const FILL_MIN_SPAN_MS: i64 = 3_600_000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -134,6 +137,24 @@ pub struct Filesystem {
     pub used: Metric,
     pub used_percent: Metric,
     pub inodes_used_percent: Metric,
+    /// Server-computed for factory-gpu only: how fast used space grows (docs/devices.md,
+    /// Host monitoring). Absent until an hour of samples is held; remote samples never
+    /// carry it, and ingest ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<FilesystemFill>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct FilesystemFill {
+    /// Used-space change per hour over the window; negative while shrinking.
+    pub bytes_per_hour: f64,
+    /// Span of the samples the rate covers, at most 2 h.
+    pub window_ms: i64,
+    /// Hours until full at that rate; null unless growing.
+    pub hours_to_full: Option<f64>,
+    /// At least two thirds of the window's sample intervals grew, so the rate is a
+    /// trend rather than one large write.
+    pub sustained: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -288,6 +309,11 @@ pub struct DeviceView {
     /// Remote ingest state (docs/devices-ingest.md). Null for factory-gpu.
     #[serde(default)]
     pub ingest: Option<IngestView>,
+    /// factory-gpu host monitoring: pressure stall information, journal error rate,
+    /// Ollama response time, runner and systemd unit state (docs/devices.md). Null for
+    /// remote devices and before the first 30 s collection.
+    #[serde(default)]
+    pub monitoring: Option<crate::host::HostMonitoring>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -408,6 +434,24 @@ pub struct FsPressure {
     pub id: String,
     pub space_percent: Option<f64>,
     pub inode_percent: Option<f64>,
+    pub fill: Option<FillPressure>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FillPressure {
+    /// The slow sample this trend ends at; repeated fast samples carry the same one.
+    pub sample_ms: i64,
+    pub bytes_per_hour: f64,
+    pub hours_to_full: Option<f64>,
+    pub sustained: bool,
+    pub free_percent: Option<f64>,
+}
+
+/// One slow sample's fan readings: None when a fan's reading is malformed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FanSample {
+    pub sample_ms: i64,
+    pub fans: Vec<(String, Option<f64>)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -426,6 +470,8 @@ pub struct DeviceAlertInput {
     pub filesystems: Option<Vec<FsPressure>>,
     pub smart: Option<Vec<SmartPressure>>,
     pub unsafe_shutdowns: BTreeMap<String, u64>,
+    /// factory-gpu only; None when the fan readings are unreadable or stale.
+    pub fans: Option<FanSample>,
 }
 
 fn rank(status: HealthStatus) -> u8 {
@@ -752,6 +798,7 @@ pub fn unavailable(now: i64) -> DeviceView {
         device: host,
         maintenance: None,
         ingest: None,
+        monitoring: None,
     };
     view.device.health = assess(&view.device, now);
     view
@@ -898,6 +945,13 @@ impl DeviceView {
                             == Availability::Available)
                             .then_some(fs.inodes_used_percent.value)
                             .flatten(),
+                        fill: fs.fill.as_ref().map(|fill| FillPressure {
+                            sample_ms: fs.used.observed_at_ms,
+                            bytes_per_hour: fill.bytes_per_hour,
+                            hours_to_full: fill.hours_to_full,
+                            sustained: fill.sustained,
+                            free_percent: fs.used_percent.value.map(|used| 100.0 - used),
+                        }),
                     })
                     .collect(),
             )
@@ -945,7 +999,35 @@ impl DeviceView {
                         .map(|count| (drive.id.clone(), count))
                 })
                 .collect(),
+            fans: self.fan_sample(now),
         }
+    }
+
+    /// Local fans from a slow sample no older than two intervals. A hwmon chip that is
+    /// gone reads as no fans (Unsupported), so its tracked fans count as disappeared.
+    fn fan_sample(&self, now: i64) -> Option<FanSample> {
+        let cooling = &self.device.cooling;
+        let sample_ms = self.device.collector.last_slow_ms?;
+        (self.ingest.is_none()
+            && self.device.collector.fast_ok
+            && now.saturating_sub(sample_ms) <= 2 * SLOW_INTERVAL_MS + 60_000
+            && matches!(
+                cooling.fans_availability,
+                Availability::Available | Availability::Unsupported
+            ))
+        .then(|| FanSample {
+            sample_ms,
+            fans: cooling
+                .fans
+                .iter()
+                .map(|fan| {
+                    let rpm = (fan.metric.availability == Availability::Available)
+                        .then_some(fan.metric.value)
+                        .flatten();
+                    (fan.name.clone(), rpm)
+                })
+                .collect(),
+        })
     }
 
     pub fn summary(&self) -> DeviceSummary {
@@ -1120,6 +1202,8 @@ pub struct Sampler {
     window: Window,
     slow: Option<Slow>,
     last_fast_ms: Option<i64>,
+    /// (slow sample time, used bytes) per filesystem over the fill window.
+    fill_trend: BTreeMap<String, Vec<(i64, f64)>>,
 }
 
 pub struct Inputs {
@@ -1445,6 +1529,40 @@ fn filesystem_from(mount: &Mount, cap: Option<&Capacities>, at: i64) -> Filesyst
         used,
         used_percent,
         inodes_used_percent: inodes,
+        fill: None,
+    }
+}
+
+/// Adds this slow sample's used space to each filesystem's trend and sets its fill rate
+/// once the samples span `FILL_MIN_SPAN_MS`.
+fn apply_fill(
+    trend: &mut BTreeMap<String, Vec<(i64, f64)>>,
+    filesystems: &mut [Filesystem],
+    at: i64,
+) {
+    trend.retain(|id, _| filesystems.iter().any(|fs| fs.id == *id));
+    for fs in filesystems {
+        let (Some(size), Some(used)) = (fs.size.value, fs.used.value) else {
+            trend.remove(&fs.id);
+            continue;
+        };
+        let samples = trend.entry(fs.id.clone()).or_default();
+        samples.retain(|(t, _)| at - t <= FILL_WINDOW_MS && *t < at);
+        samples.push((at, used));
+        let (first_at, first) = samples[0];
+        let span = at - first_at;
+        if span < FILL_MIN_SPAN_MS {
+            continue;
+        }
+        let rate = (used - first) / span as f64 * 3_600_000.0;
+        let intervals = samples.len() - 1;
+        let growing = samples.windows(2).filter(|w| w[1].1 > w[0].1).count();
+        fs.fill = Some(FilesystemFill {
+            bytes_per_hour: rate,
+            window_ms: span,
+            hours_to_full: (rate > 0.0).then(|| (size - used).max(0.0) / rate),
+            sustained: growing * 3 >= intervals * 2,
+        });
     }
 }
 
@@ -1769,7 +1887,8 @@ fn sensor_group(
     let mut seen = Vec::new();
     let mut apple_fan_availability = Availability::Unsupported;
     for (dir, chip) in fan_sources {
-        for index in 1..=8 {
+        // nct6687 boards expose fan1 to fan10; unused headers read 0 rpm.
+        for index in 1..=16 {
             let key = format!("{chip} fan{index}");
             if (chip != "applesmc" || !seen.contains(&key))
                 && let Some(raw) = sys_string(&dir.join(format!("fan{index}_input")), timeout)
@@ -2486,7 +2605,9 @@ pub fn sample_timeout(
         .as_ref()
         .is_none_or(|slow| at.saturating_sub(slow.at_ms) >= SLOW_INTERVAL_MS);
     if refresh_slow {
-        sampler.slow = Some(load_slow(root, at, timeout));
+        let mut slow = load_slow(root, at, timeout);
+        apply_fill(&mut sampler.fill_trend, &mut slow.filesystems, at);
+        sampler.slow = Some(slow);
     }
     let slow = sampler.slow.as_ref().expect("slow inventory");
     let mut warnings = Vec::new();
@@ -2571,6 +2692,7 @@ pub fn sample_timeout(
         device: host,
         maintenance: Some(slow.maintenance.clone()),
         ingest: None,
+        monitoring: None,
     }
 }
 
@@ -3133,5 +3255,56 @@ mod tests {
         let cold = freshen(&hot, 15_000 + SLOW_INTERVAL_MS * 2 + 1);
         assert_eq!(cold.device.filesystems[0].used_percent.value, None);
         assert_ne!(cold.device.health.status, HealthStatus::Healthy);
+    }
+
+    #[test]
+    fn fill_trend_needs_an_hour_and_separates_trends_from_one_write() {
+        const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+        let mount = Mount {
+            source: "/dev/nvme0n1p2".into(),
+            mountpoint: "/srv/factory".into(),
+            fstype: "ext4".into(),
+        };
+        let fs_at = |used_gib: f64, at: i64| {
+            let cap = Capacities {
+                total: (1000.0 * GIB) as u64,
+                used: (used_gib * GIB) as u64,
+                inodes: 100,
+                inodes_used: 1,
+            };
+            filesystem_from(&mount, Some(&cap), at)
+        };
+        let slow = SLOW_INTERVAL_MS;
+        let mut trend = BTreeMap::new();
+        let mut last = None;
+        // 2 GiB per 5 min sample: 24 GiB/h, sustained. The window keeps the last 2 h.
+        for i in 0..=30 {
+            let mut fs = vec![fs_at(700.0 + 2.0 * i as f64, i * slow)];
+            apply_fill(&mut trend, &mut fs, i * slow);
+            if i < 12 {
+                assert_eq!(fs[0].fill, None, "sample {i}: less than an hour of samples");
+            }
+            last = fs[0].fill.clone();
+        }
+        let fill = last.take().unwrap();
+        assert!((fill.bytes_per_hour / GIB - 24.0).abs() < 1e-6);
+        assert!(fill.sustained);
+        // 760 GiB used of 1000: 240 GiB free at 24 GiB/h.
+        assert!((fill.hours_to_full.unwrap() - 10.0).abs() < 1e-6);
+        assert_eq!(fill.window_ms, FILL_WINDOW_MS);
+        // One 100 GiB write between flat samples: a high rate, but not a trend.
+        let mut trend = BTreeMap::new();
+        for i in 0..=13 {
+            let used = if i < 6 { 100.0 } else { 200.0 };
+            let mut fs = vec![fs_at(used, i * slow)];
+            apply_fill(&mut trend, &mut fs, i * slow);
+            last = fs[0].fill.clone();
+        }
+        let fill = last.take().unwrap();
+        assert!(fill.bytes_per_hour > 0.0 && !fill.sustained);
+        // Shrinking: no projection.
+        let mut fs = vec![fs_at(50.0, 14 * slow)];
+        apply_fill(&mut trend, &mut fs, 14 * slow);
+        assert_eq!(fs[0].fill.as_ref().unwrap().hours_to_full, None);
     }
 }

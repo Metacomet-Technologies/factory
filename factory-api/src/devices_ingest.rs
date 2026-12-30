@@ -458,6 +458,7 @@ impl Reader {
                     used: self.metric(fs, &path, "used", "bytes")?,
                     used_percent: self.metric(fs, &path, "used_percent", "%")?,
                     inodes_used_percent: self.metric(fs, &path, "inodes_used_percent", "%")?,
+                    fill: None,
                 })
             })
             .collect()
@@ -1294,6 +1295,7 @@ impl crate::AppState {
                     device: host,
                     maintenance: None,
                     ingest: Some(remote.ingest_view()),
+                    monitoring: None,
                 };
                 remote.current = Some(view.clone());
                 view
@@ -1408,6 +1410,7 @@ mod tests {
                 }
                 .ingest_view(),
             ),
+            monitoring: None,
         };
         assert!(view.alert_input(at).power.is_some());
         assert!(view.alert_input(at + REMOTE_STALE_MS + 1).power.is_none());
@@ -1461,6 +1464,7 @@ mod tests {
                     device: host,
                     maintenance: None,
                     ingest: None,
+                    monitoring: None,
                 },
                 AT + 15_000 + REMOTE_STALE_MS + 1,
                 REMOTE_STALE_MS,

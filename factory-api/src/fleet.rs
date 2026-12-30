@@ -43,6 +43,11 @@ pub struct ServiceConfig {
     /// this long; failures retest after 30 s instead. Without it, every collect
     /// probes the service.
     pub interval_s: Option<u64>,
+    /// The systemd unit this check covers, when it is not a systemd check itself. A
+    /// failed unit a service check already alerts on is not alerted again as
+    /// `systemd:failed:<unit>`.
+    #[serde(default)]
+    pub unit: Option<String>,
 }
 
 fn host_port(target: &str, kind: &str) -> Result<()> {

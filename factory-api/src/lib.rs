@@ -8,6 +8,7 @@ pub mod devices_history;
 pub mod devices_ingest;
 pub mod fleet;
 pub mod gpu;
+pub mod host;
 mod kiosk;
 pub mod network;
 pub mod network_diagnosis;
@@ -57,6 +58,8 @@ pub struct AppState {
     pub deploy_status: PathBuf,
     pub devices_root: PathBuf,
     pub reboot_status: PathBuf,
+    /// Ollama itself (not meter's proxy), timed with `/api/tags` by the host collector.
+    pub ollama_url: String,
     /// Remote device credentials and ingest state (docs/devices-ingest.md).
     pub remote: Arc<devices_ingest::Registry>,
     pub alerts: Arc<alerts::Alerting>,
@@ -93,6 +96,8 @@ pub struct AppState {
     ups_changed: Arc<tokio::sync::Notify>,
     devices_latest: Arc<RwLock<Option<devices::DeviceView>>>,
     devices_guard: Arc<AtomicBool>,
+    /// factory-gpu host monitoring, in memory only (24 h).
+    host: Arc<std::sync::Mutex<host::Store>>,
     meter_synced_at_ms: Arc<AtomicI64>,
     retention: Arc<std::sync::Mutex<RequestRetention>>,
     warnings: Arc<RwLock<BTreeMap<String, String>>>,
@@ -134,6 +139,7 @@ impl AppState {
             deploy_status: alerts::DEFAULT_DEPLOY_STATUS.into(),
             devices_root: PathBuf::from("/"),
             reboot_status: devices::DEFAULT_REBOOT_STATUS.into(),
+            ollama_url: host::DEFAULT_OLLAMA_URL.into(),
             remote: Arc::new(devices_ingest::Registry::new(device_auth::Tokens::new(
                 device_auth::DEFAULT_PATH,
             ))),
@@ -171,6 +177,7 @@ impl AppState {
             ups_changed: Default::default(),
             devices_latest: Default::default(),
             devices_guard: Default::default(),
+            host: Default::default(),
             meter_synced_at_ms: Arc::new(AtomicI64::new(now_ms())),
             retention: Default::default(),
             warnings: Default::default(),
@@ -798,7 +805,35 @@ impl AppState {
     pub async fn devices_view(&self) -> devices::DeviceView {
         let now = now_ms();
         let stored = self.devices_latest.read().await.clone();
-        devices::freshen(&stored.unwrap_or_else(|| devices::unavailable(now)), now)
+        let mut view = devices::freshen(&stored.unwrap_or_else(|| devices::unavailable(now)), now);
+        view.monitoring = self.host_store().latest();
+        view
+    }
+    fn host_store(&self) -> std::sync::MutexGuard<'_, host::Store> {
+        self.host.lock().expect("host monitoring store")
+    }
+    /// Host monitoring points since `since` (factory-gpu only) and the oldest one held.
+    pub fn host_history(
+        &self,
+        since: i64,
+        range_ms: i64,
+    ) -> (Vec<host::MonitoringPoint>, Option<i64>) {
+        let store = self.host_store();
+        (store.history(since, range_ms), store.since_ms())
+    }
+    pub fn host_unit_alert_input(&self) -> Option<host::UnitAlertInput> {
+        self.host_store().unit_alert_input()
+    }
+    /// One host monitoring collection; never on a request path.
+    pub async fn collect_host(&self) {
+        host::collect(
+            &self.devices_root,
+            &self.ollama_url,
+            &self.client,
+            &self.host,
+            now_ms(),
+        )
+        .await;
     }
     pub async fn collect_devices(&self, sampler: &mut devices::Sampler) {
         if self.devices_guard.swap(true, Ordering::AcqRel) {
@@ -836,7 +871,7 @@ impl AppState {
         })
         .await;
         self.devices_guard.store(false, Ordering::Release);
-        let (view, owned) = match joined {
+        let (mut view, owned) = match joined {
             Ok(pair) => pair,
             Err(error) => {
                 self.emit("devices.sample", &None::<devices::DeviceView>);
@@ -845,6 +880,8 @@ impl AppState {
             }
         };
         *sampler = owned;
+        // Stream frames replace the kiosk's fetched view, so they carry monitoring too.
+        view.monitoring = self.host_store().latest();
         self.emit("devices.sample", &view);
         *self.devices_latest.write().await = Some(view.clone());
         let result = self
@@ -990,6 +1027,7 @@ impl AppState {
             "gpu",
             "ups",
             "devices",
+            "host",
             "network",
             "speedtest",
             "pricing",
@@ -1082,6 +1120,7 @@ impl AppState {
                                 state.ups_changed.notify_one();
                             }
                             "devices" => state.collect_devices(&mut devices_sampler).await,
+                            "host" => state.collect_host().await,
                             "clock" => {
                                 state.check_clock().await;
                             }

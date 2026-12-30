@@ -436,12 +436,19 @@ async fn history_for(state: &AppState, device_id: &str, request: Request<Body>) 
             devices_history::history(db, &id, since, now, raw)
         })
         .await;
+    let (monitoring, monitoring_since_ms) = if device_id == devices::DEVICE_ID {
+        state.host_history(since, now - since)
+    } else {
+        (vec![], None)
+    };
     match points {
         Ok(points) => Json(DeviceHistory {
             device_id: device_id.into(),
             range,
             generated_at_ms: now,
             points,
+            monitoring,
+            monitoring_since_ms,
         })
         .into_response(),
         Err(failure) => error(

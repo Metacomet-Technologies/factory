@@ -141,6 +141,13 @@ factory-api starts. The collector reads that tree instead of the host `/proc`,
 `tailscale`, or `smartctl`. The fleet node stays named `sandbox`, so the
 factory-gpu service list on the devices page is empty in the sandbox.
 
+The tree also holds `/proc/pressure/{cpu,memory,io}`, and factory-api runs with
+`--ollama-url` pointing at the fake Ollama, so the host collector reads
+pressure and times `/api/tags` there. `smoke.py` waits for the first host
+collection and checks the pressure values, an available Ollama latency, both
+runner rows and a history point. The namespace has no systemd or readable
+journal, so the runner, unit and journal parts report `unknown` or unavailable.
+
 ## UPS fake (MET-162)
 
 The namespace also runs `fake-upsd` on its private `127.0.0.1:3493`; the API's

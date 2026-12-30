@@ -90,6 +90,12 @@ test in `#factory-alerts`. Payload tests do not prove Slack's rendered layout.
 | `gpu:unavailable` | `nvidia-smi` has failed in every sample for 2 min and at least 4 samples in a row; the summary says whether the GPU is also gone from PCI; clears after 2 min of successful samples | critical | meter `/meter/gpu/details` sampler status and PCI presence |
 | `gpu:hw_slowdown` | `hw_slowdown`, `hw_thermal_slowdown` or `hw_power_brake_slowdown` is active in every GPU 0 sample for 5 min; clears after 2 min without them | warning | meter `/meter/gpu/details/history` clock event reasons |
 | `gpu:xid` | a new `NVRM: Xid` kernel log line appears in the current boot; summary gives the Xid code(s), the count and the newest line; clears after 30 min without a new Xid line | warning | `journalctl -k` (current boot) |
+| `kernel:oom` | a new `Out of memory: Killed process` kernel line appears in the current boot; summary gives the count and the killed process; clears after 30 min without a new OOM line | warning | `journalctl -k` (current boot) |
+| `kernel:hardware` | a new machine check, EDAC CE/UE, disk I/O error or uncorrected PCIe AER line appears in the current boot; clears after 30 min without a new one | critical | `journalctl -k` (current boot) |
+| `systemd:failed:<unit>` | the unit has been `failed` for 1 min; clears after 2 min not failed | warning | `systemctl list-units --state=failed` (host collector, 30 s) |
+| `systemd:restart_loop:<unit>` | systemd restarted the service automatically 3 or more times in 15 min (`NRestarts`); clears once 15 min pass without an automatic restart | warning | `systemctl show` `NRestarts` |
+| `devices:fan:<name>` | a factory-gpu fan that has reported above 0 rpm reads 0 rpm or is missing in 2 consecutive slow samples; clears after 2 spinning samples | warning | `/sys/class/hwmon` fans (5 min slow sample) |
+| `devices:fs:<id>:filling` | 3 consecutive slow samples project the filesystem full within 24 h from a sustained 2 h growth trend while under 25 % is free; clears after 3 samples projecting 48 h or more, or without a sustained trend | warning | factory-gpu filesystem capacity (5 min slow sample) |
 | `meter:sync` | no successful meter sync for 5 min (10 cycles) | warning | factory-api meter sync |
 | `pricing:<family>:<model>` | `pricing.changed`: a new reference model is pending | info | pricing DB |
 | `backup:status` | status is unavailable/unreadable, a backup or off-site push failed, a pending marker is stuck for 2 h, local success is older than 26 h, or the off-site recovery point is older than 26 h | warning | `/var/lib/factory-backup-status/status.json` |
@@ -149,6 +155,45 @@ without `--grep`; when none is visible the journal counts as unreadable (logged
 once as `kernel Xid lines unreadable`) and `gpu:xid` holds instead of reporting
 a false all-clear. meter, which serves the
 tailnet on `0.0.0.0:11434`, gets no extra privilege.
+
+### Host alerts
+
+These keys watch factory-gpu itself and never fire for a remote device or a
+satellite. Each opens once, posts no repeat while open, and posts a threaded
+recovery only after its clear rule holds. An unreadable or stale input holds an
+open alert instead of clearing it. Pressure (PSI), the journal error rate,
+Ollama latency and runner states are chart only: see
+[Host monitoring](devices.md#host-monitoring).
+
+- `kernel:oom` and `kernel:hardware` share one kernel log read with `gpu:xid`
+  (`journalctl --dmesg --boot --grep=…`, 30 s, at most 200 lines per read) and
+  follow its baseline, cursor and reboot rules. A line counts as hardware when it
+  is a machine check (`[Hardware Error]`, `Machine check events logged`), an
+  EDAC correctable or uncorrectable error, a block or NVMe I/O error, medium
+  error or controller timeout (loop, optical, floppy and zram devices excluded),
+  or a non-fatal or fatal PCIe AER error. Corrected AER errors and boot banners
+  such as `EDAC MC: Ver:` never count. Their cursor is saved separately in
+  `alerts.json`.
+- `systemd:failed:<unit>` skips `factory-linux-runner.service` (standby), units
+  a `service:` alert already watches (the `unit` entries in
+  `factory-api/config/services.toml`), and `factory-backup.service` and
+  `factory-autodeploy.service`, which `backup:status` and the `deploy:` alerts
+  cover. A read older than 2 min holds open alerts.
+- `systemd:restart_loop:<unit>` compares each service's `NRestarts` with the
+  previous reads in a 15 min window. A lower count, as after a manual restart,
+  resets the baseline. A stopped or manually restarted unit never counts.
+- `devices:fan:<name>` remembers every fan that has ever reported a nonzero speed
+  in `alerts.json`, so a restart keeps that list. Headers that have always read
+  0 rpm (`fan1` and `fan3`…`fan10` on factory-gpu today) never alert. A malformed
+  reading or an unreadable hwmon directory holds instead of counting.
+- `devices:fs:<id>:filling` needs a growth trend at least 1 h long within the
+  last 2 h, with at least two thirds of the 5 min intervals growing, so one
+  large write that is then deleted never fires. The 25 % free guard keeps a
+  mostly empty disk quiet. The space alerts at 85 % and 95 % still apply.
+
+`backup:status` already opens when the R2 recovery point is older than 26 h,
+the last push failed, or the `r2` entry is missing while R2 is configured. Its
+summary now also says when the last successful push finished.
 
 **Advisory flags, never paged.** `GET /v1/gpu` `details.flags` and the kiosk
 verdict strip show `pstate_not_idle` when GPU 0 utilization has stayed at or
@@ -220,8 +265,11 @@ State lives in `/var/lib/factory-api/alerts.json` (0600, written atomically with
 fsync + rename, in the service's `StateDirectory`). It holds open alerts with
 their Slack `ts`, the last 20 cleared alerts, per-drive unsafe-shutdown baselines,
 the kernel Xid read position (boot ID, journal cursor, newest line time and when
-new Xid lines last arrived), and pending recovery replies, parent updates, and
-shutdown notices.
+new Xid lines last arrived), the same position and last-seen times for the
+`kernel:oom` and `kernel:hardware` lines (`kernel`), the fans that have
+reported a nonzero speed (`fans`), and pending recovery replies, parent
+updates, and shutdown notices. Both new fields are optional, so older files
+still load.
 It is not in SQLite (the cache DB is due for its MET-92
 rebuild). An unreadable file is moved aside as `alerts.json.corrupt-<ms>`.
 
@@ -313,7 +361,10 @@ staging file.
   a fake Slack server. It checks:
   - open, debounce and threaded recovery;
   - restart, missing token, unavailable source and retries;
-  - every signal rule;
+  - every signal rule, including the host alerts: kernel lines alert once
+    per new line, failed units skip standby and covered units, restart loops
+    skip the standby runner, never-spinning fans stay quiet, and a fill trend needs three
+    sustained samples under the free guard;
   - interrupted deliveries. One post is acknowledged and the next hangs, then the
     engine is aborted and restarted. The acknowledged opening or recovery is never
     reposted, and later recoveries still thread under the original `ts`. Each

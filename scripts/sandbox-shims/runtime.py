@@ -159,6 +159,9 @@ def write_devices_fixture(root):
         "sys/block/nvme0n1/device/wwid": "wwn-sandbox\n",
         "sys/class/hwmon/hwmon0/name": "k10temp\n",
         "sys/class/hwmon/hwmon0/temp1_input": "45000\n",
+        "proc/pressure/cpu": "some avg10=1.25 avg60=0.50 avg300=0.10 total=1000\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        "proc/pressure/memory": "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        "proc/pressure/io": "some avg10=2.50 avg60=1.00 avg300=0.25 total=5000\nfull avg10=0.75 avg60=0.25 avg300=0.05 total=900\n",
         "var/lib/factory-devices/smart.json": '{"tool":"absent","drives":[]}\n',
         "var/lib/factory-backup-status/status.json": '{"meter":{"last_success_ms":10,"last_attempt_ms":10,"error":null}}\n',
         "var/lib/factory-reboot-status/status.json": '{"reboot_required":false,"pending_since_ms":null,"days_pending":null,"consecutive_skips":0,"alert_due":false,"last_check_ms":10,"last_decision":"not-needed"}\n',
@@ -315,6 +318,7 @@ def inside():
         os.environ["FACTORY_DEVICES_ROOT"] = str(devices_root)
         start("factory-api", [binary / "factory-api", "--listen", f"127.0.0.1:{BASE+2}",
                               "--meter-url", f"http://127.0.0.1:{BASE+1}", "--db-path", STATE / "requests.db",
+                              "--ollama-url", f"http://127.0.0.1:{BASE}",
                               "--pricing-db-path", STATE / "pricing.db", "--services-config", STATE / "fleet.toml",
                               "--openrouter-feed-url", f"http://127.0.0.1:{BASE}/feeds/openrouter",
                               "--litellm-feed-url", f"http://127.0.0.1:{BASE}/feeds/litellm",

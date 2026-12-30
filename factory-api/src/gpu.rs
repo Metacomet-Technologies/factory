@@ -1,9 +1,9 @@
 //! Extended GPU 0 telemetry from meter's database, the flags derived from it,
 //! and the kernel-log Xid reader the alert engine uses (docs/alerts.md, GPU alerts).
-use anyhow::{Context, Result, bail};
+use crate::host::{KernelLine, KernelRead, parse_kernel_lines, read_kernel};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use shared::{GpuDetail, GpuProcess, GpuSamplerStatus, HW_SLOWDOWN_MASK, clock_event_reasons};
-use std::time::Duration;
 use utoipa::ToSchema;
 
 /// Two consecutive readings further apart than this break a continuous run. Meter
@@ -244,24 +244,6 @@ pub fn flags(details: &[GpuDetail], now: i64) -> Vec<GpuFlag> {
     flags
 }
 
-/// One kernel log line containing "NVRM: Xid".
-#[derive(Debug, Clone, PartialEq)]
-pub struct XidLine {
-    pub cursor: String,
-    pub realtime_us: i64,
-    pub message: String,
-}
-
-/// The current boot's Xid lines after the given cursor, oldest first.
-#[derive(Debug, Clone, PartialEq)]
-pub struct XidRead {
-    pub boot_id: String,
-    pub lines: Vec<XidLine>,
-}
-
-/// At most this many lines per read; the next read continues after the last one.
-const XID_BATCH: &str = "200";
-
 /// The Xid number from a line such as
 /// `NVRM: Xid (PCI:0000:2b:00): 79, pid='<unknown>', name=<unknown>, GPU has fallen off the bus.`
 pub fn xid_code(message: &str) -> Option<u32> {
@@ -281,107 +263,23 @@ pub fn xid_code(message: &str) -> Option<u32> {
     rest[..end].parse().ok()
 }
 
-/// journalctl JSON lines that read "NVRM: Xid"; other entries, the "-- No entries --"
-/// marker and other text are skipped. A driver line logged with the kernel facility
-/// keeps "NVRM: " in MESSAGE; when journald split it off as `SYSLOG_IDENTIFIER=NVRM`
-/// (a non-kernel facility), it is put back.
-pub fn parse_journal(stdout: &str) -> Vec<XidLine> {
-    stdout
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter_map(|entry| {
-            let message = match &entry["MESSAGE"] {
-                serde_json::Value::String(text) => text.clone(),
-                // journald stores non-UTF-8 messages as a byte array.
-                serde_json::Value::Array(bytes) => String::from_utf8_lossy(
-                    &bytes
-                        .iter()
-                        .filter_map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
-                        .collect::<Vec<_>>(),
-                )
-                .into_owned(),
-                _ => return None,
-            };
-            let message = match entry["SYSLOG_IDENTIFIER"].as_str() {
-                Some("NVRM") if !message.contains("NVRM:") => format!("NVRM: {message}"),
-                _ => message,
-            };
-            Some(XidLine {
-                cursor: entry["__CURSOR"].as_str()?.into(),
-                realtime_us: entry["__REALTIME_TIMESTAMP"].as_str()?.parse().ok()?,
-                message,
-            })
-        })
-        .filter(|line| line.message.contains("NVRM: Xid"))
+/// journalctl JSON lines that read "NVRM: Xid" (`host::parse_kernel_lines` restores
+/// an `NVRM` prefix journald split off); other entries and text are skipped.
+pub fn parse_journal(stdout: &str) -> Vec<KernelLine> {
+    parse_kernel_lines(stdout)
+        .into_iter()
+        .filter(|line| is_xid(&line.message))
         .collect()
 }
 
-async fn journalctl(args: &[&str]) -> Result<(std::process::ExitStatus, String, String)> {
-    let output = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::process::Command::new("journalctl")
-            .args(args)
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .context("journalctl timed out after 5 s")?
-    .context("journalctl")?;
-    Ok((
-        output.status,
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-    ))
+fn is_xid(message: &str) -> bool {
+    message.contains("NVRM: Xid")
 }
 
-/// Reads the current boot's "NVRM: Xid" kernel lines with journalctl. factory-api
-/// needs the systemd-journal group for this (deploy/factory-api.service). Without
-/// it journalctl shows only the service's own journal, and with `--grep` it says
-/// nothing about that, so a probe first requires one visible kernel entry of this
-/// boot; otherwise the read is an error, never an empty, falsely healthy result.
-/// `after` is the stored (boot ID, cursor); its cursor is used only within that boot.
-pub async fn read_xid(boot_id_path: &str, after: Option<&(String, String)>) -> Result<XidRead> {
-    let boot_id = tokio::fs::read_to_string(boot_id_path)
-        .await
-        .with_context(|| format!("read {boot_id_path}"))?
-        .trim()
-        .to_owned();
-    let (_, probe, hint) = journalctl(&[
-        "--dmesg",
-        "--boot",
-        "--lines=1",
-        "--output=json",
-        "--output-fields=MESSAGE",
-        "--no-pager",
-    ])
-    .await?;
-    if !probe.lines().any(|line| {
-        serde_json::from_str::<serde_json::Value>(line).is_ok_and(|e| e["__CURSOR"].is_string())
-    }) {
-        bail!("kernel journal not readable: no kernel message of this boot visible. {hint}");
-    }
-    let mut args = vec![
-        "--dmesg",
-        "--boot",
-        "--output=json",
-        "--output-fields=MESSAGE,SYSLOG_IDENTIFIER",
-        "--no-pager",
-        // Case-sensitive (it has a capital); parse_journal keeps only NVRM lines.
-        "--grep=Xid",
-        "--lines",
-        XID_BATCH,
-    ];
-    if let Some((_, cursor)) = after.filter(|(boot, _)| *boot == boot_id) {
-        args.push("--after-cursor");
-        args.push(cursor);
-    }
-    let (status, stdout, stderr) = journalctl(&args).await?;
-    let lines = parse_journal(&stdout);
-    // journalctl exits 1 when --grep matches nothing (systemd 257 prints nothing then).
-    if !status.success() && !(lines.is_empty() && stderr.is_empty()) {
-        bail!("journalctl exited with {status}: {stderr}");
-    }
-    Ok(XidRead { boot_id, lines })
+/// Reads the current boot's "NVRM: Xid" kernel lines after the stored (boot ID,
+/// cursor). Case-sensitive (it has a capital); only NVRM lines are kept.
+pub async fn read_xid(boot_id_path: &str, after: Option<&(String, String)>) -> Result<KernelRead> {
+    read_kernel(boot_id_path, after, "Xid", is_xid).await
 }
 
 #[cfg(test)]

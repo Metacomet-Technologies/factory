@@ -20,6 +20,7 @@ import { PageHeader } from "./ui/page-header";
 import { Panel } from "./ui/panel";
 import { ResourceState } from "./sections";
 import { GpuDetailsPanels } from "./gpu-details";
+import { HostMonitoringPanels } from "./host-monitoring";
 import { RangeToggle } from "./ui/range-toggle";
 import { Stat, StatGrid } from "./ui/stat";
 import { StatusChip, type Tone } from "./ui/status-chip";
@@ -329,6 +330,18 @@ export default function DevicesPage({
             />
           )}
 
+          {!remote && (
+            <HostMonitoringPanels
+              monitoring={view?.monitoring}
+              history={history}
+              historyLoading={historyLoading}
+              historyError={historyError}
+              range={range}
+              setRange={setRange}
+              now={now}
+            />
+          )}
+
           <Panel title="Memory" subtitle="RAM and swap" icon={<MemoryStick />} index={2}>
             <StatGrid columns={2}>
               <MetricStat label="Total" metric={host.memory.total} size="sm" />
@@ -387,6 +400,24 @@ export default function DevicesPage({
                       value={fs.used_percent.value}
                       tone={percentTone(fs.used_percent.value, 80, 90)}
                     />
+                    {fs.fill && fs.fill.bytes_per_hour > 0 && (
+                      <p
+                        className={
+                          fs.fill.sustained &&
+                          fs.fill.hours_to_full != null &&
+                          fs.fill.hours_to_full < 24
+                            ? "status-warn"
+                            : "muted"
+                        }
+                      >
+                        Growing {metricText({ ...fs.used, value: fs.fill.bytes_per_hour })}/h over{" "}
+                        {ms(fs.fill.window_ms)}
+                        {fs.fill.hours_to_full == null
+                          ? ""
+                          : ` · full in about ${ms(fs.fill.hours_to_full * 3_600_000)}`}
+                        {fs.fill.sustained ? "" : " · one-off writes, not a trend"}
+                      </p>
+                    )}
                   </li>
                 ))}
               </ul>
