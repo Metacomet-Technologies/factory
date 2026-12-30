@@ -65,13 +65,8 @@ class CompatibilityTest(unittest.TestCase):
                     "ALTER TABLE jobs ADD COLUMN n INTEGER NOT NULL DEFAULT NULL;"):
             with self.assertRaises(ValueError, msg=sql):
                 compat.additive_sql(sql)
-
-    def test_relay_route_and_wire_types(self):
-        old = '.route("/events", get(events))\npub struct Reply { pub id: i64, }'
-        compat.relay_contract(old, old + '\n.route("/new", get(new))')
-        for new in (old.replace('get(events)', 'post(events)'), old.replace('id: i64', 'id: String')):
-            with self.assertRaises(ValueError):
-                compat.relay_contract(old, new)
+        # Only the retired relay-pull crate left the guard.
+        self.assertEqual(compat.SQL_ROOTS, ("factory-api/", "meter/", "factory-db/"))
 
 
 if __name__ == "__main__":

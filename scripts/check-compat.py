@@ -21,6 +21,9 @@ EXTENSIBLE = {"paths", "schemas", "properties", "responses", "content", "headers
 # these two paths, and the schemas nothing else in the old contract reaches, may
 # disappear. Every other path and schema stays protected.
 RETIRED_PATHS = {"factory-api/openapi.json": ("/v1/agents", "/v1/agents/refresh")}
+# Crates whose SQL stays immutable/additive. relay-pull was retired on
+# 2026-12-30 and deleted with its migrations and routes, so it is not listed.
+SQL_ROOTS = ("factory-api/", "meter/", "factory-db/")
 SCHEMA_REF = "#/components/schemas/"
 
 
@@ -107,31 +110,6 @@ def additive_sql(sql):
         raise ValueError(f"Non-additive SQL: {statement[:100]}")
 
 
-def relay_contract(old, new):
-    routes = lambda text: set(re.findall(r'\.route\(\s*"([^"]+)"\s*,\s*(get|post|put|delete|patch)\(', text))
-    if not routes(old) <= routes(new):
-        raise ValueError("Existing relay route/method removed or changed")
-    # Keep existing wire fields/types and serde annotations; new optional fields
-    # are allowed. End-to-end relay tests cover the actual serialized responses.
-    structs = lambda text: dict(re.findall(r"(?:pub\s+)?struct\s+(\w+)(?:<[^{}]+>)?\s*\{([^{}]*)\}", text, re.S))
-    before, after = structs(old), structs(new)
-    for name, body in before.items():
-        if "pub " not in body and "Deserialize" not in old[max(0, old.find("struct " + name) - 150):old.find("struct " + name)]:
-            continue
-        if name not in after:
-            raise ValueError(f"Relay type {name} removed")
-        fields = lambda text: dict(re.findall(r"(?:pub\s+)?(\w+)\s*:\s*([^,\n]+)", text))
-        a, b = fields(body), fields(after[name])
-        for field, value in a.items():
-            if b.get(field) != value:
-                raise ValueError(f"Relay field {name}.{field} removed or changed")
-        for field in b.keys() - a.keys():
-            if not b[field].strip().startswith("Option<"):
-                raise ValueError(f"Relay field {name}.{field} must be optional")
-        if re.findall(r"#\[serde\([^\n]+", body) != re.findall(r"#\[serde\([^\n]+", after[name]):
-            raise ValueError(f"Relay serialization annotations changed: {name}")
-
-
 def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
@@ -141,17 +119,14 @@ def check(base):
     for name in ("factory-api/openapi.json", "meter/openapi.json"):
         old = retire(json.loads(git("show", f"{base}:{name}")), RETIRED_PATHS.get(name, ()))
         contract(old, json.loads((ROOT / name).read_text()), (name,))
-    roots = ("factory-api/", "meter/", "relay-pull/", "factory-db/")
-    old_sql = {p for p in paths if p.startswith(roots) and p.endswith(".sql")}
+    old_sql = {p for p in paths if p.startswith(SQL_ROOTS) and p.endswith(".sql")}
     for name in old_sql:
         original = subprocess.check_output(["git", "show", f"{base}:{name}"], cwd=ROOT)
         if not (ROOT / name).is_file() or (ROOT / name).read_bytes() != original:
             raise ValueError(f"Historical SQL must remain immutable: {name}")
-    current = {str(p.relative_to(ROOT)) for root in roots for p in (ROOT / root).rglob("*.sql")}
+    current = {str(p.relative_to(ROOT)) for root in SQL_ROOTS for p in (ROOT / root).rglob("*.sql")}
     for name in current - old_sql:
         additive_sql((ROOT / name).read_text())
-    for name in ("relay-pull/src/api.rs", "relay-pull/src/lib.rs", "relay-pull/src/dispatch.rs", "relay-pull/src/store.rs"):
-        relay_contract(git("show", f"{base}:{name}"), (ROOT / name).read_text())
 
 
 def main():
@@ -164,7 +139,7 @@ def main():
             bases.add(base)
         for base in sorted(bases):
             check(base)
-        print("compat: OpenAPI, relay routes/wire types and immutable/additive SQL passed")
+        print("compat: OpenAPI and immutable/additive SQL passed")
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         sys.exit(f"Compatibility check failed: {error}. Full git history is required; fetch origin/main if missing.")
 

@@ -137,7 +137,7 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
     threads = []
     environments = {}
     try:
-        for host, names in (("factory-gpu", ["meter", "requests", "pricing", "ups-control", "atuin", "relay-pull"]),):
+        for host, names in (("factory-gpu", ["meter", "requests", "pricing", "ups-control", "atuin"]),):
             peer = "factory-console" if host == "factory-gpu" else "factory-gpu"
             env = dict(os.environ, BACKUP_HOST=host, BACKUP_TRANSPORT="local",
                        LOCAL_ROOT=str(root / "local"),
@@ -149,18 +149,15 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
                        PEER_PUSH_ENABLED="1", R2_ENABLED="0",
                        STATUS_FILE=str(root / host / "status" / "status.json"))
             env["BACKUP_CONFIG"] = str(config)
-            # relay-pull media: one real file, plus a symlink out of the tree and an
-            # in-progress download that the mirror must both skip.
-            media = root / "relay-media"
-            (media / "telegram" / "1").mkdir(parents=True)
-            photo = media / "telegram" / "1" / "AgAD.jpg"
-            photo.write_bytes(b"jpeg bytes")
-            photo.chmod(0o600)
-            (media / "telegram" / "1" / ".AgAD.jpg.n.partial").write_bytes(b"half")
-            (root / "outside-secret").write_text("never mirrored")
-            (media / "escape").symlink_to(root / "outside-secret")
-            env["RELAY_PULL_MEDIA"] = str(media)
             environments[host] = env
+            # relay-pull was retired on 2026-12-30. Its archive trees, media mirror
+            # included, are kept as they are: never snapshotted, pruned or checked.
+            for tree in (root / "local" / host, root / peer / "replica" / host):
+                seed(tree / "relay-pull")
+                (tree / "relay-pull" / "media" / "telegram").mkdir(parents=True)
+                (tree / "relay-pull" / "media" / "telegram" / "AgAD.jpg").write_bytes(b"jpeg bytes")
+            retired_relay = {path: path.read_bytes() for tree in (root / "local", root / peer / "replica")
+                             for path in (tree / host / "relay-pull").rglob("*") if path.is_file()}
             for name in names:
                 db = root / f"{name}.db"
                 env[f"{name.upper().replace('-', '_')}_DB"] = str(db)
@@ -169,12 +166,6 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
                 thread.start()
                 threads.append(thread)
                 assert ready.wait(5)
-                if name == "relay-pull":
-                    with contextlib.closing(sqlite3.connect(db, timeout=30)) as conn, conn:
-                        conn.execute("CREATE TABLE media(key TEXT, path TEXT, size INTEGER, sha256 TEXT)")
-                        conn.execute("INSERT INTO media VALUES(?,?,?,?)",
-                                     ("telegram/1/AgAD.jpg", "telegram/1/AgAD.jpg", 10,
-                                      hashlib.sha256(b"jpeg bytes").hexdigest()))
                 seed(root / "local" / host / name)
                 seed(root / peer / "replica" / host / name)
             # Same-day duplicate: keep the later copy, not two copies per day.
@@ -226,19 +217,14 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
                         if name == names[0]:
                             assert db.execute("SELECT count(*) FROM events").fetchone()[0] >= before
                         assert db.execute('SELECT count(*) FROM "odd""table"').fetchone() == (3,)
-                if name == "relay-pull":
-                    for tree in (root / "local" / host, root / peer / "replica" / host):
-                        mirrored = tree / name / "media"
-                        assert (mirrored / "telegram/1/AgAD.jpg").read_bytes() == b"jpeg bytes"
-                        assert (mirrored / "telegram/1/AgAD.jpg").stat().st_mode & 0o777 == 0o640
-                        assert sorted(p.name for p in mirrored.rglob("*")) == ["1", "AgAD.jpg", "telegram"]
                 entry = status[name]
                 assert entry["last_success_ms"] >= entry["last_attempt_ms"] > 0
                 assert entry["integrity"] == "ok" and "pushed_to_peer" not in entry
                 assert entry["error"] is None and entry["size_bytes"] > 0
             assert status["peer"]["state"] == "ok" and status["peer"]["error"] is None
             assert status["peer"]["recovery_point_ms"] <= status["peer"]["last_success_ms"]
-            assert "r2" not in status
+            assert "r2" not in status and "relay-pull" not in status
+            assert all(path.read_bytes() == data for path, data in retired_relay.items())
         # The production service runs this root-owned script. Exercise its SSH
         # branch with a DB name that did not exist when the host tree was made.
         fresh = root / "freshly-added.db"
@@ -250,11 +236,7 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
         fresh_directory = Path(ssh_snapshot["LOCAL_ROOT"]) / "factory-gpu" / "freshly-added"
         assert fresh_directory.stat().st_mode & 0o777 == 0o750
         assert grp.getgrgid(fresh_directory.stat().st_gid).gr_name == PRIMARY_GROUP
-        run("factory-backup.sh", ssh_snapshot, "--snapshot", "relay-pull", ssh_snapshot["RELAY_PULL_DB"])
-        ssh_media = Path(ssh_snapshot["LOCAL_ROOT"]) / "factory-gpu" / "relay-pull" / "media"
-        for path in [ssh_media, *ssh_media.rglob("*")]:
-            assert grp.getgrgid(path.stat().st_gid).gr_name == PRIMARY_GROUP, path
-        print("PASS: six live WAL snapshots including Atuin and relay-pull, integrity, zstd, checksum, local/replica retention; relay-pull media mirrored to both trees without symlinks or partials")
+        print("PASS: five live WAL snapshots including Atuin, integrity, zstd, checksum, local/replica retention; retired relay-pull archives untouched")
     finally:
         stop.set()
         for thread in threads:
@@ -288,24 +270,19 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
         assert all(path.read_bytes() == data for path, data in retired.items())
     run("factory-backup.sh", gpu, "--prune-replica")
     assert all(path.read_bytes() == data for path, data in retired.items())
+    assert all(path.read_bytes() == data for path, data in retired_relay.items())
     print("PASS: empty-origin console succeeds without SSH/push/prune; retired archives preserved")
 
     assert not list(root.glob("*.db-wal")) and not list(root.glob("*.db-shm"))
     live_files = {path: hashlib.sha256(path.read_bytes()).digest() for path in root.glob("*.db*")}
     for env in environments.values():
         output = run("restore-check.sh", env, "all")
-        assert output.count("integrity_check=ok") == 6, output
-        assert output.count('odd"table: 3 rows') == 6, output
-        assert "media mirror: 1 files match" in output, output
+        assert output.count("integrity_check=ok") == 5, output
+        assert output.count('odd"table: 3 rows') == 5, output
+        assert "relay-pull" not in output, output
     assert all(hashlib.sha256(path.read_bytes()).digest() == digest for path, digest in live_files.items())
-    mirrored = root / "local" / "factory-gpu" / "relay-pull" / "media" / "telegram/1/AgAD.jpg"
-    mirrored.write_bytes(b"jpeg byteZ")
-    gpu_env = environments["factory-gpu"]
-    assert "media file differs" in run("restore-check.sh", gpu_env, "local", success=False)
-    mirrored.unlink()
-    assert "media file missing" in run("restore-check.sh", gpu_env, "local", success=False)
-    mirrored.write_bytes(b"jpeg bytes")
-    print("PASS: restore-check reports every table, verifies the relay-pull media mirror, and never changes live databases")
+    assert all(path.read_bytes() == data for path, data in retired_relay.items())
+    print("PASS: restore-check reports every table, ignores retired relay-pull archives, and never changes live databases")
 
     # Before activation, Atuin has neither a live DB nor an archive tree.
     with tempfile.TemporaryDirectory(prefix="backup-before-atuin-") as missing_temp:
@@ -314,7 +291,7 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
                        LOCAL_ROOT=str(missing / "local"),
                        PEER_REPLICA_ROOT=str(missing / "replica"),
                        STATUS_FILE=str(missing / "status.json"))
-        names = ("meter", "requests", "pricing", "ups-control", "relay-pull")
+        names = ("meter", "requests", "pricing", "ups-control")
         for tree in (missing / "local" / "factory-gpu", missing / "replica" / "factory-gpu"):
             for name in names:
                 seed(tree / name)
@@ -333,16 +310,16 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
             assert not (tree / "atuin").exists()
             for name in names:
                 assert len(list((tree / name).glob("*.db.zst"))) == len(expected_days)
-        assert run("restore-check.sh", pending, "local").count("integrity_check=ok") == 5
-        assert run("restore-check.sh", receiver, "replica").count("integrity_check=ok") == 5
+        assert run("restore-check.sh", pending, "local").count("integrity_check=ok") == 4
+        assert run("restore-check.sh", receiver, "replica").count("integrity_check=ok") == 4
         corrupt = missing / "corrupt-atuin.db"
         corrupt.write_text("not sqlite")
         run("factory-backup.sh", dict(pending, ATUIN_DB=str(corrupt)), success=False)
         # Activation is picked up on the next backup without changing config.
         pending["ATUIN_DB"] = gpu["ATUIN_DB"]
         run("factory-backup.sh", pending)
-        assert run("restore-check.sh", pending, "local").count("integrity_check=ok") == 6
-        assert run("restore-check.sh", receiver, "replica").count("integrity_check=ok") == 6
+        assert run("restore-check.sh", pending, "local").count("integrity_check=ok") == 5
+        assert run("restore-check.sh", receiver, "replica").count("integrity_check=ok") == 5
     print("PASS: absent Atuin is logged and skipped; other backups and both retention paths continue; activation resumes automatically")
 
     env = environments["factory-gpu"]
@@ -373,7 +350,7 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
     assert "ERROR: Peer push to factory-console failed" in output, output
     assert all(path.exists() for path in replica_files)
     status = json.loads(Path(env["STATUS_FILE"]).read_text())
-    for name in ("meter", "requests", "pricing", "ups-control", "atuin", "relay-pull"):
+    for name in ("meter", "requests", "pricing", "ups-control", "atuin"):
         copies = sorted((trees[0] / name).glob("*.db.zst"))
         assert len(copies) == len(expected_days), copies
         assert copies[-1].name.startswith(today.strftime("%Y%m%d")), copies[-1]
@@ -410,11 +387,11 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
         assert not (alone / "peer-contact").exists()
         assert not any((alone / name).exists() for name in ("home", "replica", "peer-replica"))
         status = json.loads((alone / "status.json").read_text())
-        assert set(status) == {"meter", "requests", "pricing", "ups-control", "atuin", "relay-pull"}
+        assert set(status) == {"meter", "requests", "pricing", "ups-control", "atuin"}
         assert all(value["error"] is None and value["integrity"] == "ok" for value in status.values())
-        assert run("restore-check.sh", solo, "local").count("integrity_check=ok") == 6
+        assert run("restore-check.sh", solo, "local").count("integrity_check=ok") == 5
         output = run("restore-check.sh", solo, "all")
-        assert output.count("integrity_check=ok") == 6 and "Peer replication disabled" in output
+        assert output.count("integrity_check=ok") == 5 and "Peer replication disabled" in output
         assert not (alone / "peer-contact").exists()
     print("PASS: default no-peer run makes verified, retained local snapshots with no ssh/runuser, replica or known_hosts; restore-check passes")
 
@@ -757,7 +734,7 @@ chmod 0755 "$python"
         (fixture / "etc/systemd/system").mkdir(parents=True)
         databases = ("srv/factory/meter/meter.db", "var/lib/factory-api/requests.db",
                      "var/lib/factory-api/pricing.db", "var/lib/factory-ups-control/audit.db",
-                     "var/lib/atuin/atuin.db", "var/lib/factory-relay-pull/relay-pull.db")
+                     "var/lib/atuin/atuin.db")
         for path in databases:
             if scenario == "missing-atuin" and path == "var/lib/atuin/atuin.db":
                 continue
@@ -771,6 +748,7 @@ chmod 0755 "$python"
                 db.execute("CREATE TABLE sample(value INTEGER)")
                 db.commit()
             name = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S.000000000Z.db.zst")
+            # The retired relay-pull archive stays on disk; nothing checks or needs its DB.
             for db in ("meter", "requests", "pricing", "ups-control", "atuin", "relay-pull"):
                 directory = fixture / "var/backups/factory-db/factory-gpu" / db
                 directory.mkdir(parents=True)
@@ -966,7 +944,7 @@ chmod 0755 "$python"
         fixture, artifact, env = make_fixture(Path(install_temp), "full", runtime=False, snapshots=True)
         output = install(dict(env, FAKE_SERVICE_ACTIVE="failed"), "")
         assert "Immediate backup and local restore-check passed; factory-backup.timer is enabled and started." in output, output
-        assert output.count("integrity_check=ok") == 6
+        assert output.count("integrity_check=ok") == 5
         assert (fixture / "runtime.log").read_text() == "install\n"
         writes = [call for call in systemctl_calls(fixture)
                   if call.split()[0] not in ("show", "is-enabled", "is-active", "list-timers")]

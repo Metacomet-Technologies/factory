@@ -37,7 +37,9 @@ def plan(component):
         units = ["factory-backup.service", "factory-backup.timer"]
         for name in ("factory-backup.sh", "restore-check.sh", "backup-state.py", "offsite.py"):
             files[f"usr/local/lib/factory-backup/{name}"] = (REPO / "deploy/backup" / name).read_bytes()
-        # nodes.conf and its installed symlink remain host-owned configuration.
+        # nodes.conf is shipped config; host overrides live in r2.conf, which is
+        # never touched. Its installed symlink in usr/local/lib stays as is.
+        files["etc/factory-backup/nodes.conf"] = (REPO / "deploy/backup/nodes.conf").read_bytes()
         files["etc/systemd/system/factory-backup.service"] = (REPO / "deploy/backup/factory-backup.service").read_bytes()
         old = installed("etc/systemd/system/factory-backup.service").read_text()
         if "tailscaled.service" in old:

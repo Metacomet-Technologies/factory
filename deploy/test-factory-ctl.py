@@ -25,7 +25,7 @@ class CtlTest(unittest.TestCase):
                               env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FACTORY_USER": "devon"}, timeout=5)
 
     def test_logs_deploy_and_status_use_manifest_and_bounded_noninteractive_ssh(self):
-        for args, expected in ((["logs", "relay-pull"], ["journalctl", "--no-pager", "-u", "factory-relay-pull.service", "-n", "100"]),
+        for args, expected in ((["logs", "ups-control"], ["journalctl", "--no-pager", "-u", "factory-ups-control.service", "-n", "100"]),
                                (["deploy", "--now", "ups-control"], ["sudo", "-n", "/usr/local/sbin/factory-deploy", "--now", "ups-control"])):
             result = self.run_ctl(*args)
             self.assertEqual(result.returncode, 0, result.stderr)

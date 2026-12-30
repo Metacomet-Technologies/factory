@@ -47,7 +47,7 @@ decision, not a gap.
 Run this single line **on factory-gpu as Devon**, including from Blink after
 `ssh gpu`. It refuses a dirty checkout, fast-forwards main, installs the admin
 rule and self-updating deploy launcher, and restarts the 30-second timer. It
-does not bootstrap relay credentials or other components. Existing systemd
+does not bootstrap component credentials. Existing systemd
 drop-ins must be reviewed first if the timer installer refuses them.
 
 ```sh copy Copy GPU Bootstrap

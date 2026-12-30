@@ -41,10 +41,11 @@ class UpdateTest(unittest.TestCase):
         self.write("etc/systemd/system/factory-backup.timer", "[Timer]\nOnCalendar=*-*-* 03:19:00\n")
         for name in ("factory-backup.sh", "restore-check.sh", "backup-state.py", "offsite.py"):
             self.write(f"usr/local/lib/factory-backup/{name}", f"old {name}")
-        self.write("etc/factory-backup/nodes.conf", "custom host configuration\n")
+        self.write("etc/factory-backup/nodes.conf", "old nodes.conf\n")
+        self.write("etc/factory-backup/r2.conf", "R2_ENABLED=1\n")
         self.write("var/lib/factory-backup/private.db", "database must survive\n")
 
-    def test_backup_updates_shipped_files_preserves_host_config_and_never_runs_backup(self):
+    def test_backup_updates_shipped_files_and_nodes_conf_preserves_r2_conf_and_never_runs_backup(self):
         self.bootstrap_backup()
         config.update("backup")
         root = config.ROOT
@@ -52,13 +53,17 @@ class UpdateTest(unittest.TestCase):
                          (config.REPO / "deploy/backup/factory-backup.sh").read_bytes())
         self.assertIn("03:19:00", (root / "etc/systemd/system/factory-backup.timer").read_text())
         self.assertIn("tailscaled.service", (root / "etc/systemd/system/factory-backup.service").read_text())
-        self.assertEqual((root / "etc/factory-backup/nodes.conf").read_text(), "custom host configuration\n")
+        # A retired DB must leave the installed list, or the nightly backup fails on it.
+        self.assertEqual((root / "etc/factory-backup/nodes.conf").read_bytes(),
+                         (config.REPO / "deploy/backup/nodes.conf").read_bytes())
+        self.assertEqual((root / "etc/factory-backup/r2.conf").read_text(), "R2_ENABLED=1\n")
         self.assertEqual((root / "var/lib/factory-backup/private.db").read_text(), "database must survive\n")
         self.assertFalse(any(c[:3] in (("systemctl", "start", "factory-backup.service"),
                                        ("systemctl", "restart", "factory-backup.service")) for c in self.calls))
         snapshot = next((root / "var/backups/factory-config").iterdir())
         config.restore(snapshot)
         self.assertEqual((root / "usr/local/lib/factory-backup/factory-backup.sh").read_text(), "old factory-backup.sh")
+        self.assertEqual((root / "etc/factory-backup/nodes.conf").read_text(), "old nodes.conf\n")
 
     def test_probe_failure_restores_all_files_and_timer(self):
         self.bootstrap_backup()

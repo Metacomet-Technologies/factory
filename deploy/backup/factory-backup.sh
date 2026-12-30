@@ -64,22 +64,6 @@ if [[ ${1:-} == --snapshot ]]; then
         chmod 0750 "$LOCAL_ROOT" "$LOCAL_ROOT/$BACKUP_HOST" "$directory"
         chgrp "$BACKUP_USER" "$LOCAL_ROOT" "$LOCAL_ROOT/$BACKUP_HOST" "$directory"
     fi
-    for entry in "${MEDIA_DIRS[@]}"; do
-        [[ ${entry%%:*} == "$name" ]] || continue
-        media=${entry#*:}
-        if [[ ! -d "$media" ]]; then
-            printf 'No media directory yet for %s: %s\n' "$name" "$media"
-            continue
-        fi
-        # The owner writes each file before its database records it, so this
-        # mirror, taken after the snapshot, holds every file the snapshot names.
-        # Never --delete; symlinks and in-progress *.partial files are skipped.
-        mkdir -p "$directory/media"
-        rsync -rt --chmod=D0750,F0640 --exclude='*.partial' "$media/" "$directory/media/"
-        if [[ ${BACKUP_TRANSPORT:-ssh} == ssh ]]; then
-            chgrp -R "$BACKUP_USER" "$directory/media"
-        fi
-    done
     exit 0
 fi
 
@@ -110,7 +94,7 @@ fi
 peer=0
 [[ ${PEER_PUSH_ENABLED:-0} != 1 ]] || peer=1
 required=(sqlite3 zstd sha256sum python3 flock)
-if (( peer || ${#MEDIA_DIRS[@]} )); then required+=(rsync); fi
+if (( peer )); then required+=(rsync); fi
 for command in "${required[@]}"; do
     command -v "$command" >/dev/null
 done

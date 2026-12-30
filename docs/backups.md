@@ -15,26 +15,22 @@ sidecar. Failed snapshots never become successful status entries. The databases 
 - factory-gpu: `meter`, `/srv/factory/meter/meter.db`; `requests`,
   `/var/lib/factory-api/requests.db`; `pricing`,
   `/var/lib/factory-api/pricing.db`; `ups-control`,
-  `/var/lib/factory-ups-control/audit.db`; `atuin`,
-  `/var/lib/atuin/atuin.db`; and `relay-pull`,
-  `/var/lib/factory-relay-pull/relay-pull.db`. Follow the [Atuin handoff](agent-host-handoff.md)
+  `/var/lib/factory-ups-control/audit.db`; and `atuin`,
+  `/var/lib/atuin/atuin.db`. Follow the [Atuin handoff](agent-host-handoff.md)
   before updating backup configuration. The Atuin DB must exist first.
-  [Install relay-pull](relay-pull.md) before reinstalling this backup
-  configuration: the installer refuses a missing relay-pull DB.
+  relay-pull was retired on Dec 30, 2026 and is no longer backed up. Its old
+  archive tree, `<host>/relay-pull/` with its `media/` mirror, stays on disk
+  and in R2 until its normal expiry: no run snapshots, prunes or
+  restore-checks it.
 - factory-console: no originating DBs. It is a receiver only, and holds GPU
   replicas only while GPU sets `PEER_PUSH_ENABLED=1`. Its retained API DBs and
   old snapshots are rollback data, never pushed/pruned by the receiver-only
   timer. Its local status becomes `{}`.
 
 Snapshots are `/var/backups/factory-db/<host>/<db>/<UTC-timestamp>.db.zst` with
-adjacent `.sha256` files. relay-pull's media directory,
-`/var/lib/factory-relay-pull/media`, is mirrored after its DB snapshot into
-`<host>/relay-pull/media/` (`MEDIA_DIRS` in `nodes.conf`) with `rsync -rt` and
-**no `--delete`**, skipping symlinks and in-progress `*.partial` downloads. The
-daemon writes each file before its DB records it, so the mirror holds every
-file the snapshot names. Retention prunes only `.db.zst` copies; R2 does not
-upload media, and the optional peer push copies the whole tree. Local snapshots
-are root-owned and read-only to the `factory-backup` group.
+adjacent `.sha256` files. Retention prunes only `.db.zst` copies of the
+configured DBs, and the optional peer push copies the whole tree. Local
+snapshots are root-owned and read-only to the `factory-backup` group.
 
 ## One run, in order
 
@@ -60,7 +56,9 @@ are root-owned and read-only to the `factory-backup` group.
 Settings live in the root-owned `/etc/factory-backup/nodes.conf`. Operator
 overrides go in `/etc/factory-backup/r2.conf` (for example
 `PEER_PUSH_ENABLED=1` or `R2_ENABLED=0`); the installer never writes it and
-configuration rollback never touches it.
+configuration rollback never touches it. Autodeploy's `backup` update
+installs the repo's `nodes.conf` with the scripts, so a DB list change reaches
+factory-gpu without rerunning the installer; it never touches `r2.conf`.
 
 The oneshot service runs as root at 03:15 on factory-gpu (03:45 on
 factory-console), in each host's local timezone, with `RandomizedDelaySec=10m`
@@ -101,7 +99,7 @@ journalctl -u factory-backup.service
 
 Do not run the installer during development. No application service is stopped
 or restarted by installation or backups. factory-gpu needs systemd, SQLite CLI,
-zstd, rsync (for the relay-pull media mirror), Python 3.11+ with `venv`, and
+zstd, rsync, Python 3.11+ with `venv`, and
 standard Ubuntu coreutils/util-linux/account tools. It does not need ssh,
 tailscale, known_hosts, a replica directory or anything on factory-console:
 
@@ -192,9 +190,7 @@ these paths, the known_hosts file or the SSH checks are created or required.
 `restore-check.sh [local|replica|all]` (default `all`) verifies the checksum of
 the newest copy of every selected DB, decompresses only into a temporary
 directory, checks integrity, and prints row counts for every table (including
-quoted table names). When a copy has a `media` table (relay-pull), every recorded
-file must be in the adjacent `media/` mirror with its recorded size and SHA-256.
-Missing/corrupt copies fail; it **never replaces live DBs**.
+quoted table names). Missing/corrupt copies fail; it **never replaces live DBs**.
 Use `local` on factory-gpu; `replica` and `all` check received copies only when the peer push is enabled.
 
 Manual restoration is an explicit administrator action. Choose a verified copy

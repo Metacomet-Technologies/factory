@@ -196,14 +196,13 @@ class AutodeployTest(unittest.TestCase):
         receipts = pathlib.Path(self.env["FACTORY_DEPLOY_RECEIPTS"])
         receipts.mkdir()
         # The new components use successful-deploy receipts, not invented HTTP APIs.
-        for c in ("relay-pull", "relay-dispatch", "ups-control", "backup", "alerts", "reboot", "devices"):
+        for c in ("ups-control", "backup", "alerts", "reboot", "devices"):
             (receipts / f"{c}.fingerprint").write_text("old")
         (self.fake / "missing-factory-reboot.timer").touch()
         self.push(ci="success", **{c: "new" for c in
-                  ("relay-pull", "relay-dispatch", "ups-control", "devices-agent", "backup", "alerts", "reboot",
-                   "devices")})
+                  ("ups-control", "devices-agent", "backup", "alerts", "reboot", "devices")})
         self.run_deployer()
-        self.assertEqual(self.deploys(), ["relay-pull ups-control backup alerts devices"])
+        self.assertEqual(self.deploys(), ["ups-control backup alerts devices"])
 
 
 if __name__ == "__main__":

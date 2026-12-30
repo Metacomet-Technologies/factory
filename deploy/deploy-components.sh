@@ -8,7 +8,6 @@ while IFS='|' read -r name host kind unit url _; do
     hosts[$name]=$host kinds[$name]=$kind units[$name]=$unit urls[$name]=$url
 done < deploy/components.conf
 for component in "$@"; do
-    [[ $component != relay-dispatch ]] || fail 'Devon installs relay-dispatch by hand; see docs/relay-dispatch.md.'
     [[ ${hosts[$component]:-} == factory-gpu ]] || fail "Unknown or console component (factory-deploy covers factory-gpu only; agent deploys console components on factory-console with sudo): $component"
     # Bootstrap credentials/accounts stay human. An update never enrolls a node.
     [[ $(systemctl show "${units[$component]}" -p LoadState --value) == loaded ]] || fail "$component needs Devon's one-time bootstrap first."
@@ -54,10 +53,6 @@ for component in "$@"; do
                 as_agent vp exec playwright install --only-shell chromium && as_agent vp build)
             installer=(bash deploy/install-kiosk.sh kiosk/dist)
             rollback=(bash deploy/install-kiosk.sh --rollback) ;;
-        relay-pull)
-            as_agent cargo build --release --locked -p factory-relay-pull
-            installer=(bash deploy/relay-pull/install-relay-pull.sh target/release/factory-relay-pull)
-            rollback=(bash deploy/relay-pull/rollback-relay-pull.sh) ;;
         ups-control)
             as_agent cargo build --release --locked -p factory-ups-control
             # Preserve the bootstrap's identity allowlist, never invent defaults.

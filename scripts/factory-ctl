@@ -42,7 +42,6 @@ case $action in
         (($#)) || usage
         [[ $host == factory-gpu ]] || { echo 'factory-ctl deploy covers factory-gpu only; agent has passwordless sudo on factory-console, so deploy there directly. No remote action taken.' >&2; exit 2; }
         for component in "$@"; do
-            [[ $component != relay-dispatch ]] || { echo 'Devon installs relay-dispatch by hand; see docs/relay-dispatch.md.' >&2; exit 2; }
             [[ $component == --now ]] || unit_for "$component" >/dev/null
         done
         remote sudo -n /usr/local/sbin/factory-deploy "$@" ;;

@@ -23,7 +23,7 @@ on_error() {
 }
 trap 'on_error $LINENO' ERR
 # Ignore development overrides during installation; r2.conf still applies.
-unset BACKUP_CONFIG BACKUP_HOST BACKUP_HOME LOCAL_ROOT STATUS_FILE PUBLISHED_STATUS REPLICA_ROOT PEER_REPLICA_ROOT METER_DB REQUESTS_DB PRICING_DB UPS_CONTROL_DB ATUIN_DB RELAY_PULL_DB RELAY_PULL_MEDIA BACKUP_TRANSPORT \
+unset BACKUP_CONFIG BACKUP_HOST BACKUP_HOME LOCAL_ROOT STATUS_FILE PUBLISHED_STATUS REPLICA_ROOT PEER_REPLICA_ROOT METER_DB REQUESTS_DB PRICING_DB UPS_CONTROL_DB ATUIN_DB BACKUP_TRANSPORT \
     R2_ENABLED R2_ENDPOINT R2_BUCKET R2_PYTHON R2_RECIPIENT_FILE PEER_PUSH_ENABLED
 # shellcheck source=deploy/backup/nodes.conf
 source "$here/nodes.conf"
@@ -43,7 +43,6 @@ done
 packages='sqlite3 zstd rsync python3 python3-venv'
 commands=(sqlite3 zstd sha256sum python3 flock runuser systemctl useradd usermod getent id install \
     realpath sed stat chmod chown ln dirname hostname bash date mktemp mv rm rmdir find sort tail chgrp cp mkdir touch)
-if (( ${#MEDIA_DIRS[@]} )); then commands+=(rsync); fi
 if (( r2 )); then commands+=(timeout cmp); fi
 if (( peer )); then commands+=(rsync ssh tailscale); packages+=' openssh-client'; fi
 for command in "${commands[@]}"; do
