@@ -95,7 +95,7 @@ while IFS='|' read -r component host _kind unit url _; do
         continue
     fi
     if [[ $host != factory-gpu ]]; then
-        echo "$component: $host is human-gated; no remote deployment"
+        echo "$component: $host is not auto-deployed from factory-gpu (agent deploys it on $host with sudo); no remote deployment"
         continue
     fi
     if [[ $(systemctl show "$unit" -p LoadState --value) != loaded ]]; then
