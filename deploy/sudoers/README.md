@@ -2,7 +2,10 @@
 
 Under Devon's permissions standard (approved 2026-12-29), `agent` has
 `agent ALL=(ALL) NOPASSWD: ALL` in `/etc/sudoers.d/factory-agent-admin` on
-**factory-gpu, factory-console and factory-mac**.
+**factory-gpu, factory-console and factory-mac**. On factory-kvm (PiKVM),
+agents work as `root` over Tailscale SSH, the documented exception. Its root
+filesystem is read-only: run `rw` before an edit and `ro` after. Devon
+(`dgarbs51`) remains the personal admin.
 
 On factory-gpu, `deploy/install-agent-sudo.sh` installs the rule. It snapshots
 the previous rule and groups, validates the candidate and global sudo
@@ -20,11 +23,24 @@ as a record of that old rule.
 Full sudo is an explicit trust decision, not permission for an agent to run
 arbitrary production operations without the task's authorization.
 Credential/bootstrap changes, DB migrations, tailnet ACL changes, reboots and
-destructive operations still need Devon's approval on every host.
+destructive operations still need Devon's approval on every host. Tailnet
+policy changes go only through a Devon-approved pull request in
+`Metacomet-Technologies/factory-access`.
 
 David (`david`) is dashboard-only. His host account is locked and his sudo rule
 removed on factory-gpu and factory-console. His tailnet access is limited to the
 factory dashboard over HTTPS on factory-gpu: no SSH, RDP, VNC or PiKVM.
+
+## factory-mac and factory-kvm
+
+OpenSSH password and keyboard-interactive authentication are disabled on both;
+Tailscale SSH is the way in. factory-mac limits SSH (22) and Screen Sharing
+(5900) to the tailnet with the macOS application firewall and a pf anchor
+loaded by `/Library/LaunchDaemons/tech.metacomet.factory-pf.plist`.
+
+FileVault is intentionally off on factory-mac. It is a CI runner, so it must
+auto-log in and come back unattended after a power loss. This is a deliberate
+decision, not a gap.
 
 ## One-time bootstrap
 

@@ -15,11 +15,11 @@ source ~/factory/client/factory.zsh
 The helpers load `factory.env` beside the zsh file, regardless of your current
 directory. That file contains shared host values, not passwords or personal
 usernames. SSH uses your Mac's `$USER` by default. If your node login differs,
-set `FACTORY_SSH_USER` in `~/.zshrc` (before or after the source line). For Dave,
-whose node account is `david`:
+set `FACTORY_SSH_USER` in `~/.zshrc` (before or after the source line). For
+Devon, whose node account is `dgarbs51`:
 
 ```zsh
-export FACTORY_SSH_USER=david
+export FACTORY_SSH_USER=dgarbs51
 ```
 
 You need node SSH access and access to the factory Tailscale network. Install
