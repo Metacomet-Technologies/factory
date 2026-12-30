@@ -286,6 +286,17 @@ impl Reader {
             .map_err(|(code, field, message)| bad(code, &field, message))
     }
 
+    /// The optional `macos` block; `macos::validate` holds its rules.
+    fn macos(&self, root: &Map<String, Value>) -> Result<Option<crate::macos::MacOs>, Rejection> {
+        let Some(value) = root.get("macos").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        object(value, "macos")?;
+        crate::macos::validate(value, self.sample_at)
+            .map(Some)
+            .map_err(|(code, field, message)| bad(code, &field, message))
+    }
+
     fn not_newer(&self, at: i64, path: &str) -> Result<i64, Rejection> {
         if at > self.sample_at {
             let name = join(path, "observed_at_ms");
@@ -949,6 +960,7 @@ fn parse_value(root: &Value, path_id: &str, received_at_ms: i64) -> Result<Sampl
             reasons: vec![],
         },
         platform: reader.platform(root)?,
+        macos: reader.macos(root)?,
     };
     Ok(Sample {
         device_id,
@@ -1049,6 +1061,9 @@ pub struct DeviceSampleV1 {
     /// Console platform health (docs/devices-ingest.md, "Platform block"). Optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<crate::platform::Platform>,
+    /// macOS health from the macOS agent (docs/devices-ingest.md, "macOS block"). Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos: Option<crate::macos::MacOs>,
     pub maintenance: SampleMaintenance,
     pub collector: CollectorHealth,
 }
@@ -1202,6 +1217,8 @@ pub struct Registry {
     rate: std::sync::Mutex<HashMap<String, (f64, i64)>>,
     /// Platform chart history per device, 24 h in memory.
     platform: std::sync::Mutex<BTreeMap<String, crate::platform::History>>,
+    /// macOS chart history per device, 24 h in memory.
+    macos: std::sync::Mutex<BTreeMap<String, crate::macos::History>>,
     /// Last successful dashboard fetch per tailnet address (crate::platform::DashboardRefresh).
     dashboards: std::sync::Mutex<HashMap<std::net::IpAddr, i64>>,
     started_ms: i64,
@@ -1215,6 +1232,7 @@ impl Registry {
             devices: Default::default(),
             rate: Default::default(),
             platform: Default::default(),
+            macos: Default::default(),
             dashboards: Default::default(),
             started_ms: crate::now_ms(),
         }
@@ -1280,6 +1298,7 @@ impl Registry {
         }
     }
 
+    /// Chart history for the optional `platform` and `macos` blocks.
     fn record_platform(&self, host: &HostSnapshot) {
         if host.platform.is_some() {
             self.platform
@@ -1289,6 +1308,27 @@ impl Registry {
                 .or_default()
                 .record(host);
         }
+        if host.macos.is_some() {
+            self.macos
+                .lock()
+                .expect("macos history lock")
+                .entry(host.device_id.clone())
+                .or_default()
+                .record(host);
+        }
+    }
+
+    /// macOS chart points since `since` and the oldest one held.
+    pub fn macos_history(
+        &self,
+        device_id: &str,
+        since: i64,
+        range_ms: i64,
+    ) -> (Vec<crate::macos::MacPoint>, Option<i64>) {
+        let held = self.macos.lock().expect("macos history lock");
+        held.get(device_id)
+            .map(|h| (h.points(since, range_ms), h.since_ms()))
+            .unwrap_or_default()
     }
 
     /// Platform chart points since `since` and the oldest one held.

@@ -1197,3 +1197,84 @@ async fn platform_charts_live_and_backfilled_samples_and_attributes_dashboard_fe
     );
     api.server.abort();
 }
+
+const MACOS: &str = include_str!("fixtures/devices-ingest/macos.json");
+const MAC: &str = "fdv1_m4cMiniSyntheticToken0000000000000000000000";
+
+/// factory-mac: the complete fixture as that device, with the macOS block.
+fn mac_sample(session: &str, seq: i64, observed: i64, free_percent: f64) -> Value {
+    let mut body = sample(COMPLETE, session, seq, observed);
+    body["device_id"] = "factory-mac".into();
+    let mut block = sample(MACOS, session, seq, observed);
+    let fields = block.as_object_mut().unwrap();
+    fields.remove("session_id");
+    fields.remove("seq");
+    block["data_volume"]["free_percent"] = free_percent.into();
+    body["macos"] = block;
+    body
+}
+
+#[tokio::test]
+async fn macos_block_goes_live_and_backfill_only_reaches_the_charts() {
+    let (dir, tokens) = setup();
+    enroll(&tokens, &[("factory-mac", MAC)]);
+    let api = serve(state(dir.path(), &tokens).await).await;
+    let now = now_ms();
+
+    let (status, value) = api
+        .post(
+            "factory-mac",
+            Some(MAC),
+            &mac_sample(SESSION_B, 10, now - 2_000, 41.2),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["current_updated"], true, "{value}");
+    let (_, view) = api.get("/v1/devices/factory-mac").await;
+    assert_eq!(view["device"]["macos"]["data_volume"]["free_percent"], 41.2);
+    assert_eq!(
+        view["device"]["macos"]["ssd"][0]["smart_status"],
+        "Verified"
+    );
+    assert!(view["device"]["platform"].is_null());
+
+    // Older, nearly full backlog charts but never reaches the view the alerts read.
+    let response = api
+        .client
+        .post(format!("{}/v1/devices/factory-mac/samples/batch", api.url))
+        .header("content-type", "application/json")
+        .bearer_auth(MAC)
+        .body(
+            json!({ "samples": [
+                mac_sample(SESSION_A, 1, now - 60_000, 3.0),
+                mac_sample(SESSION_A, 2, now - 45_000, 4.0),
+            ]})
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (_, after) = api.get("/v1/devices/factory-mac").await;
+    assert_eq!(after["device"]["macos"], view["device"]["macos"]);
+    let (_, history) = api.get("/v1/devices/factory-mac/history?range=1h").await;
+    let free: Vec<_> = history["macos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["data_free_percent"].clone())
+        .collect();
+    assert_eq!(free, [json!(3.0), json!(4.0), json!(41.2)]);
+    assert_eq!(history["macos"][2]["thermal_level"], 0);
+    assert_eq!(history["macos"][2]["runner_online"], true);
+    assert!(history["platform"].as_array().unwrap().is_empty());
+
+    // A block the agent would have changed is refused at the sub-block.
+    let mut bad = mac_sample(SESSION_B, 11, now - 1_000, 41.2);
+    bad["macos"]["ssd"][0]["smart_status"] = Value::Null;
+    let (status, value) = api.post("factory-mac", Some(MAC), &bad).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "invalid_metric");
+    assert_eq!(value["error"]["field"], "macos.ssd[0]");
+    api.server.abort();
+}

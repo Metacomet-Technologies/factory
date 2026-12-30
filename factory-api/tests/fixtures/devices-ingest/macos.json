@@ -1,0 +1,109 @@
+{
+  "observed_at_ms": 1798620000000,
+  "os_version": "27.3.1",
+  "os_build": "26C91",
+  "model": "Mac16,10",
+  "data_volume": {
+    "availability": "available",
+    "observed_at_ms": 1798620000000,
+    "mountpoint": "/System/Volumes/Data",
+    "size_bytes": 245107195904,
+    "free_bytes": 100984164352,
+    "free_percent": 41.2,
+    "detail": null
+  },
+  "memory_pressure": {
+    "availability": "available",
+    "observed_at_ms": 1798620000000,
+    "level": "normal",
+    "free_percent": 71.0,
+    "detail": null
+  },
+  "thermal": {
+    "availability": "available",
+    "observed_at_ms": 1798619990000,
+    "level": "nominal",
+    "detail": null
+  },
+  "fans": {
+    "availability": "unsupported",
+    "observed_at_ms": 1798620000000,
+    "fans": [],
+    "detail": "powermetrics on macOS 27 has no fan or SMC sampler; reading fans needs a new tool"
+  },
+  "ssd": [
+    {
+      "device": "disk0",
+      "model": "APPLE SSD AP0256Z",
+      "availability": "available",
+      "observed_at_ms": 1798619700000,
+      "smart_status": "Verified",
+      "healthy": true,
+      "detail": null
+    }
+  ],
+  "launchd": {
+    "availability": "available",
+    "observed_at_ms": 1798619940000,
+    "failed_count": 1,
+    "failed": [
+      {
+        "label": "com.apple.peakpowermanagerd",
+        "domain": "system",
+        "last_exit": 1
+      }
+    ],
+    "detail": null
+  },
+  "crashes": {
+    "availability": "available",
+    "observed_at_ms": 1798619940000,
+    "last_24h": 2,
+    "recent": [
+      {
+        "process": "xcodebuild",
+        "at_ms": 1798612000000
+      },
+      {
+        "process": "Simulator",
+        "at_ms": 1798601000000
+      }
+    ],
+    "detail": null
+  },
+  "updates": {
+    "availability": "available",
+    "observed_at_ms": 1798618200000,
+    "pending": 0,
+    "restart_required": false,
+    "titles": [],
+    "detail": null
+  },
+  "time_machine": {
+    "availability": "unsupported",
+    "observed_at_ms": 1798619700000,
+    "running": null,
+    "last_backup_ms": null,
+    "detail": "no Time Machine destination is configured"
+  },
+  "runner": {
+    "availability": "available",
+    "observed_at_ms": 1798619940000,
+    "label": "actions.runner.Metacomet-Technologies-ranger-stations.mac-mini",
+    "online": true,
+    "busy": false,
+    "detail": null
+  },
+  "derived_data": {
+    "availability": "available",
+    "observed_at_ms": 1798619700000,
+    "bytes": 18253611008,
+    "detail": null
+  },
+  "simulators": {
+    "availability": "available",
+    "observed_at_ms": 1798619700000,
+    "count": 6,
+    "detail": null
+  }
+}

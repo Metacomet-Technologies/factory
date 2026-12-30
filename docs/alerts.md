@@ -98,6 +98,7 @@ test in `#factory-alerts`. Payload tests do not prove Slack's rendered layout.
 | `devices:fs:<id>:filling` | 3 consecutive slow samples project the filesystem full within 24 h from a sustained 2 h growth trend while under 25 % is free; clears after 3 samples projecting 48 h or more, or without a sustained trend | warning | factory-gpu filesystem capacity (5 min slow sample) |
 | `devices:factory-kvm:kvmd:temperature` | kvmd's `hw.health.temp.cpu` is 80 °C or more in 3 consecutive fresh samples (1 min apart); clears after 3 consecutive samples below 75 °C, so readings from 75 to 80 °C hold it open | warning | factory-kvm kvmd over SSH (`kvm.json`, 1 min) |
 | `devices:factory-kvm:kvmd:throttling` | kvmd reports `undervoltage`, `freq_capped` or `throttled` with `now: true` in 3 consecutive fresh samples; clears after 3 consecutive samples with every `now` flag false | warning | factory-kvm kvmd over SSH (`kvm.json`, 1 min) |
+| `devices:factory-mac:disk:low_free` | factory-mac's data volume (`/System/Volumes/Data`) is under 10 % free in every live sample for 10 min; clears after 10 min at 15 % or more | warning | factory-mac agent `macos.data_volume` (15 s) |
 | `meter:sync` | no successful meter sync for 5 min (10 cycles) | warning | factory-api meter sync |
 | `pricing:<family>:<model>` | `pricing.changed`: a new reference model is pending | info | pricing DB |
 | `backup:status` | status is unavailable/unreadable, a backup or off-site push failed, a pending marker is stuck for 2 h, local success is older than 26 h, or the off-site recovery point is older than 26 h | warning | `/var/lib/factory-backup-status/status.json` |
@@ -252,6 +253,31 @@ The battery baseline, the T2 pieces seen present, and the OOM count and boot
 live in the alert state file (`platform` per device), so a factory-api restart
 neither re-alerts old kills nor forgets the baseline. Dashboard fetches are kept
 in memory: after a restart the 5 min starts again from the restart.
+
+### factory-mac alert
+
+factory-mac (the Mac mini CI host) is a satellite. `devices:factory-mac:disk:low_free`
+is its only alert; its being off is only the fleet's `node:factory-mac` notice.
+It reads `macos.data_volume.free_percent` from the newest live sample
+([devices-ingest.md](devices-ingest.md#macos-block)), free space in the APFS
+container the data volume shares.
+
+| Opens when | Clears when |
+| --- | --- |
+| under 10 % free in every live sample for 10 min | 15 % or more free for 10 min |
+
+Readings from 10 % to 15 % hold the alert as it is, so a volume hovering at
+10 % opens once and posts one recovery. Batch-backfilled samples never reach
+it. While factory-mac is offline, its sample is stale (45 s), or the data
+volume is not `available`, an open alert holds and nothing opens or clears; a
+gap restarts a pending timer. CPU, memory and thermal pressure, filesystems,
+clock skew, failed launchd jobs, crashes, updates, SSD, Time Machine, the
+runner, DerivedData and simulators are chart only: the phase 1 device keys
+(telemetry, CPU, memory, filesystem space) never fire for factory-mac. The
+Slack title is "factory-mac low on disk space", and the link opens
+`/devices/factory-mac`. The agent's offline cache cleanup uses the same 10 %
+([devices-ingest.md](devices-ingest.md#offline-cache-cleanup)) and notifies
+nobody.
 
 ### Unclean shutdown notice (MET-217)
 

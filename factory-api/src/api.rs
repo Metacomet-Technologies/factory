@@ -516,6 +516,7 @@ async fn history_for(state: &AppState, device_id: &str, request: Request<Body>) 
     };
     let (platform, platform_since_ms) =
         state.remote.platform_history(device_id, since, now - since);
+    let (macos, macos_since_ms) = state.remote.macos_history(device_id, since, now - since);
     match points {
         Ok(points) => Json(DeviceHistory {
             device_id: device_id.into(),
@@ -528,6 +529,8 @@ async fn history_for(state: &AppState, device_id: &str, request: Request<Body>) 
             kvm_since_ms,
             platform,
             platform_since_ms,
+            macos,
+            macos_since_ms,
         })
         .into_response(),
         Err(failure) => error(

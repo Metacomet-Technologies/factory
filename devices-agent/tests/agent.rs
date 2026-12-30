@@ -1,5 +1,8 @@
 //! Agent tests with fixture roots and a fake factory-api. No host probes, no
-//! privileged actions, no network beyond loopback.
+//! privileged actions, no network beyond loopback. These drive the Linux collector
+//! (fixture `/proc` and `/sys`) as factory-console; the macOS collector's tests are in
+//! `src/macos/tests.rs`.
+#![cfg(not(target_os = "macos"))]
 use axum::{
     Router,
     extract::State,
@@ -98,6 +101,7 @@ fn collector(root: &Path, session: &str) -> Collector {
             clock: synced,
             probe_timeout: Duration::from_millis(500),
             units: no_failed_units,
+            mac: None,
         },
         session.into(),
     )
@@ -676,6 +680,7 @@ fn clock_failure_is_an_error_not_unsynchronized() {
                 clock,
                 probe_timeout: Duration::from_millis(500),
                 units: no_failed_units,
+                mac: None,
             },
             "s".into(),
         );
@@ -2187,6 +2192,7 @@ fn console_platform_block_reads_the_t2_laptop_and_reaches_the_server() {
             clock: synced,
             probe_timeout: Duration::from_millis(500),
             units: one_failed_unit,
+            mac: None,
         },
         new_session_id().unwrap(),
     );
@@ -2298,6 +2304,7 @@ fn platform_block_on_a_bare_host_is_unsupported_not_healthy() {
             clock: synced,
             probe_timeout: Duration::from_millis(500),
             units: broken_units,
+            mac: None,
         },
         new_session_id().unwrap(),
     );

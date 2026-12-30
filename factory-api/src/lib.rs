@@ -11,6 +11,7 @@ pub mod gpu;
 pub mod host;
 mod kiosk;
 pub mod kvm;
+pub mod macos;
 pub mod network;
 pub mod network_diagnosis;
 pub mod network_history;

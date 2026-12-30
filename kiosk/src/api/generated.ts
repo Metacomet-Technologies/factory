@@ -588,6 +588,26 @@ export interface components {
       temperature: components["schemas"]["Metric"];
       utilization: components["schemas"]["Metric"];
     };
+    CrashReport: {
+      /** Format: int64 */
+      at_ms: number;
+      /** @description Process name from the report file name. */
+      process: string;
+    };
+    /** @description `.ips` and `.crash` reports in the system and CI user's DiagnosticReports. */
+    CrashReports: {
+      availability: components["schemas"]["Availability"];
+      detail?: string | null;
+      /**
+       * Format: int64
+       * @description Reports written in the last 24 h.
+       */
+      last_24h?: number | null;
+      /** Format: int64 */
+      observed_at_ms: number;
+      /** @description The newest, at most 8. */
+      recent: components["schemas"]["CrashReport"][];
+    };
     /**
      * @description factory-api's own record of the dashboard a device shows: when its browser last
      *     fetched dashboard data (any successful `GET /v1/…` or `/version.json` from one of
@@ -605,6 +625,36 @@ export interface components {
        */
       tracking_since_ms: number;
     };
+    /**
+     * @description The writable data volume (`/System/Volumes/Data`). APFS volumes share their
+     *     container, so `size_bytes` is the container and `free_bytes` what any volume in it
+     *     can still use.
+     */
+    DataVolume: {
+      availability: components["schemas"]["Availability"];
+      detail?: string | null;
+      /** Format: int64 */
+      free_bytes?: number | null;
+      /**
+       * Format: double
+       * @description `free_bytes / size_bytes`, 0 to 100.
+       */
+      free_percent?: number | null;
+      mountpoint?: string | null;
+      /** Format: int64 */
+      observed_at_ms: number;
+      /** Format: int64 */
+      size_bytes?: number | null;
+    };
+    /** @description Size of the CI user's `~/Library/Developer/Xcode/DerivedData`. */
+    DerivedData: {
+      availability: components["schemas"]["Availability"];
+      /** Format: int64 */
+      bytes?: number | null;
+      detail?: string | null;
+      /** Format: int64 */
+      observed_at_ms: number;
+    };
     DeviceHistory: {
       device_id: string;
       /** Format: int64 */
@@ -620,6 +670,19 @@ export interface components {
        * @description Oldest kvmd sample still held.
        */
       kvm_since_ms?: number | null;
+      /**
+       * @description factory-mac's macOS health (data volume free space, memory and thermal pressure,
+       *     failed launchd jobs, crash reports, updates, Time Machine, runner, DerivedData,
+       *     simulators), live and backfilled samples, in memory only like `platform`: at most
+       *     24 h, empty after a restart. Ranges past 1 h are bucketed to about 360 points.
+       *     Empty for devices that send no macos block.
+       */
+      macos?: components["schemas"]["MacPoint"][];
+      /**
+       * Format: int64
+       * @description Oldest macOS sample still held.
+       */
+      macos_since_ms?: number | null;
       /**
        * @description factory-gpu host monitoring (pressure, journal error rate, Ollama latency, runner
        *     state), kept in memory only: at most the last 24 h and empty after a factory-api
@@ -702,6 +765,7 @@ export interface components {
       /** @description At most 32. */
       filesystems: components["schemas"]["Filesystem"][];
       identity: components["schemas"]["HostIdentity"];
+      macos?: components["schemas"]["MacOs"] | null;
       maintenance: components["schemas"]["SampleMaintenance"];
       memory: components["schemas"]["Ram"];
       network: components["schemas"]["Network"];
@@ -798,6 +862,15 @@ export interface components {
       rates?: components["schemas"]["Rates"] | null;
       selected?: components["schemas"]["Selection"] | null;
     };
+    /** @description Fan speeds in `rpm`. `unsupported` when macOS offers no reader without a new tool. */
+    Fans: {
+      availability: components["schemas"]["Availability"];
+      detail?: string | null;
+      /** @description At most 8. */
+      fans: components["schemas"]["NamedMetric"][];
+      /** Format: int64 */
+      observed_at_ms: number;
+    };
     Filesystem: {
       fill?: components["schemas"]["FilesystemFill"] | null;
       fstype: string;
@@ -840,6 +913,19 @@ export interface components {
       node: string;
       ok: boolean;
       service: string;
+    };
+    /** @description The GitHub Actions runner's launchd job (`actions.runner.*`). */
+    GithubRunner: {
+      /** @description `unsupported` when no runner is installed. */
+      availability: components["schemas"]["Availability"];
+      /** @description `Runner.Worker` is running: a job is executing. */
+      busy?: boolean | null;
+      detail?: string | null;
+      label?: string | null;
+      /** Format: int64 */
+      observed_at_ms: number;
+      /** @description `Runner.Listener` is running: connected to GitHub as far as this host knows. */
+      online?: boolean | null;
     };
     Gpu: {
       current?: components["schemas"]["GpuCurrent"] | null;
@@ -1058,6 +1144,7 @@ export interface components {
       gpus: components["schemas"]["GpuSlot"][];
       health: components["schemas"]["HealthReport"];
       identity: components["schemas"]["HostIdentity"];
+      macos?: components["schemas"]["MacOs"] | null;
       maintenance: components["schemas"]["Maintenance"];
       memory: components["schemas"]["Ram"];
       network: components["schemas"]["Network"];
@@ -1242,6 +1329,30 @@ export interface components {
       /** @description Always `ssh`: root@factory-kvm runs curl against `/run/kvmd/kvmd.sock`. */
       transport: string;
     };
+    LaunchdJob: {
+      /** @description `system`, or `user` for the CI user's GUI domain. */
+      domain: string;
+      label: string;
+      /**
+       * Format: int64
+       * @description `launchctl list` status: the last exit code, or the negated signal.
+       */
+      last_exit: number;
+    };
+    /** @description Loaded launchd jobs that are not running and last exited non-zero. */
+    LaunchdJobs: {
+      availability: components["schemas"]["Availability"];
+      detail?: string | null;
+      /** @description At most 32. */
+      failed: components["schemas"]["LaunchdJob"][];
+      /**
+       * Format: int64
+       * @description All of them, even past the 32 listed.
+       */
+      failed_count?: number | null;
+      /** Format: int64 */
+      observed_at_ms: number;
+    };
     /**
      * @description Declaration order is registry order; diagnosis blames the first down layer, else the first failing one.
      * @enum {string}
@@ -1256,6 +1367,66 @@ export interface components {
       output_tokens?: number | null;
       /** Format: int64 */
       prompt_tokens?: number | null;
+    };
+    MacOs: {
+      crashes: components["schemas"]["CrashReports"];
+      data_volume: components["schemas"]["DataVolume"];
+      derived_data: components["schemas"]["DerivedData"];
+      fans: components["schemas"]["Fans"];
+      launchd: components["schemas"]["LaunchdJobs"];
+      memory_pressure: components["schemas"]["MemoryPressure"];
+      /** @description `hw.model`, such as `Mac16,10`. */
+      model?: string | null;
+      /**
+       * Format: int64
+       * @description Device wall clock when the block was assembled; not newer than the sample.
+       */
+      observed_at_ms: number;
+      /** @description `kern.osversion`, such as `26C91`. */
+      os_build?: string | null;
+      /** @description `kern.osproductversion`, such as `27.3.1`. */
+      os_version?: string | null;
+      runner: components["schemas"]["GithubRunner"];
+      simulators: components["schemas"]["Simulators"];
+      /** @description At most 8 internal disks. */
+      ssd: components["schemas"]["SsdHealth"][];
+      thermal: components["schemas"]["ThermalPressure"];
+      time_machine: components["schemas"]["TimeMachine"];
+      updates: components["schemas"]["SoftwareUpdates"];
+    };
+    /**
+     * @description One sample, or a bucket of them for ranges past 1 h. Levels are ranks: memory
+     *     0 normal, 1 warning, 2 critical; thermal 0 nominal to 4 sleeping. A bucket keeps the
+     *     mean of measurements, the most of levels and counts, `runner_online` false if any
+     *     sample was, and `runner_busy` and `restart_required` true if any sample was.
+     */
+    MacPoint: {
+      /** Format: int64 */
+      crashes_24h?: number | null;
+      /** Format: double */
+      data_free_bytes?: number | null;
+      /** Format: double */
+      data_free_percent?: number | null;
+      /** Format: double */
+      derived_data_bytes?: number | null;
+      /** Format: int64 */
+      failed_jobs?: number | null;
+      /** Format: double */
+      memory_free_percent?: number | null;
+      /** Format: int64 */
+      memory_pressure_level?: number | null;
+      restart_required?: boolean | null;
+      runner_busy?: boolean | null;
+      runner_online?: boolean | null;
+      /** Format: int64 */
+      simulators?: number | null;
+      /** Format: int64 */
+      thermal_level?: number | null;
+      time_machine_running?: boolean | null;
+      /** Format: int64 */
+      ts_ms: number;
+      /** Format: int64 */
+      updates_pending?: number | null;
     };
     Maintenance: {
       backup: components["schemas"]["BackupView"];
@@ -1374,6 +1545,20 @@ export interface components {
       tailscale_auto_update: components["schemas"]["MaintenanceProbe_AutoUpdate"];
       unattended_auto_reboot: components["schemas"]["MaintenanceProbe_RebootSetting"];
       updates: components["schemas"]["MaintenanceProbe_UpdateCounts"];
+    };
+    /** @description `kern.memorystatus_vm_pressure_level` and `kern.memorystatus_level`. */
+    MemoryPressure: {
+      availability: components["schemas"]["Availability"];
+      detail?: string | null;
+      /**
+       * Format: double
+       * @description Memory the kernel considers free, 0 to 100.
+       */
+      free_percent?: number | null;
+      /** @description `normal`, `warning` or `critical`. */
+      level?: string | null;
+      /** Format: int64 */
+      observed_at_ms: number;
     };
     Metric: {
       availability: components["schemas"]["Availability"];
@@ -1939,12 +2124,34 @@ export interface components {
     };
     /** @enum {string} */
     ServiceKind: "http" | "tcp" | "rdp" | "systemd";
+    /** @description The CI user's simulator devices (CoreSimulator device sets). */
+    Simulators: {
+      availability: components["schemas"]["Availability"];
+      /** Format: int64 */
+      count?: number | null;
+      detail?: string | null;
+      /** Format: int64 */
+      observed_at_ms: number;
+    };
     SmartStatus: {
       availability: components["schemas"]["Availability"];
       detail?: string | null;
       /** Format: int64 */
       observed_at_ms: number;
       passed?: boolean | null;
+    };
+    /** @description `softwareupdate -l --no-scan`: the cached result of macOS's own scan. */
+    SoftwareUpdates: {
+      availability: components["schemas"]["Availability"];
+      detail?: string | null;
+      /** Format: int64 */
+      observed_at_ms: number;
+      /** Format: int64 */
+      pending?: number | null;
+      /** @description Any pending update needs a restart. */
+      restart_required?: boolean | null;
+      /** @description At most 8. */
+      titles: string[];
     };
     SpendAvoided: {
       /** Format: double */
@@ -1954,6 +2161,21 @@ export interface components {
       unpriced_requests: number;
       /** Format: double */
       usd: number;
+    };
+    /**
+     * @description `diskutil info -plist`: `SMARTStatus`. `healthy` is set only from a reported
+     *     status (`Verified` true, `Failing` false); without one the drive is `unsupported`.
+     */
+    SsdHealth: {
+      availability: components["schemas"]["Availability"];
+      detail?: string | null;
+      /** @description `disk0`. */
+      device: string;
+      healthy?: boolean | null;
+      model?: string | null;
+      /** Format: int64 */
+      observed_at_ms: number;
+      smart_status?: string | null;
     };
     SsdWear: {
       /** @description `unsupported` when the drive's SMART is not passed through. */
@@ -2004,6 +2226,15 @@ export interface components {
       components: components["schemas"]["T2Component"][];
       detail?: string | null;
     };
+    /** @description `powermetrics --samplers thermal` (root): `Current pressure level`. */
+    ThermalPressure: {
+      availability: components["schemas"]["Availability"];
+      detail?: string | null;
+      /** @description `nominal`, `moderate`, `heavy`, `trapping` or `sleeping`. */
+      level?: string | null;
+      /** Format: int64 */
+      observed_at_ms: number;
+    };
     /**
      * @description Cumulative thermal throttle events since boot, summed per physical core and per
      *     package (`/sys/devices/system/cpu/cpu*\/thermal_throttle`).
@@ -2015,6 +2246,16 @@ export interface components {
       detail?: string | null;
       /** Format: int64 */
       package_events?: number | null;
+    };
+    /** @description `tmutil`: `unsupported` when no destination is configured. */
+    TimeMachine: {
+      availability: components["schemas"]["Availability"];
+      detail?: string | null;
+      /** Format: int64 */
+      last_backup_ms?: number | null;
+      /** Format: int64 */
+      observed_at_ms: number;
+      running?: boolean | null;
     };
     Totals: {
       /** Format: int64 */

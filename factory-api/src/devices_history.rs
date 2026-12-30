@@ -47,6 +47,16 @@ pub struct DeviceHistory {
     /// Oldest platform sample still held.
     #[serde(default)]
     pub platform_since_ms: Option<i64>,
+    /// factory-mac's macOS health (data volume free space, memory and thermal pressure,
+    /// failed launchd jobs, crash reports, updates, Time Machine, runner, DerivedData,
+    /// simulators), live and backfilled samples, in memory only like `platform`: at most
+    /// 24 h, empty after a restart. Ranges past 1 h are bucketed to about 360 points.
+    /// Empty for devices that send no macos block.
+    #[serde(default)]
+    pub macos: Vec<crate::macos::MacPoint>,
+    /// Oldest macOS sample still held.
+    #[serde(default)]
+    pub macos_since_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]

@@ -53,6 +53,8 @@ exemptions=(
     'deploy/devices/rollback-devices.sh|health|TODO MET-<new>: restored SMART and maintenance units stay enabled and running, and nothing checks them after the restore.'
     'deploy/devices-agent/install-devices-agent.sh|health|TODO MET-<new>: restarts factory-devices-agent.service without a bounded probe.'
     'deploy/devices-agent/rollback-devices-agent.sh|trap|TODO MET-<new>: no ERR/EXIT trap.'
+    'deploy/devices-agent-mac/install-devices-agent-mac.sh|health|macOS launchd: a 30 s loop of launchctl print (state = running) plus the new "agent started" log line probes the daemon; the linter knows only systemd and curl probes.'
+    'deploy/devices-agent-mac/rollback-devices-agent-mac.sh|health|macOS launchd: a 30 s loop of launchctl print (state = running) probes a restored daemon; the linter knows only systemd and curl probes.'
     'deploy/devices-agent/rollback-devices-agent.sh|health|TODO MET-<new>: the SMART timer and service stay enabled when the snapshot had them, and nothing checks them after the restore.'
     'deploy/backup/rollback-backup-config.sh|trap|TODO MET-<new>: no ERR/EXIT trap.'
     'deploy/backup/rollback-backup-config.sh|health|TODO MET-<new>: restarts factory-backup units to their recorded state with no bounded check.'

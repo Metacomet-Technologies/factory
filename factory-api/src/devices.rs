@@ -301,6 +301,10 @@ pub struct HostSnapshot {
     /// factory-gpu, factory-kvm and agents that do not send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<crate::platform::Platform>,
+    /// macOS health from the macOS devices agent (factory-mac). Absent for every other
+    /// device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos: Option<crate::macos::MacOs>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -498,6 +502,9 @@ pub struct DeviceAlertInput {
     /// A remote device's platform block while its live sample is fresh; None otherwise,
     /// which holds the platform alerts. Backfilled samples never reach it.
     pub platform: Option<crate::platform::AlertInput>,
+    /// The live `macos` block's data volume while the sample is fresh; None otherwise,
+    /// which holds the factory-mac low-disk alert.
+    pub macos: Option<crate::macos::AlertInput>,
 }
 
 fn rank(status: HealthStatus) -> u8 {
@@ -818,6 +825,7 @@ pub fn unavailable(now: i64) -> DeviceView {
             reasons: vec![],
         },
         platform: None,
+        macos: None,
     };
     let mut view = DeviceView {
         generated_at_ms: now,
@@ -1039,6 +1047,15 @@ impl DeviceView {
                     boot_id: self.device.identity.boot_id.clone(),
                     dashboard: self.dashboard_refresh.clone(),
                     platform,
+                }),
+            macos: self
+                .device
+                .macos
+                .as_ref()
+                .filter(|_| sample_fresh && self.ingest.is_some())
+                .map(|block| crate::macos::AlertInput {
+                    sample_ms: self.device.observed_at_ms,
+                    data_volume: block.data_volume.clone(),
                 }),
         }
     }
@@ -1511,10 +1528,11 @@ fn stat_mount(path: &Path) -> Option<Capacities> {
     if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
         return None;
     }
-    let total = stat.f_blocks.saturating_mul(stat.f_frsize as u64);
-    let free = stat.f_bfree.saturating_mul(stat.f_frsize as u64);
-    let inodes = stat.f_files;
-    let inodes_free = stat.f_ffree;
+    // statvfs counts are 32-bit on macOS, where the devices agent also links this crate.
+    let total = (stat.f_blocks as u64).saturating_mul(stat.f_frsize as u64);
+    let free = (stat.f_bfree as u64).saturating_mul(stat.f_frsize as u64);
+    let inodes = stat.f_files as u64;
+    let inodes_free = stat.f_ffree as u64;
     Some(Capacities {
         total,
         used: total.saturating_sub(free),
@@ -2728,6 +2746,7 @@ pub fn sample_timeout(
             reasons: vec![],
         },
         platform: None,
+        macos: None,
     };
     host.health = assess(&host, at);
     if inputs.gpu.is_none() {

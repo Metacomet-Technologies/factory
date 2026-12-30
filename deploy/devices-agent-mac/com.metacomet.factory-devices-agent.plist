@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  factory-mac devices agent (docs/devices-ingest.md, "macOS agent"). A root daemon:
+  powermetrics needs root, and the offline cache cleanup runs simctl as the CI user.
+  The token is only in /usr/local/etc/factory-devices-agent/token (root:wheel 0600),
+  never in this file, the environment, argv or logs. The durable sample queue is
+  /usr/local/var/factory-devices-agent/queue.db (root:wheel 0700 directory).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.metacomet.factory-devices-agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/factory-devices-agent</string>
+    <string>--api</string>
+    <string>https://factory-gpu.bearded-pompano.ts.net</string>
+    <string>--token-file</string>
+    <string>/usr/local/etc/factory-devices-agent/token</string>
+    <string>--queue</string>
+    <string>/usr/local/var/factory-devices-agent/queue.db</string>
+    <string>--ci-user</string>
+    <string>agent</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>RUST_LOG</key>
+    <string>factory_devices_agent=info</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ExitTimeOut</key>
+  <integer>15</integer>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>Nice</key>
+  <integer>5</integer>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Library/Logs/factory-devices-agent.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Library/Logs/factory-devices-agent.log</string>
+</dict>
+</plist>

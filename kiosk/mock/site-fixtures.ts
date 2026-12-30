@@ -6,6 +6,8 @@ import type {
   Endpoints,
   HostMonitoring,
   KvmPoint,
+  MacOs,
+  MacPoint,
   MonitoringPoint,
   NetworkEvent,
   NetworkLinkState,
@@ -145,6 +147,133 @@ function kvmHistory(now: number, range: DeviceRange): KvmPoint[] {
   });
 }
 
+const GIB = 1024 ** 3;
+
+/** factory-mac's macOS block: a CI Mac mini with fans unsupported and no Time Machine. */
+function macBlock(now: number, freePercent: number): MacOs {
+  const at = now - 4_000;
+  const size = 228 * GIB;
+  return {
+    observed_at_ms: at,
+    os_version: "27.3.1",
+    os_build: "26C91",
+    model: "Mac16,10",
+    data_volume: {
+      availability: "available",
+      observed_at_ms: at,
+      mountpoint: "/System/Volumes/Data",
+      size_bytes: size,
+      free_bytes: Math.round((size * freePercent) / 100),
+      free_percent: freePercent,
+      detail: null,
+    },
+    memory_pressure: {
+      availability: "available",
+      observed_at_ms: at,
+      level: "normal",
+      free_percent: 71,
+      detail: null,
+    },
+    thermal: { availability: "available", observed_at_ms: at, level: "nominal", detail: null },
+    fans: {
+      availability: "unsupported",
+      observed_at_ms: at,
+      fans: [],
+      detail: "macOS 27 powermetrics has no fan or SMC sampler; reading fans needs a new tool",
+    },
+    ssd: [
+      {
+        device: "disk0",
+        model: "APPLE SSD AP0256Z",
+        availability: "available",
+        observed_at_ms: now - 240_000,
+        smart_status: "Verified",
+        healthy: true,
+        detail: null,
+      },
+    ],
+    launchd: {
+      availability: "available",
+      observed_at_ms: now - 50_000,
+      failed_count: 1,
+      failed: [{ label: "com.apple.peakpowermanagerd", domain: "system", last_exit: 1 }],
+      detail: null,
+    },
+    crashes: {
+      availability: "available",
+      observed_at_ms: now - 50_000,
+      last_24h: 2,
+      recent: [
+        { process: "xcodebuild", at_ms: now - 7_800_000 },
+        { process: "Simulator", at_ms: now - 19_000_000 },
+      ],
+      detail: null,
+    },
+    updates: {
+      availability: "available",
+      observed_at_ms: now - 1_700_000,
+      pending: 0,
+      restart_required: false,
+      titles: [],
+      detail: null,
+    },
+    time_machine: {
+      availability: "unsupported",
+      observed_at_ms: now - 240_000,
+      running: null,
+      last_backup_ms: null,
+      detail: "No Time Machine destination is configured",
+    },
+    runner: {
+      availability: "available",
+      observed_at_ms: now - 50_000,
+      label: "actions.runner.Metacomet-Technologies-ranger-stations.mac-mini",
+      online: true,
+      busy: true,
+      detail: null,
+    },
+    derived_data: {
+      availability: "available",
+      observed_at_ms: now - 240_000,
+      bytes: 17 * GIB,
+      detail: null,
+    },
+    simulators: {
+      availability: "available",
+      observed_at_ms: now - 240_000,
+      count: 6,
+      detail: null,
+    },
+  };
+}
+
+/** One point a minute (1 h) or bucketed to 360: DerivedData grows with builds, then a cleanup. */
+function macHistory(now: number, range: DeviceRange): MacPoint[] {
+  const span = Math.min(windows[range].span_ms, 86_400_000);
+  const count = range === "1h" ? 60 : 360;
+  return Array.from({ length: count }, (_, index) => {
+    const busy = index % 9 < 4;
+    const grown = (index % 120) / 120;
+    return {
+      ts_ms: now - span + ((index + 1) * span) / count,
+      data_free_percent: 44 - grown * 6,
+      data_free_bytes: (228 * (44 - grown * 6) * GIB) / 100,
+      memory_free_percent: busy ? 48 + Math.sin(index / 3) * 6 : 72,
+      memory_pressure_level: busy && index % 9 === 2 ? 1 : 0,
+      thermal_level: busy && index % 27 === 3 ? 1 : 0,
+      failed_jobs: 1,
+      crashes_24h: index > count * 0.7 ? 2 : 1,
+      updates_pending: 0,
+      restart_required: false,
+      time_machine_running: null,
+      runner_online: true,
+      runner_busy: busy,
+      derived_data_bytes: (11 + grown * 8) * GIB,
+      simulators: 6,
+    };
+  });
+}
+
 /** UPS and device fixtures for the mock API; device views are captured sandbox snapshots. */
 export function siteFixtures(
   outage = false,
@@ -251,6 +380,12 @@ export function siteFixtures(
         href: "/devices/factory-kvm",
         satellite: true,
       },
+      {
+        device_id: "factory-mac",
+        health: outage ? "stale" : "healthy",
+        href: "/devices/factory-mac",
+        satellite: true,
+      },
     ],
   };
   const snapshot = deviceSnapshot as DeviceView;
@@ -332,6 +467,66 @@ export function siteFixtures(
     kvm: kvmHistory(now, deviceRange),
     kvm_since_ms: now - 86_400_000,
   };
+  // factory-mac through the macOS agent; in the outage fixtures its last sample is an hour old.
+  const macAt = outage ? now - 3_600_000 : now - 4_000;
+  const macBase = shift(snapshot, macAt - snapshot.device.observed_at_ms);
+  const macView: DeviceView = {
+    generated_at_ms: now,
+    warnings: [],
+    satellite: true,
+    maintenance: null,
+    monitoring: null,
+    ingest: {
+      source: "agent",
+      agent_version: "0.2.0",
+      session_id: "6f1c2a9e-3b4d-4e8f-9a01-2c3d4e5f6a7b",
+      seq: 4211,
+      last_received_at_ms: macAt + 300,
+      clock_skew_ms: 120,
+      clock_skew_flagged: false,
+      dropped_samples: 0,
+      identity_conflict: false,
+    },
+    device: {
+      ...macBase.device,
+      device_id: "factory-mac",
+      identity: { ...macBase.device.identity, hostname: "factory-mac", boot_id: "mac-boot" },
+      cpu: {
+        ...macBase.device.cpu,
+        iowait: { ...macBase.device.cpu.iowait, value: null, availability: "unsupported" },
+        temperature: {
+          ...macBase.device.cpu.temperature,
+          value: null,
+          availability: "unsupported",
+        },
+      },
+      gpus: [],
+      drives: [],
+      cooling: {
+        temperatures: [],
+        fans: [],
+        temperatures_availability: "unsupported",
+        fans_availability: "unsupported",
+      },
+      collector: { ...macBase.device.collector, drives: "unsupported", smart: "unsupported" },
+      maintenance: {
+        ...macBase.device.maintenance,
+        backup: { ...macBase.device.maintenance.backup, availability: "unsupported" },
+        reboot: { ...macBase.device.maintenance.reboot, availability: "unsupported" },
+      },
+      filesystems: macBase.device.filesystems.map((fs) => ({
+        ...fs,
+        id: "/dev/disk3s5\t/System/Volumes/Data",
+        source: "/dev/disk3s5",
+        mountpoint: "/System/Volumes/Data",
+        fstype: "apfs",
+        size: { ...fs.size, value: 228 * GIB },
+        used: { ...fs.used, value: 134 * GIB },
+        used_percent: { ...fs.used_percent, value: 58.8 },
+      })),
+      macos: macBlock(macAt, 41.2),
+    },
+  };
   const deviceWindow = windows[deviceRange];
   const deviceHistory: DeviceHistory = {
     device_id: "factory-gpu",
@@ -353,6 +548,16 @@ export function siteFixtures(
         })),
     monitoring: outage ? [] : monitoringHistory(now, deviceRange),
     monitoring_since_ms: outage ? null : now - 86_400_000,
+  };
+  const macHistoryView: DeviceHistory = {
+    device_id: "factory-mac",
+    range: deviceRange,
+    generated_at_ms: now,
+    points: deviceHistory.points,
+    monitoring: [],
+    monitoring_since_ms: null,
+    macos: outage ? [] : macHistory(now, deviceRange),
+    macos_since_ms: outage ? null : now - 86_400_000,
   };
   // Read-only in the mock: the server answers control POSTs with 405, so no action can be confirmed.
   const control: ControlState = {
@@ -455,6 +660,8 @@ export function siteFixtures(
     deviceHistory,
     kvmView,
     kvmHistory: kvmHistoryView,
+    macView,
+    macHistory: macHistoryView,
     control,
   };
 }

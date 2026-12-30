@@ -176,7 +176,7 @@ pub struct DashboardRefresh {
     pub detail: Option<String>,
 }
 
-fn clip(text: &mut String) {
+pub(crate) fn clip(text: &mut String) {
     if text.len() > MAX_TEXT {
         let mut end = MAX_TEXT;
         while !text.is_char_boundary(end) {
@@ -186,17 +186,17 @@ fn clip(text: &mut String) {
     }
 }
 
-fn clip_opt(text: &mut Option<String>) {
+pub(crate) fn clip_opt(text: &mut Option<String>) {
     if let Some(text) = text {
         clip(text);
     }
 }
 
-fn in_range(value: Option<f64>, low: f64, high: f64) -> bool {
+pub(crate) fn in_range(value: Option<f64>, low: f64, high: f64) -> bool {
     value.is_none_or(|v| v.is_finite() && (low..=high).contains(&v))
 }
 
-fn int_ok(value: Option<i64>) -> bool {
+pub(crate) fn int_ok(value: Option<i64>) -> bool {
     value.is_none_or(|v| (0..=MAX_INT).contains(&v))
 }
 
@@ -416,7 +416,7 @@ pub fn conform(p: &mut Platform, sample_at: i64) {
 }
 
 /// The first path where two JSON values differ.
-fn first_difference(a: &Value, b: &Value, path: String) -> Option<String> {
+pub(crate) fn first_difference(a: &Value, b: &Value, path: String) -> Option<String> {
     match (a, b) {
         (Value::Object(a), Value::Object(b)) => a.keys().chain(b.keys()).find_map(|key| {
             first_difference(
@@ -1268,7 +1268,7 @@ pub struct PlatformPoint {
     pub ssd_percentage_used: Option<f64>,
 }
 
-fn available<T>(availability: Availability, value: Option<T>) -> Option<T> {
+pub(crate) fn available<T>(availability: Availability, value: Option<T>) -> Option<T> {
     (availability == Availability::Available)
         .then_some(value)
         .flatten()

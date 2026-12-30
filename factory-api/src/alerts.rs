@@ -72,6 +72,11 @@ const FILL_SAMPLES: u32 = 3;
 /// PiKVM alerts: it is a satellite, and its being off is the fleet's info notice.
 const KVM_TEMPERATURE: &str = "devices:factory-kvm:kvmd:temperature";
 const KVM_THROTTLING: &str = "devices:factory-kvm:kvmd:throttling";
+/// factory-mac's only alert (docs/alerts.md, "factory-mac"; macos.rs has the
+/// thresholds). It replaces the generic remote-device alerts for that device: a
+/// satellite CI host that charts everything else, and whose being off is the fleet's
+/// info notice.
+const MAC_LOW_DISK: &str = "devices:factory-mac:disk:low_free";
 /// Console platform alerts (docs/alerts.md, "Console platform"). Each key is
 /// `devices:{device_id}:{suffix}`; satellites only warn. All of them hold while the
 /// device is offline or its live sample is stale, and never read backfilled samples.
@@ -721,6 +726,10 @@ impl Message {
                 }
                 KVM_TEMPERATURE => ("factory-kvm over temperature", summary),
                 KVM_THROTTLING => ("factory-kvm throttling", summary),
+                MAC_LOW_DISK => (
+                    "factory-mac low on disk space",
+                    summary.strip_prefix("factory-mac: ").unwrap_or(summary),
+                ),
                 _ if key.starts_with("devices:fs:") && key.ends_with(":filling") => {
                     ("Filesystem filling fast", summary)
                 }
@@ -768,9 +777,11 @@ impl Message {
                     .then_some(crate::kvm::DEVICE_ID)
             })
             .or_else(|| platform_alert(key).map(|(device, _)| device))
+            .or_else(|| (key == MAC_LOW_DISK).then_some(crate::macos::DEVICE_ID))
             .unwrap_or("factory-gpu");
         let (path, page) = if key.starts_with("node:")
             || key.starts_with("devices:factory-kvm:kvmd:")
+            || key == MAC_LOW_DISK
             || platform_alert(key).is_some()
             || key.starts_with("gpu:")
             || key.starts_with("kernel:")
@@ -1562,6 +1573,56 @@ impl Engine {
         } else if self.alert_open(KVM_THROTTLING) && input.unthrottled < SAMPLES {
             out.insert(KVM_THROTTLING.into(), Verdict::Hold);
         }
+    }
+    /// devices:factory-mac:disk:low_free: the live data volume under 10 % free for
+    /// 10 min of samples opens; 10 min at 15 % or more clears; anything between, or no
+    /// fresh live reading (offline, stale, unreadable), holds.
+    fn mac_low_disk(
+        &mut self,
+        now: i64,
+        input: Option<&crate::macos::AlertInput>,
+    ) -> Option<Verdict> {
+        use crate::macos::{
+            LOW_FREE_CLEAR_MS, LOW_FREE_CLEAR_PERCENT, LOW_FREE_HOLD_MS, LOW_FREE_PERCENT,
+        };
+        let volume = input.and_then(|i| {
+            let d = &i.data_volume;
+            let percent = d
+                .free_percent
+                .filter(|_| d.availability == crate::devices::Availability::Available)?;
+            Some((i.sample_ms, percent, d.free_bytes, d.size_bytes))
+        });
+        let gib = |bytes: Option<i64>| {
+            reading(
+                bytes.map(|b| format!("{:.1}", b as f64 / 1024f64.powi(3))),
+                " GiB",
+            )
+        };
+        let summary = volume.map_or_else(String::new, |(_, percent, free, size)| {
+            format!(
+                "factory-mac: data volume low on free space: {percent:.1}% free ({} of {}), under {LOW_FREE_PERCENT}% for 10 min",
+                gib(free),
+                gib(size)
+            )
+        });
+        self.device_timed(
+            MAC_LOW_DISK,
+            now,
+            volume.map(|(at, percent, _, _)| {
+                (
+                    at,
+                    percent < LOW_FREE_PERCENT,
+                    percent >= LOW_FREE_CLEAR_PERCENT,
+                )
+            }),
+            (
+                LOW_FREE_HOLD_MS,
+                LOW_FREE_CLEAR_MS,
+                crate::devices_ingest::REMOTE_STALE_MS,
+            ),
+            AlertSeverity::Warning,
+            summary,
+        )
     }
     /// devices:fs:<id>:filling from the slow-sample fill trend.
     fn fill_findings(
@@ -2364,6 +2425,13 @@ impl Engine {
                                 .iter()
                                 .any(|node| node.name == *id && !node.online)
                         });
+                    if id == crate::macos::DEVICE_ID {
+                        let live = input.macos.as_ref().filter(|_| !offline);
+                        if let Some(verdict) = self.mac_low_disk(now, live) {
+                            out.insert(MAC_LOW_DISK.into(), verdict);
+                        }
+                        continue;
+                    }
                     let findings = self.device_findings(
                         now,
                         &format!("devices:{id}:"),
@@ -5586,6 +5654,127 @@ mod tests {
                 .iter()
                 .any(|(key, _)| key == "devices:factory-console:telemetry")
         );
+    }
+
+    #[test]
+    fn factory_mac_alerts_only_on_low_free_disk_with_hysteresis() {
+        use crate::devices::{Availability, DeviceAlertInput, FsPressure};
+        use crate::macos::{AlertInput, DataVolume};
+        let mut engine = Engine::load(Config {
+            state_path: None,
+            channel: "C-test".into(),
+            slack_url: "http://127.0.0.1:1/api".into(),
+            token: None,
+            ..Config::default()
+        });
+        const GIB: i64 = 1 << 30;
+        // Every generic remote condition is bad: hot CPU, a full filesystem, failing SMART.
+        let mac = |sample_ms: i64, free: Option<f64>| DeviceAlertInput {
+            fast_success_ms: Some(sample_ms),
+            cpu_temp_c: Some(Some(99.0)),
+            filesystems: Some(vec![FsPressure {
+                id: "/dev/disk3s5\t/System/Volumes/Data".into(),
+                space_percent: Some(99.0),
+                inode_percent: Some(99.0),
+                fill: None,
+            }]),
+            smart: Some(vec![crate::devices::SmartPressure {
+                id: "disk0".into(),
+                unhealthy: Some(true),
+            }]),
+            macos: free.map(|percent| AlertInput {
+                sample_ms,
+                data_volume: DataVolume {
+                    availability: Availability::Available,
+                    observed_at_ms: sample_ms,
+                    mountpoint: Some("/System/Volumes/Data".into()),
+                    size_bytes: Some(228 * GIB),
+                    free_bytes: Some((228.0 * percent / 100.0) as i64 * GIB),
+                    free_percent: Some(percent),
+                    detail: None,
+                },
+            }),
+            ..Default::default()
+        };
+        let signals = |at: i64, input: DeviceAlertInput, online: bool| {
+            let mut signals = Signals {
+                devices: Some(DeviceAlertInput {
+                    fast_success_ms: Some(at),
+                    ..Default::default()
+                }),
+                remote_devices: vec![(crate::macos::DEVICE_ID.into(), input)],
+                ..fleet(at, true, true)
+            };
+            let nodes = &mut signals.fleet.as_mut().unwrap().nodes;
+            let mut node = nodes[1].clone();
+            node.name = crate::macos::DEVICE_ID.into();
+            node.satellite = true;
+            node.online = online;
+            node.services = vec![];
+            nodes.push(node);
+            signals
+        };
+        let mac_keys = |engine: &Engine| {
+            engine
+                .view()
+                .active
+                .iter()
+                .filter(|open| open.key.starts_with("devices:factory-mac:"))
+                .map(|open| (open.key.clone(), open.summary.clone()))
+                .collect::<Vec<_>>()
+        };
+        // Live samples every 15 s from minute `from` through minute `to`.
+        let run = |engine: &mut Engine, from: i64, to: i64, free: Option<f64>, online: bool| {
+            for at in (T0 + from * MIN..=T0 + to * MIN).step_by(15_000) {
+                engine.evaluate(at, &signals(at, mac(at, free), online));
+            }
+        };
+        // Exactly 10 % and an unsent sample are not low; no generic alert ever opens.
+        run(&mut engine, 0, 12, Some(10.0), true);
+        run(&mut engine, 13, 20, None, true);
+        assert!(mac_keys(&engine).is_empty(), "{:?}", mac_keys(&engine));
+        // Under 10 % opens after 10 min of samples, not before.
+        run(&mut engine, 21, 30, Some(9.5), true);
+        let almost = T0 + 31 * MIN - 15_000;
+        engine.evaluate(almost, &signals(almost, mac(almost, Some(9.5)), true));
+        assert!(mac_keys(&engine).is_empty());
+        run(&mut engine, 31, 31, Some(9.5), true);
+        assert_eq!(
+            mac_keys(&engine),
+            [(
+                "devices:factory-mac:disk:low_free".to_string(),
+                "factory-mac: data volume low on free space: 9.5% free (21.0 GiB of 228.0 GiB), under 10% for 10 min".to_string()
+            )]
+        );
+        // Offline, stale and between the thresholds all hold; none clears it.
+        run(&mut engine, 40, 50, Some(20.0), false);
+        for at in (T0 + 51 * MIN..T0 + 60 * MIN).step_by(15_000) {
+            engine.evaluate(
+                at,
+                &signals(at, mac(T0 + 51 * MIN - 60_000, Some(20.0)), true),
+            );
+        }
+        run(&mut engine, 60, 90, Some(12.0), true);
+        assert_eq!(mac_keys(&engine).len(), 1);
+        // 15 % for 10 min clears; less does not.
+        run(&mut engine, 91, 100, Some(15.0), true);
+        let almost = T0 + 101 * MIN - 15_000;
+        engine.evaluate(almost, &signals(almost, mac(almost, Some(15.0)), true));
+        assert_eq!(mac_keys(&engine).len(), 1);
+        run(&mut engine, 101, 101, Some(15.0), true);
+        assert!(mac_keys(&engine).is_empty());
+        // While offline, low free space never opens it.
+        run(&mut engine, 110, 140, Some(5.0), false);
+        assert!(mac_keys(&engine).is_empty());
+        // Being off is only the satellite's info notice, as for every satellite.
+        let view = engine.view();
+        let node: Vec<_> = view
+            .active
+            .iter()
+            .filter(|open| open.key == "node:factory-mac")
+            .collect();
+        assert_eq!(node.len(), 1);
+        assert_eq!(node[0].severity, AlertSeverity::Info);
     }
 
     #[test]

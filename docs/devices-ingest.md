@@ -187,6 +187,45 @@ points). `/v1/devices/{id}` also reports `dashboard_refresh`: the last dashboard
 fetch factory-api served to the device's tailnet address. Alerts read only the
 live block.
 
+### macOS block
+
+`macos` is optional in schema version 1, like `platform`: omission or null
+keeps every other device and older agent valid. The factory-mac agent
+([section 5](#5-macos-agent-factory-mac)) sends it with every fast sample
+(about 2.3 KiB). The schema is `MacOs` in `factory-api/openapi.json`; the
+example is `factory-api/tests/fixtures/devices-ingest/macos.json`.
+
+| Field | Value |
+| --- | --- |
+| `observed_at_ms` | Integer UTC ms, no newer than the sample's |
+| `os_version`, `os_build`, `model` | `kern.osproductversion`, `kern.osversion`, `hw.model`, or null |
+| `data_volume` | `/System/Volumes/Data`: `size_bytes` (the APFS container), `free_bytes`, `free_percent` (0 to 100) |
+| `memory_pressure` | `level` (`normal`, `warning`, `critical`) and `free_percent` from `kern.memorystatus_*` |
+| `thermal` | `level` (`nominal`, `moderate`, `heavy`, `trapping`, `sleeping`) from `powermetrics --samplers thermal` (root) |
+| `fans` | At most 8 named metrics in `rpm`; `unsupported` on macOS 27 (no fan or SMC sampler) |
+| `ssd` | At most 8 internal disks: `device`, `model`, `smart_status`, `healthy` (true only for `Verified`, false only for `Failing`); any other status is `unsupported`, never healthy |
+| `launchd` | `failed_count` and at most 32 `failed` jobs (`label`, `domain` `system` or `user`, `last_exit`): loaded, not running, last exit non-zero |
+| `crashes` | `last_24h` and at most 8 `recent` (`process`, `at_ms`) `.ips`/`.crash` reports, system and CI user |
+| `updates` | `pending`, `restart_required`, at most 8 `titles` from `softwareupdate -l --no-scan` (macOS's cached scan) |
+| `time_machine` | `running`, `last_backup_ms`; `unsupported` when no destination is configured |
+| `runner` | `label` of the `actions.runner.*` launchd job, `online` (`Runner.Listener` running), `busy` (`Runner.Worker` running); `unsupported` without a runner |
+| `derived_data` | `bytes` in the CI user's `~/Library/Developer/Xcode/DerivedData` |
+| `simulators` | `count` of the CI user's simulator devices |
+
+Every sub-block has `availability`, `observed_at_ms` and `detail`, and an
+unavailable sub-block carries null readings. The slow readers run on their own
+schedule (thermal and launchd 60 s, runner 30 s, crashes, simulators and Time
+Machine 5 min, DerivedData 15 min, SSD and updates 30 min), so a sub-block's
+`observed_at_ms` can be older than the block's. Out-of-range readings and
+malformed blocks are refused the same way as `platform`, at the `macos`
+sub-block path.
+
+factory-api keeps the newest block in `/v1/devices/{id}` (`device.macos`) and
+a 24 h in-memory chart series, live and backfilled alike, in
+`/v1/devices/{id}/history` (`macos`, `macos_since_ms`; at most 360 points).
+Only the live block's `data_volume.free_percent` alerts
+([alerts.md](alerts.md#factory-mac-alert)).
+
 ### Units and ranges
 
 Each field has one fixed unit string. A different unit is
@@ -1535,8 +1574,8 @@ each retention tick also runs the agent's local self-checks. A check sees the
 clock, the last answered upload and the queue, may act only on this host, and
 reports what it did to the journal. It has no network access through the agent
 and notifies nobody. The one check today, `backlog`, logs the unsent count and
-the oldest unsent age. There is no destructive cleanup on Linux; macOS cache
-cleanup is a later phase.
+the oldest unsent age. There is no destructive cleanup on Linux; the macOS
+agent adds a cache cleanup ([section 5](#offline-cache-cleanup)).
 
 ### T2 fan discovery (MET-312)
 
@@ -1556,3 +1595,59 @@ the existing metric `detail`. Availability is `unsupported` without a driver
 binding and `error` with a binding but no readable inputs. Malformed or
 out-of-range Apple readings remain individual errors. Non-Apple readings
 are retained.
+
+## 5. macOS agent (factory-mac)
+
+The same `factory-devices-agent` crate builds for macOS. On factory-mac (Mac
+mini M4, a satellite) it runs as the root launchd daemon
+`com.metacomet.factory-devices-agent`, with `device_id` `factory-mac`, the
+section 1 upload rules and the section 4 queue. It runs as root because
+`powermetrics` needs root; there is no helper and no stored password.
+
+- Fast readings come from the kernel, not from commands: CPU ticks and
+  memory (`host_statistics64`, swap from `vm.swapusage`), load averages,
+  mounted filesystems (`getmntinfo`), interface byte counters (`sysctl`
+  `NET_RT_IFLIST2`), uptime (`kern.boottime`), the boot id
+  (`kern.bootsessionuuid`) and clock sync (`ntp_adjtime`, what `timed`
+  maintains). The v1 filesystem list is the data volume
+  `/System/Volumes/Data`, the one APFS volume that holds user data and caches.
+- CPU temperature, iowait and disk I/O counters are `unsupported`: macOS has no
+  reader for them without IOKit or a new tool. Fans are `unsupported` for the
+  same reason ([macOS block](#macos-block)).
+- The slow readers run commands with timeouts: `powermetrics -n 1 -i 100
+  --samplers thermal`, `launchctl list` (system, and the CI user's GUI domain
+  through `launchctl asuser`), `diskutil info -plist` per internal disk,
+  `softwareupdate -l --no-scan`, `tmutil destinationinfo` and
+  `tmutil status`, and `ps` for the runner. None of them changes anything.
+  `--ci-user agent` names the user whose DerivedData, simulators, crash
+  reports and GUI launchd domain are read.
+- The token is read once from `--token-file`, which must be owned by the
+  daemon's user and mode 0600; it is never in the plist, the environment,
+  argv or the log.
+
+| Path | Purpose |
+| --- | --- |
+| `/usr/local/bin/factory-devices-agent` | Binary, root:wheel 0755 |
+| `/Library/LaunchDaemons/com.metacomet.factory-devices-agent.plist` | Daemon: `RunAtLoad`, `KeepAlive`, `Nice 5`, `LowPriorityIO` |
+| `/usr/local/etc/factory-devices-agent/token` | Token, root:wheel 0600, directory 0700 |
+| `/usr/local/var/factory-devices-agent/queue.db` | Sample queue, directory root:wheel 0700 |
+| `/Library/Logs/factory-devices-agent.log` | Log; `/etc/newsyslog.d/factory-devices-agent.conf` rotates it at 1 MiB, 7 compressed kept |
+
+### Offline cache cleanup
+
+The macOS agent adds one local self-check, `macos-cache-cleanup`, under the
+section 4 rules: it runs only while no upload has been answered for 45 s,
+acts only on this host and notifies nobody. When the data volume is under 10 %
+free (the alert's threshold), it removes only regenerable caches:
+
+- every entry in the CI user's `~/Library/Developer/Xcode/DerivedData`, which
+  must be a real directory (a symlinked entry is removed as a link, never
+  followed);
+- the simulators Xcode marks unavailable, with `xcrun simctl delete
+  unavailable` run as the CI user in that user's session.
+
+It skips the run while `xcodebuild`, `Runner.Worker` or another build is
+running, runs at most once an hour, and works on its own thread so the queue is
+never held. It never deletes anything else: no archives, no device support
+files, no available simulators, no user files. The log gets one line with what
+it freed.

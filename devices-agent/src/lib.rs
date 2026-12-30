@@ -1,8 +1,9 @@
-//! factory-console telemetry agent (docs/devices-ingest.md, "Agent upload rules").
+//! factory-console and factory-mac telemetry agent (docs/devices-ingest.md, "Agent
+//! upload rules").
 //!
-//! Collection is factory-api's phase-1 collector (`devices::sample_timeout`), run
-//! against this host, plus the console platform block (`platform::collect`). The
-//! agent adds the v1 contract identity, marks unpublished
+//! On Linux, collection is factory-api's phase-1 collector (`devices::sample_timeout`),
+//! run against this host, plus the console platform block (`platform::collect`). On
+//! macOS it is `macos`: kernel readings plus the `macos` block. The agent adds the v1 contract identity, marks unpublished
 //! status files unsupported, keeps every value inside the contract so one bad
 //! sensor cannot get a whole sample rejected, and writes every sample to a local
 //! SQLite queue before sending it (`queue`). The newest sample goes live; samples
@@ -25,9 +26,14 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+pub mod macos;
 pub mod queue;
 pub use queue::Queue;
 
+/// This host's device id: factory-mac on macOS, factory-console on Linux.
+#[cfg(target_os = "macos")]
+pub const DEVICE_ID: &str = macos::DEVICE_ID;
+#[cfg(not(target_os = "macos"))]
 pub const DEVICE_ID: &str = "factory-console";
 pub const AGENT_NAME: &str = "factory-devices-agent";
 pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -102,8 +108,12 @@ pub fn now_ms() -> i64 {
 /// Random v4 UUID from the kernel CSPRNG.
 pub fn new_session_id() -> io::Result<String> {
     let mut bytes = [0u8; 16];
-    let filled = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
-    if filled != bytes.len() as isize {
+    #[cfg(target_os = "macos")]
+    let filled = unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) == 0 };
+    #[cfg(not(target_os = "macos"))]
+    let filled = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) }
+        == bytes.len() as isize;
+    if !filled {
         return Err(io::Error::last_os_error());
     }
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -121,12 +131,19 @@ pub fn new_session_id() -> io::Result<String> {
 
 /// Kernel NTP state, as `timedatectl`'s NTPSynchronized: a read-only adjtimex.
 /// `None` when the call fails, for example under a seccomp `@clock` filter.
+#[cfg(not(target_os = "macos"))]
 pub fn clock_synchronized() -> Option<bool> {
     let mut tx: libc::timex = unsafe { std::mem::zeroed() };
     if unsafe { libc::adjtimex(&mut tx) } < 0 {
         return None;
     }
     Some(tx.status & libc::STA_UNSYNC == 0)
+}
+
+/// Kernel NTP state as timed keeps it: a read-only `ntp_adjtime`.
+#[cfg(target_os = "macos")]
+pub fn clock_synchronized() -> Option<bool> {
+    macos::sys::clock_synchronized()
 }
 
 /// Where readings come from. Tests use a fixture root and a fake clock.
@@ -136,6 +153,8 @@ pub struct Sources {
     pub probe_timeout: Duration,
     /// Failed systemd units: `systemctl` over D-Bus on the host, a fake in tests.
     pub units: fn(Duration) -> Result<Vec<platform::FailedUnit>, String>,
+    /// macOS: the factory-mac collector, used instead of `root`, `clock` and `units`.
+    pub mac: Option<macos::Mac>,
 }
 
 impl Sources {
@@ -145,6 +164,7 @@ impl Sources {
             clock: clock_synchronized,
             probe_timeout: Duration::from_secs(1),
             units: platform::systemctl_failed_units,
+            mac: None,
         }
     }
 }
@@ -174,6 +194,10 @@ impl Collector {
     /// Take one fast sample (and slow inventory when due). Never fails: every
     /// broken source is encoded on its own metric.
     pub fn sample(&mut self, now: i64) -> DeviceSampleV1 {
+        if let Some(mac) = &mut self.sources.mac {
+            self.seq += 1;
+            return mac.sample(now, &self.session_id, self.seq);
+        }
         let root = self.sources.root.clone();
         let clock = (self.sources.clock)();
         let backup_path = root.join(BACKUP_STATUS);
@@ -235,6 +259,7 @@ impl Collector {
             network: host.network,
             cooling: host.cooling,
             power: host.power,
+            macos: None,
             platform: Some(platform::collect(
                 &root,
                 now,
@@ -555,6 +580,9 @@ pub fn conform(sample: &mut DeviceSampleV1) {
     if let Some(platform) = &mut sample.platform {
         platform::conform(platform, at);
     }
+    if let Some(block) = &mut sample.macos {
+        factory_api::macos::conform(block, at);
+    }
 }
 
 /// What this host exposes: one row per source, `(path, availability, detail)`.
@@ -661,6 +689,50 @@ pub fn capabilities(sample: &mut DeviceSampleV1) -> Vec<(String, Availability, O
         for ssd in &p.ssd {
             rows.push((
                 format!("platform.ssd[{}]", ssd.kernel),
+                ssd.availability,
+                ssd.detail.clone(),
+            ));
+        }
+    }
+    if let Some(m) = &sample.macos {
+        for (path, availability, detail) in [
+            (
+                "macos.data_volume",
+                m.data_volume.availability,
+                &m.data_volume.detail,
+            ),
+            (
+                "macos.memory_pressure",
+                m.memory_pressure.availability,
+                &m.memory_pressure.detail,
+            ),
+            ("macos.thermal", m.thermal.availability, &m.thermal.detail),
+            ("macos.fans", m.fans.availability, &m.fans.detail),
+            ("macos.launchd", m.launchd.availability, &m.launchd.detail),
+            ("macos.crashes", m.crashes.availability, &m.crashes.detail),
+            ("macos.updates", m.updates.availability, &m.updates.detail),
+            (
+                "macos.time_machine",
+                m.time_machine.availability,
+                &m.time_machine.detail,
+            ),
+            ("macos.runner", m.runner.availability, &m.runner.detail),
+            (
+                "macos.derived_data",
+                m.derived_data.availability,
+                &m.derived_data.detail,
+            ),
+            (
+                "macos.simulators",
+                m.simulators.availability,
+                &m.simulators.detail,
+            ),
+        ] {
+            rows.push((path.into(), availability, detail.clone()));
+        }
+        for ssd in &m.ssd {
+            rows.push((
+                format!("macos.ssd[{}]", ssd.device),
                 ssd.availability,
                 ssd.detail.clone(),
             ));
@@ -963,7 +1035,7 @@ fn kind(error: &reqwest::Error) -> String {
 /// an agent bug; the sample is dropped like a 400 instead of being sent.
 pub fn locally_valid(sample: &DeviceSampleV1) -> Result<(), (String, Option<String>)> {
     let body = serde_json::to_vec(sample).map_err(|e| (e.to_string(), None))?;
-    devices_ingest::parse(&body, DEVICE_ID, sample.observed_at_ms)
+    devices_ingest::parse(&body, &sample.device_id, sample.observed_at_ms)
         .map(|_| ())
         .map_err(|r| (r.code.to_string(), r.field))
 }
@@ -1004,7 +1076,8 @@ impl LocalCheck for Backlog {
     }
 }
 
-/// The checks the agent runs. Destructive cleanup is a later phase, never on Linux.
+/// The checks the agent runs everywhere. macOS adds `macos::CacheCleanup`; Linux has
+/// no destructive cleanup.
 pub fn local_checks() -> Vec<Box<dyn LocalCheck>> {
     vec![Box::new(Backlog)]
 }

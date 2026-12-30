@@ -22,6 +22,7 @@ import { ResourceState } from "./sections";
 import { GpuDetailsPanels } from "./gpu-details";
 import { HostMonitoringPanels } from "./host-monitoring";
 import { KvmPanels } from "./kvm";
+import { MacPanels } from "./mac";
 import { PlatformPanels } from "./platform";
 import { RangeToggle } from "./ui/range-toggle";
 import { Stat, StatGrid } from "./ui/stat";
@@ -354,6 +355,19 @@ export default function DevicesPage({
             <PlatformPanels
               platform={host.platform}
               dashboard={view.dashboard_refresh}
+              live={current}
+              history={history}
+              historyLoading={historyLoading}
+              historyError={historyError}
+              range={range}
+              setRange={setRange}
+              now={now}
+            />
+          )}
+
+          {remote && view && host.macos && (
+            <MacPanels
+              mac={host.macos}
               live={current}
               history={history}
               historyLoading={historyLoading}

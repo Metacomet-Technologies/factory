@@ -250,6 +250,7 @@ mod tests {
             clock: || Some(true),
             probe_timeout: Duration::from_millis(100),
             units: |_| Ok(vec![]),
+            mac: None,
         };
         Collector::new(sources, "6f1c2a9e-3b4d-4e8f-9a01-2c3d4e5f6a7b".into()).sample(NOW)
     }

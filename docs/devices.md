@@ -14,6 +14,9 @@ written remotely and its local flow is unchanged.
 Phase 3 reads factory-kvm, the PiKVM V4 Mini satellite, from kvmd over SSH; see
 [Phase 3: factory-kvm](#phase-3-factory-kvm).
 
+Phase 5 runs the same agent on factory-mac, the Mac mini CI satellite, as a
+launchd daemon; see [Phase 5: factory-mac](#phase-5-factory-mac).
+
 ## Sources
 
 | Reading | Source |
@@ -751,6 +754,103 @@ applesmc fans, all six T2 pieces present, the kiosk browser running as
 the last minute. The agent queue's default cap is now 384 MiB, so 7 days
 unsent still fits with the larger sample. Rollback is the Phase 2B rollback, or
 reinstalling the previous agent build.
+
+## Phase 5: factory-mac
+
+The devices agent runs on factory-mac (Mac mini M4, macOS 27) as the root
+launchd daemon `com.metacomet.factory-devices-agent` and posts the same v1
+samples every 15 s as `factory-mac`, plus the optional
+[`macos` block](devices-ingest.md#macos-block). How it reads macOS, its files
+and the offline cache cleanup are in
+[devices-ingest.md](devices-ingest.md#5-macos-agent-factory-mac). factory-mac
+was already a satellite in the fleet config, so factory-api needed no
+allowlist change: enrolling its token is enough.
+
+| Reading | Source on factory-mac | Shown as |
+| --- | --- | --- |
+| CPU, load, memory, swap, network, uptime, clock sync | kernel (`host_statistics64`, `sysctl`, `ntp_adjtime`) | the standard device panels and history |
+| Data volume free space | `getmntinfo` for `/System/Volumes/Data` (APFS container free) | Mac health stat, Mac history chart, the one alert |
+| Memory pressure | `kern.memorystatus_vm_pressure_level`, `kern.memorystatus_level` | stat, chart |
+| Thermal pressure | `powermetrics --samplers thermal` (root) | stat, chart |
+| Fans | none: `unsupported` | row with the reason |
+| SSD health | `diskutil info -plist disk0`: `SMARTStatus` | row; `Verified` healthy, `Failing` failing, anything else `unsupported`, never healthy |
+| Failed launchd jobs | `launchctl list`, system and the `agent` GUI domain | row, chart |
+| Crash reports | `.ips`/`.crash` in `/Library/Logs/DiagnosticReports` and the user's | row, chart |
+| Pending update or restart | `softwareupdate -l --no-scan` | row, chart |
+| Time Machine | `tmutil destinationinfo`, `status`, `latestbackup` | row; `unsupported` with no destination |
+| GitHub runner | `actions.runner.*` launchd job; `Runner.Listener` (online) and `Runner.Worker` (busy) processes | CI host panel, chart |
+| Xcode DerivedData | size of `~agent/Library/Developer/Xcode/DerivedData` | CI host panel, chart |
+| Simulators | `~agent/Library/Developer/CoreSimulator/Devices` | CI host panel, chart |
+
+The API returns these in `/v1/devices/factory-mac` (`device.macos`) and
+`/v1/devices/factory-mac/history` (`macos`, 24 h in memory). The kiosk's
+`/devices/factory-mac` shows a **Mac health** panel, a **CI host** panel and
+**Mac history** charts (free space, memory, thermal pressure, launchd jobs,
+crashes and updates, DerivedData and simulators, runner online and busy).
+`/v1/fleet` is unchanged. The only alert is
+[`devices:factory-mac:disk:low_free`](alerts.md#factory-mac-alert); factory-mac
+being off is only the fleet's `node:factory-mac` notice, and backfilled samples
+only fill the charts.
+
+Tests: `cargo test -p factory-devices-agent` covers the macOS parsers and the
+cleanup with fixture roots on any OS; on a Mac,
+`sudo target/debug/factory-devices-agent --discover --ci-user agent` prints
+each source's availability and checks one sample against the contract.
+
+### Install (Devon)
+
+Green main deploys factory-api first; an older factory-api ignores the
+`macos` block, so the order is safe, but the panels stay empty until
+`/v1/health` reports the new `git_sha`. factory-mac reaches factory-gpu's
+Serve on 443 under the existing `tag:factory` grant; no tailnet change is
+needed.
+
+Create the token in 1Password without it touching argv or the screen
+(`fdv1_` plus 43 base64url characters from 32 random bytes), then enroll its
+hash on factory-gpu:
+
+```sh
+python3 -c 'import base64, json, secrets; print(json.dumps({"title": "factory-mac devices token", "category": "API_CREDENTIAL", "fields": [{"id": "credential", "label": "credential", "type": "CONCEALED", "value": "fdv1_" + base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")}]}))' | op item create --vault Factory - >/dev/null
+op read 'op://Factory/factory-mac devices token/credential' | gpu-ssh 'sudo bash /home/agent/work/factory/deploy/install-factory-api.sh --enroll-device factory-mac'
+```
+
+Build as `agent` in a clean checkout on factory-mac (cloned once if missing),
+preflight, then install with the token on stdin:
+
+```sh
+ssh agent@factory-mac.bearded-pompano.ts.net 'zsh -lc "test -d ~/work/factory || git clone https://github.com/Metacomet-Technologies/factory.git ~/work/factory; cd ~/work/factory && test -z \"\$(git status --porcelain)\" && git fetch origin && git checkout -q main && git merge --ff-only origin/main && cargo build --release --locked -p factory-devices-agent"'
+ssh agent@factory-mac.bearded-pompano.ts.net 'sudo bash ~/work/factory/deploy/devices-agent-mac/install-devices-agent-mac.sh ~/work/factory/target/release/factory-devices-agent --check-only'
+op read 'op://Factory/factory-mac devices token/credential' | ssh agent@factory-mac.bearded-pompano.ts.net 'sudo bash ~/work/factory/deploy/devices-agent-mac/install-devices-agent-mac.sh ~/work/factory/target/release/factory-devices-agent'
+```
+
+The installer refuses any host but factory-mac and a binary not built from
+the clean checkout, runs the binary only as `agent`, writes the token
+root:wheel 0600 to `/usr/local/etc/factory-devices-agent/token`, loads the
+daemon and waits up to 30 s for `agent started`. It prints a backup path and
+the exact rollback command; save them. To update later, build again and rerun
+the install with `</dev/null` to keep the installed token. Then verify:
+
+```sh
+ssh agent@factory-mac.bearded-pompano.ts.net 'sudo launchctl print system/com.metacomet.factory-devices-agent | grep -E "state =|pid ="; sudo tail -n 5 /Library/Logs/factory-devices-agent.log; sudo grep -ciE "fdv1_|bearer|authorization" /Library/Logs/factory-devices-agent.log'
+curl -fsS https://factory-gpu.bearded-pompano.ts.net/v1/devices/factory-mac | jq '{health: .device.health.status, macos: .device.macos | {free: .data_volume.free_percent, thermal: .thermal.level, memory: .memory_pressure.level, ssd: [.ssd[] | {device, smart_status, availability}], runner: .runner | {label, online, busy}, derived_gib: ((.derived_data.bytes // 0) / 1073741824), simulators: .simulators.count, updates: .updates | {pending, restart_required}, time_machine: .time_machine.availability, fans: .fans.availability}}'
+```
+
+Expect `state = running`, a `discovered sources` log line, `0` from the grep,
+health not `stale`, thermal `nominal`, SSD `disk0` `Verified`, the runner
+`actions.runner.Metacomet-Technologies-ranger-stations.mac-mini` online, and
+fans `unsupported`. Then open
+`https://factory-gpu.bearded-pompano.ts.net/devices/factory-mac`.
+
+### Rollback
+
+```sh
+ssh agent@factory-mac.bearded-pompano.ts.net 'sudo bash ~/work/factory/deploy/devices-agent-mac/rollback-devices-agent-mac.sh /var/backups/factory-devices-agent-mac/SNAPSHOT'
+```
+
+Use the first install's snapshot to remove the daemon, binary, plist and log
+rotation; a later snapshot restores and restarts that earlier install. Add
+`--remove-token` to delete the token. The queue and log stay. Unenroll the
+credential on factory-gpu with the [Phase 2A rollback](#rollback).
 
 ## Rollback of the API
 
