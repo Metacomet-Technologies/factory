@@ -776,6 +776,7 @@ export interface components {
       observed_at_ms: number;
       platform?: components["schemas"]["Platform"] | null;
       power?: components["schemas"]["Power"] | null;
+      queue?: components["schemas"]["SampleQueue"] | null;
       /**
        * Format: int64
        * @description Only `1` is accepted.
@@ -1197,6 +1198,7 @@ export interface components {
        * @description Server clock when the last accepted sample arrived; null before the first one.
        */
       last_received_at_ms?: number | null;
+      queue?: components["schemas"]["QueueView"] | null;
       /** Format: int64 */
       seq?: number | null;
       session_id?: string | null;
@@ -1964,6 +1966,71 @@ export interface components {
     ProbeAvailability: "available" | "unsupported" | "error";
     /** @enum {string} */
     ProbeKind: "icmp" | "resolve" | "tcp_connect";
+    /**
+     * @description `ingest.queue`: a devices-agent queue report. The agent measures it just before
+     *     each live upload; backfilled samples never change it.
+     */
+    QueueView: {
+      /**
+       * Format: int64
+       * @description Unsent samples waiting on the device, not counting the upload that carried
+       *     this report.
+       */
+      backlog_samples: number;
+      /**
+       * Format: int64
+       * @description Since `since_ms`: samples never delivered because they failed the agent's
+       *     local contract check, could not be written to the queue, or factory-api
+       *     rejected them.
+       */
+      discarded_samples: number;
+      /**
+       * Format: int64
+       * @description Since `since_ms`: unsent samples the size cap evicted.
+       */
+      evicted_samples: number;
+      /**
+       * Format: int64
+       * @description Since `since_ms`: unsent samples deleted after 7 days.
+       */
+      expired_samples: number;
+      /**
+       * Format: int64
+       * @description The size cap; over it the oldest unsent samples are evicted first.
+       */
+      max_bytes: number;
+      /**
+       * Format: int64
+       * @description Device clock when the agent measured the queue.
+       */
+      observed_at_ms: number;
+      /**
+       * Format: int64
+       * @description Age of the oldest of them at `observed_at_ms`; null when the backlog is empty.
+       */
+      oldest_backlog_age_ms?: number | null;
+      /**
+       * Format: int64
+       * @description Server clock when the upload carrying this report arrived: the last upload
+       *     that got through.
+       */
+      received_at_ms: number;
+      /**
+       * Format: int64
+       * @description Device clock when the agent process started; the counters start there.
+       */
+      since_ms: number;
+      /**
+       * Format: int64
+       * @description Every sample in the queue file, sent (kept 24 h) or not.
+       */
+      stored_samples: number;
+      /**
+       * Format: int64
+       * @description Bytes the queue's rows and indexes use.
+       */
+      used_bytes: number;
+    };
     Ram: {
       available: components["schemas"]["Metric"];
       swap_free: components["schemas"]["Metric"];
@@ -2104,6 +2171,63 @@ export interface components {
       backup: components["schemas"]["BackupView"];
       clock: components["schemas"]["ClockView"];
       reboot: components["schemas"]["RebootView"];
+    };
+    /**
+     * @description `queue` in a sample: the devices-agent queue report. Every count is a
+     *     non-negative integer; the `*_samples` counters other than `backlog_samples` and
+     *     `stored_samples` start at `since_ms`.
+     */
+    SampleQueue: {
+      /**
+       * Format: int64
+       * @description Unsent samples, not counting the one this report travels with.
+       */
+      backlog_samples: number;
+      /**
+       * Format: int64
+       * @description Samples never delivered: failed the local check, not stored, or rejected.
+       */
+      discarded_samples: number;
+      /**
+       * Format: int64
+       * @description Unsent samples the size cap evicted.
+       */
+      evicted_samples: number;
+      /**
+       * Format: int64
+       * @description Unsent samples deleted after 7 days.
+       */
+      expired_samples: number;
+      /**
+       * Format: int64
+       * @description The queue's size cap in bytes.
+       */
+      max_bytes: number;
+      /**
+       * Format: int64
+       * @description Device clock when the queue was measured; at most 60 s ahead of the server.
+       */
+      observed_at_ms: number;
+      /**
+       * Format: int64
+       * @description Age of the oldest unsent sample at `observed_at_ms`; null when there is none.
+       */
+      oldest_backlog_age_ms?: number | null;
+      /**
+       * Format: int64
+       * @description Device clock when the agent process started.
+       */
+      since_ms: number;
+      /**
+       * Format: int64
+       * @description Every sample in the queue file, sent or not.
+       */
+      stored_samples: number;
+      /**
+       * Format: int64
+       * @description Bytes the rows and indexes use.
+       */
+      used_bytes: number;
     };
     Selection: {
       /** Format: int64 */

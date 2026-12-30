@@ -1410,6 +1410,8 @@ pub fn build(
             smart: Availability::Unsupported,
             detail: fast.mounts.as_ref().err().cloned(),
         },
+        // Measured at send time, never stored with the sample.
+        queue: None,
     };
     conform(&mut sample);
     sample

@@ -44,6 +44,10 @@ pub(crate) const EVICT_SYNCED_SQL: &str =
     "DELETE FROM samples WHERE id IN (SELECT id FROM samples ORDER BY id LIMIT ?1)";
 pub(crate) const STATUS_SQL: &str =
     "SELECT COUNT(*),MIN(observed_at_ms) FROM samples WHERE synced_at_ms IS NULL";
+/// Synced count, unsynced count, then the backlog without row ?1 and its oldest time.
+pub(crate) const REPORT_SQL: &str = "SELECT (SELECT COUNT(*) FROM samples WHERE synced_at_ms IS NOT NULL),(SELECT COUNT(*) FROM samples WHERE synced_at_ms IS NULL),COUNT(*),MIN(observed_at_ms) FROM samples WHERE synced_at_ms IS NULL AND id<>?1";
+pub(crate) const UNSYNCED_COUNT_SQL: &str =
+    "SELECT COUNT(*) FROM samples WHERE synced_at_ms IS NULL";
 
 /// One queued sample: its row, identity and request body as stored.
 #[derive(Debug, Clone)]
@@ -74,8 +78,25 @@ pub struct Retention {
     pub expired: u64,
     /// Unsynced (then synced) removed to get under the size cap, oldest first.
     pub evicted: u64,
+    /// Of `expired`, the unsynced ones: lost without being sent.
+    pub expired_unsynced: u64,
+    /// Of `evicted`, the unsynced ones: lost without being sent.
+    pub evicted_unsynced: u64,
     pub used_bytes: u64,
     pub file_bytes: u64,
+}
+
+/// The queue as an upload reports it (docs/devices-ingest.md, "Queue report").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Report {
+    /// Unsynced rows other than the one being sent.
+    pub backlog: u64,
+    /// The oldest of them.
+    pub oldest_observed_ms: Option<i64>,
+    /// Every row, synced or not.
+    pub stored: u64,
+    pub used_bytes: u64,
+    pub max_bytes: u64,
 }
 
 pub struct Queue {
@@ -176,6 +197,31 @@ impl Queue {
         Ok((count as u64, oldest))
     }
 
+    /// The queue while row `sending` is being sent: that row is not backlog.
+    pub fn report(&self, sending: i64) -> Result<Report> {
+        let (synced, unsynced, backlog, oldest): (i64, i64, i64, Option<i64>) = self
+            .db
+            .prepare_cached(REPORT_SQL)?
+            .query_row([sending], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+        Ok(Report {
+            backlog: backlog as u64,
+            oldest_observed_ms: oldest,
+            stored: (synced + unsynced) as u64,
+            used_bytes: self.pages()?.0,
+            max_bytes: self.max_bytes,
+        })
+    }
+
+    fn unsynced_count(&self) -> Result<u64> {
+        let count: i64 = self
+            .db
+            .prepare_cached(UNSYNCED_COUNT_SQL)?
+            .query_row([], |row| row.get(0))?;
+        Ok(count as u64)
+    }
+
     /// Bytes in use by rows and indexes, and the main file's size.
     fn pages(&self) -> Result<(u64, u64)> {
         let pragma = |name: &str| -> Result<u64> {
@@ -193,6 +239,7 @@ impl Queue {
     /// vacuum moves them to the end of the file and the WAL checkpoint truncates it.
     pub fn retain(&mut self, now: i64) -> Result<Retention> {
         let mut out = Retention::default();
+        let unsynced = self.unsynced_count()?;
         loop {
             let removed = self.db.prepare_cached(EXPIRE_SQL)?.execute(params![
                 now - SYNCED_RETENTION_MS,
@@ -204,11 +251,16 @@ impl Queue {
                 break;
             }
         }
+        if out.expired > 0 {
+            // Only this connection writes, so the difference is what expiry took.
+            out.expired_unsynced = unsynced.saturating_sub(self.unsynced_count()?);
+        }
         while self.pages()?.0 > self.max_bytes {
             let mut removed = self
                 .db
                 .prepare_cached(EVICT_UNSYNCED_SQL)?
                 .execute([EVICT_BATCH])?;
+            out.evicted_unsynced += removed as u64;
             if removed == 0 {
                 removed = self
                     .db
@@ -317,6 +369,23 @@ mod tests {
         let backlog: Vec<i64> = queue.backlog(10).unwrap().iter().map(|q| q.seq).collect();
         assert_eq!(backlog, [2, 3]);
         assert_eq!(queue.status().unwrap(), (2, Some(NOW + 2)));
+        // While seq 3 is sent, only seq 2 is backlog; seq 1 is synced but still stored.
+        let report = queue.report(ids[2]).unwrap();
+        assert_eq!(
+            (
+                report.backlog,
+                report.oldest_observed_ms,
+                report.stored,
+                report.max_bytes
+            ),
+            (1, Some(NOW + 2), 3, DEFAULT_MAX_BYTES)
+        );
+        assert!(report.used_bytes > 0 && report.used_bytes < DEFAULT_MAX_BYTES);
+        let report = queue.report(ids[1]).unwrap();
+        assert_eq!(
+            (report.backlog, report.oldest_observed_ms),
+            (1, Some(NOW + 3))
+        );
         let pragma = |name| -> String {
             queue
                 .db
@@ -374,6 +443,11 @@ mod tests {
 
         let done = queue.retain(NOW).unwrap();
         assert_eq!((done.expired, done.evicted), (1510, 0));
+        assert_eq!(
+            (done.expired_unsynced, done.evicted_unsynced),
+            (10, 0),
+            "only the unsent ones past 7 days were lost"
+        );
         let mut synced: Vec<i64> = (2001..=2010).collect();
         synced.push(5001);
         assert_eq!(seqs(&queue, true), synced);
@@ -414,12 +488,15 @@ mod tests {
         let first = 401 - left.len() as i64;
         assert_eq!(left, (first..=400).collect::<Vec<_>>(), "the newest stay");
         assert_eq!(done.evicted, 300 - left.len() as u64);
+        assert_eq!(done.evicted_unsynced, done.evicted);
 
         // Below what synced rows and the fixed pages need: every unsynced goes, then the
         // oldest synced.
         queue.max_bytes = full / 4;
         let done = queue.retain(NOW).unwrap();
         assert!(done.used_bytes <= queue.max_bytes, "{done:?}");
+        assert_eq!(done.evicted_unsynced, left.len() as u64, "{done:?}");
+        assert!(done.evicted > done.evicted_unsynced, "synced went too");
         assert!(seqs(&queue, false).is_empty());
         let synced = seqs(&queue, true);
         assert!(
@@ -451,6 +528,8 @@ mod tests {
             (UNSYNCED_SQL, vec![450], "samples", vec![]),
             (BACKLOG_SQL, vec![100], "samples", vec![]),
             (STATUS_SQL, vec![], "samples", vec![]),
+            (REPORT_SQL, vec![500], "samples", vec![]),
+            (UNSYNCED_COUNT_SQL, vec![], "samples", vec![]),
             (
                 EXPIRE_SQL,
                 vec![NOW - 24 * HOUR, NOW - 7 * 24 * HOUR, 500],

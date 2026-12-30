@@ -354,6 +354,44 @@ pub struct IngestView {
     /// Sequence gaps within a session since factory-api started.
     pub dropped_samples: i64,
     pub identity_conflict: bool,
+    /// The agent's local sample queue as its latest accepted live upload reported it
+    /// (docs/devices-ingest.md, "Queue report"). Null when that upload carried no
+    /// report (an agent built before queue reports) or before the first upload since
+    /// factory-api started. Null is never an empty queue.
+    #[serde(default)]
+    pub queue: Option<QueueView>,
+}
+
+/// `ingest.queue`: a devices-agent queue report. The agent measures it just before
+/// each live upload; backfilled samples never change it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct QueueView {
+    /// Server clock when the upload carrying this report arrived: the last upload
+    /// that got through.
+    pub received_at_ms: i64,
+    /// Device clock when the agent measured the queue.
+    pub observed_at_ms: i64,
+    /// Unsent samples waiting on the device, not counting the upload that carried
+    /// this report.
+    pub backlog_samples: i64,
+    /// Age of the oldest of them at `observed_at_ms`; null when the backlog is empty.
+    pub oldest_backlog_age_ms: Option<i64>,
+    /// Every sample in the queue file, sent (kept 24 h) or not.
+    pub stored_samples: i64,
+    /// Bytes the queue's rows and indexes use.
+    pub used_bytes: i64,
+    /// The size cap; over it the oldest unsent samples are evicted first.
+    pub max_bytes: i64,
+    /// Since `since_ms`: unsent samples the size cap evicted.
+    pub evicted_samples: i64,
+    /// Since `since_ms`: unsent samples deleted after 7 days.
+    pub expired_samples: i64,
+    /// Since `since_ms`: samples never delivered because they failed the agent's
+    /// local contract check, could not be written to the queue, or factory-api
+    /// rejected them.
+    pub discarded_samples: i64,
+    /// Device clock when the agent process started; the counters start there.
+    pub since_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]

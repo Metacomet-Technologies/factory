@@ -1429,6 +1429,99 @@ async fn old_factory_api_without_batch_endpoint_keeps_the_backlog() {
     assert_eq!(summary.rejected, 0);
 }
 
+/// Every live upload carries a fresh queue report that factory-api accepts; backfill
+/// never does. After a reconnect the backlog shows, then drains to zero.
+#[tokio::test]
+async fn live_uploads_report_the_queue_and_the_backlog_drains_to_zero() {
+    let (dir, session) = backlog(5).await;
+    let agent = start_in(dir, Fake::default(), vec![], quick()).await;
+    let reports = |fake: &Fake| -> Vec<Value> {
+        fake.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(s, _)| s["queue"].clone())
+            .collect()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // Drained: a live upload after the old session's backlog went says 0 waiting.
+    while !reports(&agent.fake)
+        .iter()
+        .skip(1)
+        .any(|q| q["backlog_samples"] == 0)
+    {
+        assert!(Instant::now() < deadline, "{:?}", reports(&agent.fake));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let seen: Vec<Value> = agent
+        .fake
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.0.clone())
+        .collect();
+    let requests = agent.fake.requests.lock().unwrap().clone();
+    let (summary, _, _) = agent.halt().await;
+
+    // The first live upload after the restart: the previous run's samples wait behind it.
+    let first = &seen[0]["queue"];
+    let backlog = first["backlog_samples"].as_i64().unwrap();
+    assert!(backlog >= 5, "{first}");
+    assert!(
+        first["stored_samples"].as_i64().unwrap() > backlog,
+        "{first}"
+    );
+    assert!(
+        first["oldest_backlog_age_ms"].as_i64().unwrap() > 0,
+        "{first}"
+    );
+    assert_eq!(first["max_bytes"], queue::DEFAULT_MAX_BYTES);
+    assert!(first["used_bytes"].as_i64().unwrap() > 0);
+    assert_eq!(first["observed_at_ms"], seen[0]["sent_at_ms"]);
+    assert_eq!(
+        (
+            &first["evicted_samples"],
+            &first["expired_samples"],
+            &first["discarded_samples"]
+        ),
+        (&json!(0), &json!(0), &json!(0))
+    );
+    // factory-api's own parser takes every report as sent.
+    for body in &seen {
+        let parsed = devices_ingest::parse(body.to_string().as_bytes(), DEVICE_ID, now_ms())
+            .unwrap_or_else(|r| panic!("{r:?}"));
+        let report = parsed.queue.expect("every live upload reports");
+        assert_eq!(serde_json::to_value(report).unwrap(), body["queue"]);
+    }
+    let drained = seen
+        .iter()
+        .skip(1)
+        .find(|s| s["queue"]["backlog_samples"] == 0)
+        .unwrap();
+    assert!(
+        drained["queue"]["oldest_backlog_age_ms"].is_null(),
+        "{drained}"
+    );
+    assert!(
+        requests
+            .iter()
+            .flatten()
+            .flatten()
+            .all(|s| s.get("queue").is_none()),
+        "backfill carries no report"
+    );
+    assert!(
+        requests
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|s| s["session_id"] == session.as_str()),
+        "the old backlog went through the batch endpoint"
+    );
+    assert!(summary.backfilled >= 5, "{summary:?}");
+}
+
 /// A rejected envelope splits the batch until the one bad sample is alone; only it is dropped.
 #[tokio::test]
 async fn rejected_batch_isolates_the_bad_sample() {

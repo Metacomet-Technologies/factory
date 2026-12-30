@@ -10,7 +10,9 @@
 //! that could not be sent are backfilled later in batches. It sends no commands and
 //! takes no remediation; offline self-checks act only on this host.
 use factory_api::devices::{self, Availability, ClockView, Drive, Filesystem, Metric, NamedMetric};
-use factory_api::devices_ingest::{self, DeviceSampleV1, SampleAgent, SampleMaintenance};
+use factory_api::devices_ingest::{
+    self, DeviceSampleV1, SampleAgent, SampleMaintenance, SampleQueue,
+};
 use factory_api::platform;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -18,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -268,6 +270,8 @@ impl Collector {
             )),
             maintenance,
             collector: host.collector,
+            // Measured at send time, never stored with the sample.
+            queue: None,
         };
         conform(&mut sample);
         sample
@@ -1117,6 +1121,57 @@ async fn pause(duration: Duration, shutdown: &CancellationToken) -> bool {
 
 type Shared = Arc<Mutex<Queue>>;
 
+/// Samples lost since the agent started, for the queue report.
+#[derive(Default)]
+struct Losses {
+    /// Unsent samples the size cap evicted.
+    evicted: AtomicU64,
+    /// Unsent samples deleted after 7 days.
+    expired: AtomicU64,
+    /// Failed the local check or could not be stored; the upload loop adds the ones
+    /// factory-api rejected (`Summary::rejected`).
+    discarded: AtomicU64,
+}
+
+impl Losses {
+    fn discard(&self) {
+        self.discarded.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The `queue` block for the live upload of row `sending`, measured now. None if
+/// the queue cannot be read; the sample still goes, without a report.
+async fn queue_report(
+    queue: &Shared,
+    losses: &Losses,
+    rejected: u64,
+    sending: i64,
+    since_ms: i64,
+    now: i64,
+) -> Option<SampleQueue> {
+    let report = match db(queue, move |q| q.report(sending)).await {
+        Ok(report) => report,
+        Err(error) => {
+            debug!(error = %error, "cannot measure the queue; sending without a report");
+            return None;
+        }
+    };
+    // The contract's integer range; a cap set above it reports as the maximum.
+    let count = |n: u64| n.min(MAX_INT as u64) as i64;
+    Some(SampleQueue {
+        observed_at_ms: now,
+        backlog_samples: count(report.backlog),
+        oldest_backlog_age_ms: report.oldest_observed_ms.map(|at| (now - at).max(0)),
+        stored_samples: count(report.stored),
+        used_bytes: count(report.used_bytes),
+        max_bytes: count(report.max_bytes),
+        evicted_samples: count(losses.evicted.load(Ordering::Relaxed)),
+        expired_samples: count(losses.expired.load(Ordering::Relaxed)),
+        discarded_samples: count(losses.discarded.load(Ordering::Relaxed) + rejected),
+        since_ms,
+    })
+}
+
 /// Queue work runs on a blocking thread, never on a runtime worker.
 async fn db<T: Send + 'static>(
     queue: &Shared,
@@ -1138,7 +1193,9 @@ pub async fn run(
 ) -> Summary {
     let queue: Shared = Arc::new(Mutex::new(queue));
     let ready = Arc::new(Notify::new());
-    let last_upload = Arc::new(AtomicI64::new(now_ms()));
+    let since_ms = now_ms();
+    let last_upload = Arc::new(AtomicI64::new(since_ms));
+    let losses = Arc::new(Losses::default());
     // The row of this process's latest sample; 0 until the first one is queued.
     let latest = Arc::new(AtomicI64::new(0));
     let mut seed = 0u64;
@@ -1152,7 +1209,7 @@ pub async fn run(
     );
     let sampling = {
         let (queue, ready, shutdown) = (queue.clone(), ready.clone(), shutdown.clone());
-        let latest = latest.clone();
+        let (latest, losses) = (latest.clone(), losses.clone());
         let fast = uploader.timing.fast;
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(fast);
@@ -1188,6 +1245,7 @@ pub async fn run(
                 }
                 if let Err((code, field)) = locally_valid(&sample) {
                     rejected += 1;
+                    losses.discard();
                     warn!(
                         seq = sample.seq,
                         code, field, "sample failed local contract check; dropped"
@@ -1199,6 +1257,7 @@ pub async fn run(
                     Ok(id) => latest.store(id, Ordering::Release),
                     Err(error) => {
                         store_failed += 1;
+                        losses.discard();
                         if store_failed == 1 || store_failed % 60 == 0 {
                             warn!(seq, failures = store_failed, error = %error, "cannot write sample to the queue; dropped");
                         }
@@ -1212,6 +1271,7 @@ pub async fn run(
     };
     let maintenance = {
         let (queue, last_upload, shutdown) = (queue.clone(), last_upload.clone(), shutdown.clone());
+        let losses = losses.clone();
         let every = uploader.timing.maintenance;
         let offline = uploader.timing.offline.as_millis() as i64;
         let mut checks = checks;
@@ -1228,6 +1288,12 @@ pub async fn run(
                 match db(&queue, move |q| q.retain(now)).await {
                     Ok(done) => {
                         evicted += done.evicted;
+                        losses
+                            .evicted
+                            .fetch_add(done.evicted_unsynced, Ordering::Relaxed);
+                        losses
+                            .expired
+                            .fetch_add(done.expired_unsynced, Ordering::Relaxed);
                         if done.evicted > 0 {
                             warn!(
                                 evicted = done.evicted,
@@ -1307,10 +1373,19 @@ pub async fn run(
         };
         let now = now_ms();
         if let Some(live) = newest.filter(|s| now - s.observed_at_ms <= LIVE_MS) {
-            let Some(body) = live.body_at(now) else {
+            let Some(mut body) = live.body_at(now) else {
                 damaged(&queue, &mut summary, &live).await;
                 continue;
             };
+            // Fresh on every attempt, so the backlog shown never lags a reconnect.
+            let report =
+                queue_report(&queue, &losses, summary.rejected, live.id, since_ms, now).await;
+            if let (Some(report), Some(object)) = (report, body.as_object_mut()) {
+                object.insert(
+                    "queue".into(),
+                    serde_json::to_value(report).expect("JSON serializes"),
+                );
+            }
             let body = serde_json::to_vec(&body).expect("JSON serializes");
             let verdict = tokio::select! {
                 _ = shutdown.cancelled() => break,

@@ -1093,6 +1093,136 @@ async fn clock_skew_is_flagged_on_the_view_without_an_alert() {
     api.server.abort();
 }
 
+/// A queue report measured at `at` with `backlog` unsent samples.
+fn queue(at: i64, backlog: i64) -> Value {
+    json!({
+        "observed_at_ms": at,
+        "backlog_samples": backlog,
+        "oldest_backlog_age_ms": if backlog > 0 { json!(backlog * 15_000) } else { Value::Null },
+        "stored_samples": 5_760 + backlog,
+        "used_bytes": 41_943_040,
+        "max_bytes": 402_653_184,
+        "evicted_samples": 0,
+        "expired_samples": 2,
+        "discarded_samples": 1,
+        "since_ms": at - 3_600_000,
+    })
+}
+
+#[tokio::test]
+async fn queue_report_comes_only_from_live_uploads_and_never_moves_back() {
+    let (dir, tokens) = setup();
+    enroll(&tokens, &[("factory-console", CONSOLE)]);
+    let api = serve(state(dir.path(), &tokens).await).await;
+    let pace = || tokio::time::sleep(Duration::from_millis(260));
+    let post = |seq: i64, report: Option<Value>| {
+        let mut body = sample(COMPLETE, SESSION_A, seq, now_ms() - 500);
+        if let Some(report) = report {
+            body["queue"] = report;
+        }
+        body
+    };
+    let held =
+        || async { api.get("/v1/devices/factory-console").await.1["ingest"]["queue"].clone() };
+
+    // An agent that does not report its queue: null, never an empty queue.
+    let (_, value) = api
+        .post("factory-console", Some(CONSOLE), &post(1, None))
+        .await;
+    assert_eq!(value["result"], "stored");
+    assert!(held().await.is_null());
+
+    // Reconnect after an outage: 40 unsent samples behind this one.
+    pace().await;
+    let reported = now_ms() - 400;
+    let (_, value) = api
+        .post(
+            "factory-console",
+            Some(CONSOLE),
+            &post(2, Some(queue(reported, 40))),
+        )
+        .await;
+    assert_eq!(value["result"], "stored", "{value}");
+    let view = held().await;
+    assert_eq!(view["backlog_samples"], 40);
+    assert_eq!(view["oldest_backlog_age_ms"], 600_000);
+    assert_eq!(view["stored_samples"], 5_800);
+    assert_eq!(view["max_bytes"], 402_653_184);
+    assert_eq!(view["expired_samples"], 2);
+    assert_eq!(view["discarded_samples"], 1);
+    assert_eq!(view["observed_at_ms"], reported);
+    let received = view["received_at_ms"].as_i64().unwrap();
+    assert!((reported - 1_000..=now_ms()).contains(&received), "{view}");
+
+    // A backfilled sample's report, even a newer one, changes nothing.
+    pace().await;
+    let mut backfill = sample(COMPLETE, SESSION_A, 3, now_ms() - 300);
+    backfill["queue"] = queue(now_ms(), 0);
+    let (status, value) = api.batch(CONSOLE, &[backfill]).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["results"][0]["result"], "stored");
+    assert_eq!(held().await, view);
+
+    // The backlog drained: the next live upload says so.
+    pace().await;
+    let (_, value) = api
+        .post(
+            "factory-console",
+            Some(CONSOLE),
+            &post(4, Some(queue(now_ms(), 0))),
+        )
+        .await;
+    assert_eq!(value["result"], "stored", "{value}");
+    let drained = held().await;
+    assert_eq!(drained["backlog_samples"], 0);
+    assert!(drained["oldest_backlog_age_ms"].is_null());
+
+    // A report measured before the one held never replaces it.
+    pace().await;
+    let (_, value) = api
+        .post(
+            "factory-console",
+            Some(CONSOLE),
+            &post(5, Some(queue(reported, 40))),
+        )
+        .await;
+    assert_eq!(value["result"], "stored", "{value}");
+    assert_eq!(held().await, drained);
+
+    // Malformed reports are refused with the contract's codes and field paths.
+    let mut negative = queue(now_ms(), 0);
+    negative["backlog_samples"] = (-1).into();
+    let mut missing = queue(now_ms(), 0);
+    missing.as_object_mut().unwrap().remove("max_bytes");
+    for (report, code, field) in [
+        (negative, "invalid_field", "queue.backlog_samples"),
+        (missing, "missing_field", "queue.max_bytes"),
+        (
+            queue(now_ms() + 120_000, 0),
+            "clock_skew",
+            "queue.observed_at_ms",
+        ),
+        (json!(7), "invalid_field", "queue"),
+    ] {
+        pace().await;
+        let (status, value) = api
+            .post("factory-console", Some(CONSOLE), &post(6, Some(report)))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"]["code"], code, "{value}");
+        assert_eq!(value["error"]["field"], field, "{value}");
+    }
+
+    // Downgraded to an agent without reports: the old numbers go.
+    pace().await;
+    let (_, value) = api
+        .post("factory-console", Some(CONSOLE), &post(7, None))
+        .await;
+    assert_eq!(value["result"], "stored");
+    assert!(held().await.is_null());
+    api.server.abort();
+}
+
 /// The complete fixture with the console platform block, before `sample` shifts it.
 fn with_platform() -> String {
     let mut value: Value = serde_json::from_str(COMPLETE).unwrap();

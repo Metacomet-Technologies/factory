@@ -93,6 +93,7 @@ All timestamps are integer Unix milliseconds UTC. All integers fit in
 | `maintenance.clock` | `ClockView` | yes | From `timedatectl`-equivalent sync state |
 | `maintenance.reboot` | `RebootView` | yes | Read-only copy of the published reboot status (MET-178), mapped field for field; reboot policy is not changed |
 | `collector` | `CollectorHealth` | yes | The agent's own fast/slow schedule and probe state |
+| `queue` | `SampleQueue` or null | no | The agent's local queue, measured for this upload ([Queue report](#queue-report)) |
 
 Server-owned fields are rejected with `400 server_owned_field` when present:
 `health`, `gpus`, `generated_at_ms`, `warnings`, `maintenance.services`,
@@ -225,6 +226,42 @@ a 24 h in-memory chart series, live and backfilled alike, in
 `/v1/devices/{id}/history` (`macos`, `macos_since_ms`; at most 360 points).
 Only the live block's `data_volume.free_percent` alerts
 ([alerts.md](alerts.md#factory-mac-alert)).
+
+### Queue report
+
+`queue` is optional in schema version 1: omission or null keeps older agents
+valid, and an older server ignores it as an unknown key. The Linux and macOS
+agents measure their [local queue](#agent-queue) just before every live upload
+attempt, retries included, and attach the report to that body only. Backfilled
+samples carry none: their stored body is unchanged. The schema is `SampleQueue`
+in `factory-api/openapi.json`. Every field is required and is an integer ≥ 0,
+except `oldest_backlog_age_ms`, which may be null.
+
+| Field | Meaning |
+| --- | --- |
+| `observed_at_ms` | Device clock when the agent measured the queue; at most 60 s in the future (`400 clock_skew`) |
+| `backlog_samples` | Unsent samples in the queue, not counting the one this upload carries |
+| `oldest_backlog_age_ms` | Age of the oldest of them at `observed_at_ms`; null when there are none |
+| `stored_samples` | Every sample in the queue file, sent (kept 24 h) or not |
+| `used_bytes`, `max_bytes` | Bytes the queue's rows and indexes use, and the size cap |
+| `evicted_samples` | Unsent samples the size cap deleted since `since_ms` |
+| `expired_samples` | Unsent samples deleted after 7 days since `since_ms` |
+| `discarded_samples` | Samples never delivered since `since_ms`: they failed the agent's local contract check, could not be written to the queue, or factory-api rejected them |
+| `since_ms` | Device clock when the agent process started; the three counters start there |
+
+A malformed block refuses the sample (`400 missing_field` or `invalid_field`
+at the `queue.*` path), like any other field.
+
+factory-api keeps the report from the newest accepted live sample in
+`/v1/devices/{id}` as `ingest.queue`, with `received_at_ms` (server clock) added:
+the last upload that got through. A report replaces the held one only when its
+`observed_at_ms` is newer. A live sample that carries no report sets
+`ingest.queue` to null, so a reinstalled older agent never shows the numbers of
+a newer one. Null means unknown, never an empty queue: the device runs an older
+agent, or nothing has uploaded since factory-api started (the report lives in
+memory only). Duplicate, out-of-order, expired and backfilled samples never
+change it. factory-gpu and factory-kvm have no devices-agent and always report
+`ingest` (or its queue) as null.
 
 ### Units and ranges
 
@@ -1566,6 +1603,11 @@ pages leave the file. A console sample is about 7 KiB with its
 An agent restart keeps the queue: the new process sends its own first sample
 live, then the previous run's unsent samples as backlog with their original
 `session_id` and `seq`.
+
+Each live upload reports the queue as it stands at that moment
+([Queue report](#queue-report)). Because the next live sample goes out every
+15 s while the backlog drains between them, the dashboard's backlog falls as
+batches land and reads zero on the first live upload after the last batch.
 
 ### Local self-checks
 

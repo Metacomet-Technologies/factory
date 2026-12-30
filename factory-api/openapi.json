@@ -957,6 +957,17 @@
               }
             ]
           },
+          "queue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SampleQueue",
+                "description": "The agent's local queue, measured just before this attempt was sent\n(docs/devices-ingest.md, \"Queue report\"). Optional. A live upload shows it as\n`ingest.queue`; a backfilled sample's report is ignored."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "schema_version": {
             "description": "Only `1` is accepted.",
             "example": 1,
@@ -2299,6 +2310,17 @@
             "type": [
               "integer",
               "null"
+            ]
+          },
+          "queue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/QueueView",
+                "description": "The agent's local sample queue as its latest accepted live upload reported it\n(docs/devices-ingest.md, \"Queue report\"). Null when that upload carried no\nreport (an agent built before queue reports) or before the first upload since\nfactory-api started. Null is never an empty queue."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "seq": {
@@ -4883,6 +4905,82 @@
         ],
         "type": "string"
       },
+      "QueueView": {
+        "description": "`ingest.queue`: a devices-agent queue report. The agent measures it just before\neach live upload; backfilled samples never change it.",
+        "properties": {
+          "backlog_samples": {
+            "description": "Unsent samples waiting on the device, not counting the upload that carried\nthis report.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "discarded_samples": {
+            "description": "Since `since_ms`: samples never delivered because they failed the agent's\nlocal contract check, could not be written to the queue, or factory-api\nrejected them.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "evicted_samples": {
+            "description": "Since `since_ms`: unsent samples the size cap evicted.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "expired_samples": {
+            "description": "Since `since_ms`: unsent samples deleted after 7 days.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "max_bytes": {
+            "description": "The size cap; over it the oldest unsent samples are evicted first.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "observed_at_ms": {
+            "description": "Device clock when the agent measured the queue.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "oldest_backlog_age_ms": {
+            "description": "Age of the oldest of them at `observed_at_ms`; null when the backlog is empty.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "received_at_ms": {
+            "description": "Server clock when the upload carrying this report arrived: the last upload\nthat got through.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "since_ms": {
+            "description": "Device clock when the agent process started; the counters start there.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "stored_samples": {
+            "description": "Every sample in the queue file, sent (kept 24 h) or not.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "used_bytes": {
+            "description": "Bytes the queue's rows and indexes use.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "received_at_ms",
+          "observed_at_ms",
+          "backlog_samples",
+          "stored_samples",
+          "used_bytes",
+          "max_bytes",
+          "evicted_samples",
+          "expired_samples",
+          "discarded_samples",
+          "since_ms"
+        ],
+        "type": "object"
+      },
       "Ram": {
         "properties": {
           "available": {
@@ -5262,6 +5360,76 @@
           "backup",
           "clock",
           "reboot"
+        ],
+        "type": "object"
+      },
+      "SampleQueue": {
+        "description": "`queue` in a sample: the devices-agent queue report. Every count is a\nnon-negative integer; the `*_samples` counters other than `backlog_samples` and\n`stored_samples` start at `since_ms`.",
+        "properties": {
+          "backlog_samples": {
+            "description": "Unsent samples, not counting the one this report travels with.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "discarded_samples": {
+            "description": "Samples never delivered: failed the local check, not stored, or rejected.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "evicted_samples": {
+            "description": "Unsent samples the size cap evicted.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "expired_samples": {
+            "description": "Unsent samples deleted after 7 days.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "max_bytes": {
+            "description": "The queue's size cap in bytes.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "observed_at_ms": {
+            "description": "Device clock when the queue was measured; at most 60 s ahead of the server.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "oldest_backlog_age_ms": {
+            "description": "Age of the oldest unsent sample at `observed_at_ms`; null when there is none.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "since_ms": {
+            "description": "Device clock when the agent process started.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "stored_samples": {
+            "description": "Every sample in the queue file, sent or not.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "used_bytes": {
+            "description": "Bytes the rows and indexes use.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "observed_at_ms",
+          "backlog_samples",
+          "stored_samples",
+          "used_bytes",
+          "max_bytes",
+          "evicted_samples",
+          "expired_samples",
+          "discarded_samples",
+          "since_ms"
         ],
         "type": "object"
       },

@@ -65,6 +65,8 @@ pub struct Sample {
     pub observed_at_ms: i64,
     pub sent_at_ms: i64,
     pub host: HostSnapshot,
+    /// The agent's queue report; only a live upload applies it.
+    pub queue: Option<SampleQueue>,
 }
 
 impl Sample {
@@ -216,6 +218,31 @@ fn null_unless_available(
         }
     }
     Ok(())
+}
+
+/// The optional `queue` report: the agent's queue as measured just before this
+/// attempt was sent (docs/devices-ingest.md, "Queue report").
+fn queue_report(root: &Map<String, Value>) -> Result<Option<SampleQueue>, Rejection> {
+    let Some(value) = root.get("queue").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let queue = object(value, "queue")?;
+    let count = |key: &str| integer(field(queue, "queue", key)?, &join("queue", key));
+    Ok(Some(SampleQueue {
+        observed_at_ms: count("observed_at_ms")?,
+        backlog_samples: count("backlog_samples")?,
+        oldest_backlog_age_ms: opt_integer(
+            field(queue, "queue", "oldest_backlog_age_ms")?,
+            "queue.oldest_backlog_age_ms",
+        )?,
+        stored_samples: count("stored_samples")?,
+        used_bytes: count("used_bytes")?,
+        max_bytes: count("max_bytes")?,
+        evicted_samples: count("evicted_samples")?,
+        expired_samples: count("expired_samples")?,
+        discarded_samples: count("discarded_samples")?,
+        since_ms: count("since_ms")?,
+    }))
 }
 
 struct Reader {
@@ -912,6 +939,7 @@ fn parse_value(root: &Value, path_id: &str, received_at_ms: i64) -> Result<Sampl
     };
     let (backup, clock, reboot) = reader.maintenance(root)?;
     let collector = reader.collector(root)?;
+    let queue = queue_report(root)?;
     if device_id != path_id {
         return Err(bad(
             "device_mismatch",
@@ -922,6 +950,10 @@ fn parse_value(root: &Value, path_id: &str, received_at_ms: i64) -> Result<Sampl
     for (name, at) in [
         ("observed_at_ms", observed_at_ms),
         ("sent_at_ms", sent_at_ms),
+        (
+            "queue.observed_at_ms",
+            queue.as_ref().map_or(0, |q| q.observed_at_ms),
+        ),
     ] {
         if at > received_at_ms + MAX_FUTURE_MS {
             return Err(bad(
@@ -970,6 +1002,7 @@ fn parse_value(root: &Value, path_id: &str, received_at_ms: i64) -> Result<Sampl
         observed_at_ms,
         sent_at_ms,
         host,
+        queue,
     })
 }
 
@@ -1066,6 +1099,56 @@ pub struct DeviceSampleV1 {
     pub macos: Option<crate::macos::MacOs>,
     pub maintenance: SampleMaintenance,
     pub collector: CollectorHealth,
+    /// The agent's local queue, measured just before this attempt was sent
+    /// (docs/devices-ingest.md, "Queue report"). Optional. A live upload shows it as
+    /// `ingest.queue`; a backfilled sample's report is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<SampleQueue>,
+}
+
+/// `queue` in a sample: the devices-agent queue report. Every count is a
+/// non-negative integer; the `*_samples` counters other than `backlog_samples` and
+/// `stored_samples` start at `since_ms`.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize, ToSchema)]
+pub struct SampleQueue {
+    /// Device clock when the queue was measured; at most 60 s ahead of the server.
+    pub observed_at_ms: i64,
+    /// Unsent samples, not counting the one this report travels with.
+    pub backlog_samples: i64,
+    /// Age of the oldest unsent sample at `observed_at_ms`; null when there is none.
+    pub oldest_backlog_age_ms: Option<i64>,
+    /// Every sample in the queue file, sent or not.
+    pub stored_samples: i64,
+    /// Bytes the rows and indexes use.
+    pub used_bytes: i64,
+    /// The queue's size cap in bytes.
+    pub max_bytes: i64,
+    /// Unsent samples the size cap evicted.
+    pub evicted_samples: i64,
+    /// Unsent samples deleted after 7 days.
+    pub expired_samples: i64,
+    /// Samples never delivered: failed the local check, not stored, or rejected.
+    pub discarded_samples: i64,
+    /// Device clock when the agent process started.
+    pub since_ms: i64,
+}
+
+impl SampleQueue {
+    fn view(&self, received_at_ms: i64) -> crate::devices::QueueView {
+        crate::devices::QueueView {
+            received_at_ms,
+            observed_at_ms: self.observed_at_ms,
+            backlog_samples: self.backlog_samples,
+            oldest_backlog_age_ms: self.oldest_backlog_age_ms,
+            stored_samples: self.stored_samples,
+            used_bytes: self.used_bytes,
+            max_bytes: self.max_bytes,
+            evicted_samples: self.evicted_samples,
+            expired_samples: self.expired_samples,
+            discarded_samples: self.discarded_samples,
+            since_ms: self.since_ms,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, serde::Deserialize, ToSchema)]
@@ -1152,6 +1235,7 @@ pub struct Remote {
     agent_version: Option<String>,
     clock_skew_ms: Option<i64>,
     dropped: i64,
+    queue: Option<crate::devices::QueueView>,
     sessions: BTreeMap<String, (Option<String>, i64)>,
     changes: VecDeque<i64>,
     conflict_until: i64,
@@ -1175,6 +1259,24 @@ impl Remote {
                 .is_some_and(|skew| skew.abs() > CLOCK_SKEW_FLAG_MS),
             dropped_samples: self.dropped,
             identity_conflict: self.conflict_hosts.is_some(),
+            queue: self.queue.clone(),
+        }
+    }
+
+    /// An accepted live sample's queue report replaces an older one. A sample without
+    /// a report clears it, so an older agent never shows a previous agent's numbers.
+    fn apply_queue(&mut self, report: Option<&SampleQueue>, received_at_ms: i64) {
+        match report {
+            None => self.queue = None,
+            Some(report) => {
+                if self
+                    .queue
+                    .as_ref()
+                    .is_none_or(|held| report.observed_at_ms > held.observed_at_ms)
+                {
+                    self.queue = Some(report.view(received_at_ms));
+                }
+            }
         }
     }
 
@@ -1590,6 +1692,7 @@ impl crate::AppState {
             remote.received_at_ms = Some(received_at_ms);
             remote.agent_version = Some(sample.agent_version.clone());
             remote.clock_skew_ms = Some(sample.sent_at_ms - received_at_ms);
+            remote.apply_queue(sample.queue.as_ref(), received_at_ms);
             fresh.then(|| {
                 let view = DeviceView {
                     generated_at_ms: received_at_ms,
