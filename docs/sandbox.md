@@ -126,7 +126,8 @@ so the retained GPU subset changes when replaying old fixtures later.
 Reopening a seed database is refused; repeated `up` does not reseed it.
 
 The `nvidia-smi` shim supplies GPU 0, 9255/12288 MiB, 65% utilization, 62 °C and
-135.5 W. The `tailscale` shim reports only the synthetic sandbox node, including
+135.5 W, plus the extended fields (170 W limit, P2, PCIe gen 1 x16 of gen 4 x16,
+an `[N/A]` decoder and `sw_power_cap`) and one `ollama` compute process. The `tailscale` shim reports only the synthetic sandbox node, including
 minimal `whois` JSON. A `timedatectl` shim returns `yes` for the exact NTP check
 so synthetic ingestion can run; it does not assert host clock synchronization.
 Background traffic sends one request every two seconds through meter. API SSE

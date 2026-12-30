@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$*" == '--query-gpu=index,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw --format=csv,noheader,nounits' ]] || exit 1
-printf '0, 9255, 12288, 65, 62, 135.5\n'
+case "$*" in
+    '--query-gpu=index,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,power.limit,fan.speed,pstate,clocks.current.graphics,clocks.max.graphics,clocks.current.sm,clocks.max.sm,clocks.current.memory,clocks.max.memory,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max,utilization.encoder,utilization.decoder,clocks_event_reasons.active --format=csv,noheader,nounits')
+        printf '0, 9255, 12288, 65, 62, 135.5, 170.00, 41, P2, 1890, 2145, 1890, 2145, 7501, 7501, 1, 4, 16, 16, 0, [N/A], 0x0000000000000004\n' ;;
+    '--query-compute-apps=pid,process_name,used_gpu_memory --format=csv,noheader,nounits')
+        printf '4242, /usr/local/bin/ollama, 9120\n' ;;
+    *) exit 1 ;;
+esac

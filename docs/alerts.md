@@ -50,7 +50,7 @@ Page links use `https://factory-gpu.bearded-pompano.ts.net` with these paths:
 
 | Message | Path |
 | --- | --- |
-| Node, GPU temperature, or unclean shutdown | `/devices/<node>` |
+| Node, any `gpu:` alert, or unclean shutdown | `/devices/<node>` |
 | Console watchdog | `/devices/factory-gpu` |
 | Network | `/network` |
 | UPS alert or UPS control audit | `/ups` |
@@ -87,6 +87,9 @@ test in `#factory-alerts`. Payload tests do not prove Slack's rendered layout.
 | `node:<name>` | Tailscale reports the node offline for 5 min | critical | fleet collector (`tailscale status`) |
 | `service:<node>/<service>` | the service fails 3 consecutive fleet checks (> 2) | warning | fleet collector |
 | `gpu:temperature` | GPU 0 is above 85 °C for 2 min | critical | meter `/meter/gpu` sample (15 s) |
+| `gpu:unavailable` | `nvidia-smi` has failed in every sample for 2 min and at least 4 samples in a row; the summary says whether the GPU is also gone from PCI; clears after 2 min of successful samples | critical | meter `/meter/gpu/details` sampler status and PCI presence |
+| `gpu:hw_slowdown` | `hw_slowdown`, `hw_thermal_slowdown` or `hw_power_brake_slowdown` is active in every GPU 0 sample for 5 min; clears after 2 min without them | warning | meter `/meter/gpu/details/history` clock event reasons |
+| `gpu:xid` | a new `NVRM: Xid` kernel log line appears in the current boot; summary gives the Xid code(s), the count and the newest line; clears after 30 min without a new Xid line | warning | `journalctl -k` (current boot) |
 | `meter:sync` | no successful meter sync for 5 min (10 cycles) | warning | factory-api meter sync |
 | `pricing:<family>:<model>` | `pricing.changed`: a new reference model is pending | info | pricing DB |
 | `backup:status` | status is unavailable/unreadable, a backup or off-site push failed, a pending marker is stuck for 2 h, local success is older than 26 h, or the off-site recovery point is older than 26 h | warning | `/var/lib/factory-backup-status/status.json` |
@@ -98,6 +101,62 @@ test in `#factory-alerts`. Payload tests do not prove Slack's rendered layout.
 | `network:speedtest_failing` | the 3 most recent speed tests all failed or timed out; clears on the next `ok` test | warning | `net_speed_tests` |
 | `retention:api`, `retention:meter` | 365-day request retention has skipped or failed for 24 h (`skipped_since_ms`); clears on a run that is allowed to prune | warning | API `/v1/health` `retention`; meter `/meter/health` `maintenance.retention` |
 | watchdog | factory-gpu health fails 5 consecutive minutes | critical | factory-console |
+
+### GPU alerts
+
+Each `gpu:` key is one alert at a time, posted once when it opens and resolved
+in its thread. The GPU source is unavailable only when the temperature sample,
+meter's GPU details and the kernel log are all unreadable; otherwise each key
+holds its own open alert while its own input is unreadable or stale (older
+than 2 min) and neither fires nor clears.
+
+- `gpu:unavailable` counts meter's failing streak, which meter keeps per 15 s
+  sample: the first failure time and the consecutive failures. It fires at 2 min
+  and 4 samples, so one failed or slow `nvidia-smi` never pages. A success resets
+  the streak. The summary starts with `GPU not present on PCI` when no NVIDIA
+  display controller (vendor `0x10de`, class `0x03xxxx`) is listed under
+  `/sys/bus/pci/devices` (fallen off the bus); otherwise it gives the
+  `nvidia-smi` error and the PCI address the GPU is still at. It clears after
+  2 min of continuous successful samples with the GPU present; any failure
+  restarts that 2 min. A missing reading alone (meter down, stale sample) is
+  not this alert.
+- `gpu:hw_slowdown` reads meter's in-memory detail history. A run starts at the
+  first sample of the newest stretch where every sample has a hardware slowdown
+  bit; a sample without one, or a gap of more than 60 s between samples, ends
+  it. It fires when the run is 5 min old, never on a blip. While open, a short
+  clear spell or a new short run keeps it open; it clears after 2 min of
+  samples without those bits. `sw_power_cap`, `sw_thermal_slowdown`,
+  `gpu_idle`, `sync_boost`, `applications_clocks_setting` and
+  `display_clock_setting` are chart only.
+- `gpu:xid` reads `journalctl --dmesg --boot --output=json --grep=Xid` every
+  30 s and keeps the `NVRM: Xid` lines (journald may split `NVRM` into
+  `SYSLOG_IDENTIFIER`; it is put back). Each read continues after the last
+  cursor it read, at most 200 lines at a time. The first read after deployment records a baseline: lines already in
+  the journal never alert. Earlier boots are never read; after a reboot, every
+  Xid line of the new boot is new, including lines logged before factory-api
+  started. A line alerts once: the cursor and the newest line time are kept in
+  `alerts.json`, so a restart does not repeat it. New lines while it is open
+  keep it open without another post.
+
+**Journal access.** `factory-api.service` runs with
+`SupplementaryGroups=systemd-journal`, which lets it read the journal
+(`journalctl -k`) and nothing else: no journal writes, no `/dev/kmsg`, no root.
+`install-factory-api.sh` installs that unit from the repository, so the
+auto-deploy timer applies it with the binary. Without the group, `journalctl`
+shows only factory-api's own journal, and with `--grep` it says nothing about
+that. So each read first asks for one kernel message of the current boot
+without `--grep`; when none is visible the journal counts as unreadable (logged
+once as `kernel Xid lines unreadable`) and `gpu:xid` holds instead of reporting
+a false all-clear. meter, which serves the
+tailnet on `0.0.0.0:11434`, gets no extra privilege.
+
+**Advisory flags, never paged.** `GET /v1/gpu` `details.flags` and the kiosk
+verdict strip show `pstate_not_idle` when GPU 0 utilization has stayed at or
+below 5 % for 5 min and every sample in the last 2 min of that stretch reports a
+P-state above P8 (P0 to P7); P8 or deeper (P12) is fine. They show
+`hw_slowdown` as soon as a hardware slowdown run is active, before the alert's
+5 min. PCIe current versus max is shown, not flagged: the driver drops the link
+to gen 1 when the bus is idle, so the comparison means something only under load.
 
 ### Unclean shutdown notice (MET-217)
 
@@ -160,7 +219,9 @@ for detection ownership, tests, and the independent off-house monitoring require
 State lives in `/var/lib/factory-api/alerts.json` (0600, written atomically with
 fsync + rename, in the service's `StateDirectory`). It holds open alerts with
 their Slack `ts`, the last 20 cleared alerts, per-drive unsafe-shutdown baselines,
-and pending recovery replies, parent updates, and shutdown notices.
+the kernel Xid read position (boot ID, journal cursor, newest line time and when
+new Xid lines last arrived), and pending recovery replies, parent updates, and
+shutdown notices.
 It is not in SQLite (the cache DB is due for its MET-92
 rebuild). An unreadable file is moved aside as `alerts.json.corrupt-<ms>`.
 
@@ -179,8 +240,10 @@ messages. MET-253 does not change SQLite schemas or the ambiguous acceptance
 window: a Slack timeout, or a crash after Slack accepts a post but before its
 acknowledgement is saved, can still cause a duplicate. Local state and Slack do
 not share a transaction.
-Pending condition timers (5 min offline, 2 min hot) and
-consecutive-failure counts restart with the process.
+Pending condition timers (5 min offline, 2 min hot, the 2 min GPU recovery
+holds) and consecutive-failure counts restart with the process. The
+`gpu:unavailable` streak and `gpu:hw_slowdown` run come from meter and restart
+with meter instead.
 
 | Setting | Default |
 | --- | --- |

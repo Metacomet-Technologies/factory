@@ -168,6 +168,11 @@ pub struct Gpu {
     pub current: Option<GpuCurrent>,
     pub loaded_models: Vec<String>,
     pub history: Vec<GpuHistory>,
+    /// Extended telemetry: power limit, fan, P-state, clocks, PCIe link, encoder and
+    /// decoder, clock event reasons, compute processes, sampler health and flags.
+    /// Null when meter's details endpoint is unreachable.
+    #[serde(default)]
+    pub details: Option<crate::gpu::GpuDetails>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Selection {

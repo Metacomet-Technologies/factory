@@ -40,6 +40,16 @@ const SERVICE_FAILURES: u32 = 3;
 const GPU_LIMIT_C: f64 = 85.0;
 const GPU_HOT_MS: i64 = 2 * 60_000;
 const GPU_SAMPLE_MAX_AGE_MS: i64 = 2 * 60_000;
+/// nvidia-smi failing for 2 min and at least 4 samples; PCI presence only shapes the summary.
+const GPU_UNAVAILABLE_MS: i64 = 2 * 60_000;
+const GPU_UNAVAILABLE_SAMPLES: u32 = 4;
+/// Hardware clock slowdown active in every sample for 5 min.
+const GPU_SLOWDOWN_MS: i64 = 5 * 60_000;
+/// Both clear only after 2 min of continuous recovery.
+const GPU_RECOVERED_MS: i64 = 2 * 60_000;
+/// An Xid alert clears after 30 min without a new Xid line.
+const GPU_XID_QUIET_MS: i64 = 30 * 60_000;
+pub const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 /// Meter sync runs every 30 s; ten missed cycles is a gap.
 const METER_GAP_MS: i64 = 5 * 60_000;
 const BACKUP_STALE_MS: i64 = 26 * 3_600_000;
@@ -204,6 +214,12 @@ pub struct Signals {
     pub fleet_discovered: bool,
     /// Latest GPU 0 sample: (ts_ms, temperature_c).
     pub gpu: Option<(i64, f64)>,
+    /// Meter's GPU sampler health and the hardware slowdown run; None when meter's
+    /// GPU details cannot be read.
+    pub gpu_health: Option<GpuHealth>,
+    /// The current boot's "NVRM: Xid" kernel lines after the stored cursor; None when
+    /// the journal cannot be read.
+    pub xid: Option<crate::gpu::XidRead>,
     pub meter_synced_at_ms: Option<i64>,
     /// (family, pending model id) for every family with a pending reference change.
     pub pricing_pending: Option<Vec<(String, String)>>,
@@ -220,6 +236,12 @@ pub struct Signals {
     pub network: Option<NetworkAlertInput>,
     /// Request retention per side ("api", "meter"); None when unreadable.
     pub retention: Vec<(&'static str, Option<crate::types::RequestRetention>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GpuHealth {
+    pub status: shared::GpuSamplerStatus,
+    pub slowdown: crate::gpu::Slowdown,
 }
 
 enum Verdict {
@@ -274,6 +296,22 @@ struct Stored {
     outbox: Vec<Recovery>,
     ups_test_result: Option<String>,
     unsafe_shutdowns: BTreeMap<String, u64>,
+    xid: Option<XidMark>,
+}
+
+/// How far the kernel Xid lines have been read. Lines at or before `after_us` (the
+/// first read's time, or the start of a new boot) or before `cursor` never alert,
+/// so a restart does not repeat an Xid and old lines from before deployment stay quiet.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct XidMark {
+    boot_id: String,
+    cursor: Option<String>,
+    after_us: i64,
+    /// When new Xid lines last arrived, and their summary.
+    #[serde(default)]
+    seen_ms: Option<i64>,
+    #[serde(default)]
+    summary: Option<String>,
 }
 
 pub struct Engine {
@@ -492,6 +530,9 @@ impl Message {
                     summary.strip_prefix("backup: ").unwrap_or(summary),
                 ),
                 "deploy:stale" => ("Auto-deploy stale", summary),
+                "gpu:xid" => ("NVIDIA Xid error", summary),
+                "gpu:unavailable" => ("GPU unavailable", summary),
+                "gpu:hw_slowdown" => ("GPU hardware slowdown", summary),
                 "deploy:main_red" => ("main failed CI", summary),
                 "deploy:failed" => ("Auto-deploy rolled back", summary),
                 "clock:ntp" => (
@@ -533,7 +574,7 @@ impl Message {
             })
             .unwrap_or("factory-gpu");
         let (path, page) = if key.starts_with("node:")
-            || key == "gpu:temperature"
+            || key.starts_with("gpu:")
             || key.starts_with("devices:unsafe_shutdowns:")
         {
             let segment: String = node
@@ -878,6 +919,188 @@ impl Engine {
             self.clear(open, now);
         }
         newly
+    }
+    /// The (boot, cursor) the next Xid read continues after, once one line was read.
+    pub fn xid_cursor(&self) -> Option<(String, String)> {
+        let mark = self.stored.xid.as_ref()?;
+        Some((mark.boot_id.clone(), mark.cursor.clone()?))
+    }
+    /// Temperature, nvidia-smi/PCI availability, sustained hardware slowdown and
+    /// kernel Xid errors. Each part holds its own open alert while its input is
+    /// unreadable; the source is unavailable only when all three inputs are.
+    fn gpu_findings(&mut self, now: i64, signals: &Signals) -> Option<Findings> {
+        let temperature = signals
+            .gpu
+            .filter(|(ts, t)| now - ts <= GPU_SAMPLE_MAX_AGE_MS && t.is_finite());
+        if temperature.is_none() && signals.gpu_health.is_none() && signals.xid.is_none() {
+            return None;
+        }
+        let mut out = Findings::new();
+        let key = "gpu:temperature".to_string();
+        match temperature {
+            Some((_, temperature)) if temperature <= GPU_LIMIT_C => {
+                self.pending_since.remove(&key);
+            }
+            Some((_, temperature)) if self.held(&key, now, GPU_HOT_MS) => {
+                let summary = format!("GPU temperature {temperature:.0} °C, above 85 °C for 2 min");
+                out.insert(key, Verdict::Fire(AlertSeverity::Critical, summary));
+            }
+            // Hot but not yet for 2 min, or no fresh sample: keep the current state.
+            _ => {
+                out.insert(key, Verdict::Hold);
+            }
+        }
+        match &signals.gpu_health {
+            Some(health)
+                if now - health.status.checked_at_ms.unwrap_or(i64::MIN / 2)
+                    <= GPU_SAMPLE_MAX_AGE_MS =>
+            {
+                self.gpu_unavailable(now, &health.status, &mut out);
+                self.gpu_slowdown(now, &health.slowdown, &mut out);
+            }
+            _ => {
+                out.insert("gpu:unavailable".into(), Verdict::Hold);
+                out.insert("gpu:hw_slowdown".into(), Verdict::Hold);
+            }
+        }
+        match &signals.xid {
+            Some(read) => self.gpu_xid(now, read, &mut out),
+            None => {
+                out.insert("gpu:xid".into(), Verdict::Hold);
+            }
+        }
+        Some(out)
+    }
+    /// Called while `key`'s condition is absent: an open alert clears once that has
+    /// held for GPU_RECOVERED_MS and is kept open until then.
+    fn gpu_recovery(&mut self, key: &str, now: i64, out: &mut Findings) {
+        let clear = format!("{key}:clear");
+        if self.alert_open(key) && !self.held(&clear, now, GPU_RECOVERED_MS) {
+            out.insert(key.into(), Verdict::Hold);
+        } else {
+            self.pending_since.remove(&clear);
+        }
+    }
+    fn gpu_unavailable(&mut self, now: i64, status: &shared::GpuSamplerStatus, out: &mut Findings) {
+        let key = "gpu:unavailable";
+        match status.nvidia_smi.as_str() {
+            "failed" => {
+                self.pending_since.remove(&format!("{key}:clear"));
+                let since = status.failing_since_ms.unwrap_or(now);
+                if status.consecutive_failures < GPU_UNAVAILABLE_SAMPLES
+                    || now - since < GPU_UNAVAILABLE_MS
+                {
+                    out.insert(key.into(), Verdict::Hold);
+                    return;
+                }
+                let failing = format!(
+                    "nvidia-smi failing for {} ({} samples): {}",
+                    duration(now - since),
+                    status.consecutive_failures,
+                    one_line(status.error.as_deref().unwrap_or("unknown error"), 200)
+                );
+                let summary = match status.pci_present {
+                    Some(false) => format!(
+                        "GPU not present on PCI (no NVIDIA display device in /sys/bus/pci/devices); {failing}"
+                    ),
+                    Some(true) => format!(
+                        "{failing}; GPU still present on PCI at {}",
+                        status.pci_devices.join(", ")
+                    ),
+                    None => failing,
+                };
+                out.insert(key.into(), Verdict::Fire(AlertSeverity::Critical, summary));
+            }
+            "ok" if status.pci_present != Some(false) => self.gpu_recovery(key, now, out),
+            _ => {
+                out.insert(key.into(), Verdict::Hold);
+            }
+        }
+    }
+    fn gpu_slowdown(&mut self, now: i64, slowdown: &crate::gpu::Slowdown, out: &mut Findings) {
+        use crate::gpu::Slowdown;
+        let key = "gpu:hw_slowdown";
+        match slowdown {
+            Slowdown::Unknown => {
+                out.insert(key.into(), Verdict::Hold);
+            }
+            Slowdown::Active { since_ms, reasons } => {
+                self.pending_since.remove(&format!("{key}:clear"));
+                let verdict = if now - since_ms >= GPU_SLOWDOWN_MS {
+                    Verdict::Fire(
+                        AlertSeverity::Warning,
+                        format!(
+                            "GPU hardware slowdown ({}) active for {}",
+                            reasons.join(", "),
+                            duration(now - since_ms)
+                        ),
+                    )
+                } else {
+                    Verdict::Hold
+                };
+                out.insert(key.into(), verdict);
+            }
+            Slowdown::Clear => self.gpu_recovery(key, now, out),
+        }
+    }
+    fn gpu_xid(&mut self, now: i64, read: &crate::gpu::XidRead, out: &mut Findings) {
+        let key = "gpu:xid";
+        let mark = self.stored.xid.get_or_insert_with(|| XidMark {
+            boot_id: read.boot_id.clone(),
+            cursor: None,
+            // First read after deployment: everything already logged is the baseline.
+            after_us: now.saturating_mul(1000),
+            seen_ms: None,
+            summary: None,
+        });
+        if mark.boot_id != read.boot_id {
+            // A new boot: every Xid line of this boot is new; earlier boots are not read.
+            mark.boot_id = read.boot_id.clone();
+            mark.cursor = None;
+            mark.after_us = 0;
+            self.dirty = true;
+        }
+        let fresh: Vec<_> = read
+            .lines
+            .iter()
+            .filter(|line| line.realtime_us > mark.after_us)
+            .collect();
+        if let Some(last) = read.lines.last()
+            && mark.cursor.as_deref() != Some(last.cursor.as_str())
+        {
+            mark.cursor = Some(last.cursor.clone());
+            mark.after_us = mark.after_us.max(last.realtime_us);
+            self.dirty = true;
+        }
+        if let Some(newest) = fresh.last() {
+            let codes: BTreeSet<_> = fresh
+                .iter()
+                .map(|line| {
+                    crate::gpu::xid_code(&line.message).map_or("?".into(), |c| c.to_string())
+                })
+                .collect();
+            let excerpt = newest
+                .message
+                .find("NVRM: Xid")
+                .map_or(newest.message.as_str(), |at| &newest.message[at..]);
+            mark.summary = Some(format!(
+                "NVIDIA Xid {} ({} new kernel log line{}): {}",
+                codes.into_iter().collect::<Vec<_>>().join(", "),
+                fresh.len(),
+                if fresh.len() == 1 { "" } else { "s" },
+                one_line(excerpt, 200)
+            ));
+            mark.seen_ms = Some(now);
+            self.dirty = true;
+        }
+        if let (Some(seen), Some(summary)) = (mark.seen_ms, &mark.summary)
+            && now - seen < GPU_XID_QUIET_MS
+        {
+            out.insert(
+                key.into(),
+                Verdict::Fire(AlertSeverity::Warning, summary.clone()),
+            );
+        }
     }
     fn held(&mut self, key: &str, now: i64, hold_ms: i64) -> bool {
         let since = *self.pending_since.entry(key.into()).or_insert(now);
@@ -1506,21 +1729,7 @@ impl Engine {
                 }
                 self.failures.retain(|key, _| seen.contains(key));
             }
-            "gpu" => {
-                let (_, temperature) = signals
-                    .gpu
-                    .filter(|(ts, t)| now - ts <= GPU_SAMPLE_MAX_AGE_MS && t.is_finite())?;
-                let key = "gpu:temperature".to_string();
-                if temperature <= GPU_LIMIT_C {
-                    self.pending_since.remove(&key);
-                } else if self.held(&key, now, GPU_HOT_MS) {
-                    let summary =
-                        format!("GPU temperature {temperature:.0} °C, above 85 °C for 2 min");
-                    out.insert(key, Verdict::Fire(AlertSeverity::Critical, summary));
-                } else {
-                    out.insert(key, Verdict::Hold);
-                }
-            }
+            "gpu" => out = self.gpu_findings(now, signals)?,
             "meter" => {
                 let at = signals.meter_synced_at_ms?;
                 if now - at > METER_GAP_MS {
@@ -1990,14 +2199,40 @@ impl AppState {
             let health: serde_json::Value = self.get("/meter/health").await.ok()?;
             serde_json::from_value(health["maintenance"]["retention"].clone()).ok()
         };
-        let (backup, deploy, clock_synchronized, pricing_pending, network, meter_retention) =
-            tokio::join!(backup, deploy, clock, pricing, network, meter_retention);
+        let gpu_health = async {
+            let (details, history) = tokio::join!(
+                self.get::<shared::GpuDetailsResponse>("/meter/gpu/details"),
+                self.get::<Vec<shared::GpuDetail>>("/meter/gpu/details/history?range=1h"),
+            );
+            Some(GpuHealth {
+                status: details.ok()?.status,
+                slowdown: crate::gpu::slowdown(&history.ok()?, now_ms()),
+            })
+        };
+        let (
+            backup,
+            deploy,
+            clock_synchronized,
+            pricing_pending,
+            network,
+            meter_retention,
+            gpu_health,
+        ) = tokio::join!(
+            backup,
+            deploy,
+            clock,
+            pricing,
+            network,
+            meter_retention,
+            gpu_health
+        );
         let ups = Some(self.ups_latest.read().await.clone());
         let gpu = *self.gpu_latest.lock().expect("GPU sample lock");
         Signals {
             fleet: (fleet.generated_at_ms != 0).then_some(fleet),
             fleet_discovered: self.fleet_discovered.load(Ordering::Acquire),
             gpu,
+            gpu_health,
             meter_synced_at_ms: Some(self.meter_synced_at_ms.load(Ordering::Acquire)),
             pricing_pending,
             backup: Some(
@@ -2038,6 +2273,7 @@ impl AppState {
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut signals = Signals::default();
             let mut next_collection = 0;
+            let mut xid_error = None::<String>;
             loop {
                 tokio::select! { biased;
                     _ = state.shutdown.cancelled() => break,
@@ -2048,6 +2284,19 @@ impl AppState {
                 let work = async {
                     if now_ms() >= next_collection {
                         signals = state.alert_signals().await;
+                        let after = engine.xid_cursor();
+                        let read = crate::gpu::read_xid(BOOT_ID_PATH, after.as_ref()).await;
+                        let error = read.as_ref().err().map(|e| format!("{e:#}"));
+                        if error != xid_error {
+                            match &error {
+                                Some(error) => {
+                                    tracing::warn!(%error, "kernel Xid lines unreadable; gpu:xid holds")
+                                }
+                                None => tracing::info!("kernel Xid lines readable"),
+                            }
+                            xid_error = error;
+                        }
+                        signals.xid = read.ok();
                         next_collection = now_ms() + INTERVAL.as_millis() as i64;
                     }
                     signals.ups = Some(state.ups_latest.read().await.clone());
@@ -4923,5 +5172,276 @@ mod tests {
         assert!(open(&engine));
         engine.evaluate(T0 + 2 * MIN, &recent(vec![fine(6), timeout(5), failed(3)]));
         assert!(!open(&engine));
+    }
+
+    fn sampler(
+        at: i64,
+        failing_since: Option<i64>,
+        failures: u32,
+        pci: Option<bool>,
+    ) -> shared::GpuSamplerStatus {
+        shared::GpuSamplerStatus {
+            nvidia_smi: if failing_since.is_some() {
+                "failed"
+            } else {
+                "ok"
+            }
+            .into(),
+            checked_at_ms: Some(at),
+            last_success_ms: Some(T0 - MIN),
+            failing_since_ms: failing_since,
+            consecutive_failures: failures,
+            error: failing_since.map(|_| {
+                "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver."
+                    .into()
+            }),
+            pci_present: pci,
+            pci_devices: if pci == Some(true) {
+                vec!["0000:2b:00.0".into()]
+            } else {
+                vec![]
+            },
+        }
+    }
+
+    fn gpu_health(status: shared::GpuSamplerStatus, slowdown: crate::gpu::Slowdown) -> Signals {
+        Signals {
+            gpu_health: Some(GpuHealth { status, slowdown }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gpu_unavailable_needs_two_failing_minutes_and_two_recovered_minutes() {
+        use crate::gpu::Slowdown::Clear;
+        let mut engine = Engine::load(Config::default());
+        let failing =
+            |at: i64, failures, pci| gpu_health(sampler(at, Some(T0), failures, pci), Clear);
+        let ok = |at: i64| gpu_health(sampler(at, None, 0, Some(true)), Clear);
+        // 1 min 45 s and 8 samples failing: not yet; 2 min but only 3 samples: not yet.
+        engine.evaluate(T0 + 105_000, &failing(T0 + 105_000, 8, Some(true)));
+        engine.evaluate(T0 + 2 * MIN, &failing(T0 + 2 * MIN, 3, Some(true)));
+        assert!(active(&engine).is_empty());
+        engine.evaluate(T0 + 2 * MIN, &failing(T0 + 2 * MIN, 9, Some(true)));
+        let opened = active(&engine);
+        assert_eq!(
+            opened,
+            [(
+                "gpu:unavailable".into(),
+                AlertSeverity::Critical,
+                "nvidia-smi failing for 2 min (9 samples): NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.; GPU still present on PCI at 0000:2b:00.0".into(),
+                T0 + 2 * MIN
+            )]
+        );
+        // Still failing, and now gone from PCI: one alert, its summary unchanged.
+        engine.evaluate(T0 + 4 * MIN, &failing(T0 + 4 * MIN, 17, Some(false)));
+        assert_eq!(active(&engine), opened);
+        // A stale or unreadable sampler status holds it open.
+        engine.evaluate(T0 + 9 * MIN, &failing(T0 + 4 * MIN, 17, Some(false)));
+        engine.evaluate(
+            T0 + 9 * MIN,
+            &Signals {
+                xid: Some(xid("boot-a", vec![])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(active(&engine), opened);
+        // Recovered for 1 min 50 s, then one failure: the recovery timer restarts.
+        engine.evaluate(T0 + 10 * MIN, &ok(T0 + 10 * MIN));
+        engine.evaluate(T0 + 11 * MIN + 50_000, &ok(T0 + 11 * MIN + 50_000));
+        engine.evaluate(
+            T0 + 12 * MIN,
+            &gpu_health(
+                sampler(T0 + 12 * MIN, Some(T0 + 12 * MIN), 1, Some(true)),
+                Clear,
+            ),
+        );
+        engine.evaluate(T0 + 13 * MIN, &ok(T0 + 13 * MIN));
+        engine.evaluate(T0 + 14 * MIN + 50_000, &ok(T0 + 14 * MIN + 50_000));
+        assert_eq!(active(&engine), opened);
+        engine.evaluate(T0 + 15 * MIN, &ok(T0 + 15 * MIN));
+        assert!(active(&engine).is_empty());
+        assert_eq!(engine.view().recent[0].key, "gpu:unavailable");
+
+        // Fallen off the bus says so first.
+        let mut engine = Engine::load(Config::default());
+        engine.evaluate(T0 + 3 * MIN, &failing(T0 + 3 * MIN, 12, Some(false)));
+        assert!(active(&engine)[0].2.starts_with(
+            "GPU not present on PCI (no NVIDIA display device in /sys/bus/pci/devices); nvidia-smi failing for 3 min (12 samples): NVIDIA-SMI has failed"
+        ));
+    }
+
+    #[test]
+    fn gpu_hw_slowdown_alerts_only_when_sustained_five_minutes() {
+        use crate::gpu::Slowdown::{self, Active, Clear, Unknown};
+        let mut engine = Engine::load(Config::default());
+        let at =
+            |now: i64, slowdown: Slowdown| gpu_health(sampler(now, None, 0, Some(true)), slowdown);
+        let active_since = |since_ms| Active {
+            since_ms,
+            reasons: vec!["hw_thermal_slowdown".into()],
+        };
+        // Short runs of any length under 5 min never alert, however often they repeat.
+        for start in [T0, T0 + 10 * MIN, T0 + 20 * MIN] {
+            engine.evaluate(
+                start + 4 * MIN + 50_000,
+                &at(start + 4 * MIN + 50_000, active_since(start)),
+            );
+            engine.evaluate(start + 5 * MIN, &at(start + 5 * MIN, Clear));
+        }
+        assert!(active(&engine).is_empty());
+        let start = T0 + 30 * MIN;
+        engine.evaluate(start + 5 * MIN, &at(start + 5 * MIN, active_since(start)));
+        assert_eq!(
+            active(&engine),
+            [(
+                "gpu:hw_slowdown".into(),
+                AlertSeverity::Warning,
+                "GPU hardware slowdown (hw_thermal_slowdown) active for 5 min".into(),
+                start + 5 * MIN
+            )]
+        );
+        // Unknown (stale or unreported reasons) holds; a short clear spell and a new
+        // short run keep it open; 2 min clear resolves it.
+        engine.evaluate(start + 6 * MIN, &at(start + 6 * MIN, Unknown));
+        engine.evaluate(start + 7 * MIN, &at(start + 7 * MIN, Clear));
+        engine.evaluate(
+            start + 8 * MIN,
+            &at(start + 8 * MIN, active_since(start + 8 * MIN)),
+        );
+        engine.evaluate(start + 9 * MIN, &at(start + 9 * MIN, Clear));
+        engine.evaluate(
+            start + 10 * MIN + 50_000,
+            &at(start + 10 * MIN + 50_000, Clear),
+        );
+        assert_eq!(active(&engine).len(), 1);
+        engine.evaluate(start + 11 * MIN, &at(start + 11 * MIN, Clear));
+        assert!(active(&engine).is_empty());
+    }
+
+    fn xid(boot: &str, lines: Vec<(u32, i64)>) -> crate::gpu::XidRead {
+        crate::gpu::XidRead {
+            boot_id: boot.into(),
+            lines: lines
+                .into_iter()
+                .map(|(n, us)| crate::gpu::XidLine {
+                    cursor: format!("{boot};i={n}"),
+                    realtime_us: us,
+                    message: format!(
+                        "NVRM: Xid (PCI:0000:2b:00): {}, pid=1234, name=ollama, line {n}",
+                        if n % 2 == 0 { 13 } else { 79 }
+                    ),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn gpu_xid_alerts_once_per_new_lines_and_never_on_old_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            state_path: Some(dir.path().join("alerts.json")),
+            ..Config::default()
+        };
+        let mut engine = Engine::load(cfg.clone());
+        let read = |read: crate::gpu::XidRead| Signals {
+            xid: Some(read),
+            ..Default::default()
+        };
+        let us = |ms: i64| ms * 1000;
+        // First read after deployment: lines already in this boot are the baseline.
+        engine.evaluate(
+            T0,
+            &read(xid(
+                "boot-a",
+                vec![(1, us(T0 - 3_600_000)), (2, us(T0 - MIN))],
+            )),
+        );
+        assert!(active(&engine).is_empty());
+        assert_eq!(
+            engine.xid_cursor(),
+            Some(("boot-a".into(), "boot-a;i=2".into()))
+        );
+        // A new line opens one warning with its code and an excerpt.
+        let new = read(xid("boot-a", vec![(3, us(T0 + MIN))]));
+        engine.evaluate(T0 + MIN + 5_000, &new);
+        let opened = active(&engine);
+        assert_eq!(
+            opened,
+            [(
+                "gpu:xid".into(),
+                AlertSeverity::Warning,
+                "NVIDIA Xid 79 (1 new kernel log line): NVRM: Xid (PCI:0000:2b:00): 79, pid=1234, name=ollama, line 3".into(),
+                T0 + MIN + 5_000
+            )]
+        );
+        // The same read evaluated again, and after a restart, opens nothing new.
+        engine.evaluate(T0 + MIN + 15_000, &new);
+        engine.persist();
+        drop(engine);
+        let mut engine = Engine::load(cfg.clone());
+        engine.evaluate(T0 + 2 * MIN, &new);
+        assert_eq!(active(&engine), opened);
+        // More lines while open keep it open without another post.
+        engine.evaluate(
+            T0 + 20 * MIN,
+            &read(xid(
+                "boot-a",
+                vec![(4, us(T0 + 19 * MIN)), (5, us(T0 + 19 * MIN + 1))],
+            )),
+        );
+        assert_eq!(active(&engine), opened);
+        // Unreadable journal holds it; 30 quiet minutes after the last new line clear it.
+        engine.evaluate(
+            T0 + 45 * MIN,
+            &Signals {
+                gpu: Some((T0 + 45 * MIN, 50.0)),
+                ..Default::default()
+            },
+        );
+        engine.evaluate(T0 + 49 * MIN + 59_000, &read(xid("boot-a", vec![])));
+        assert_eq!(active(&engine).len(), 1);
+        engine.evaluate(T0 + 50 * MIN, &read(xid("boot-a", vec![])));
+        assert!(active(&engine).is_empty());
+        // After a reboot every Xid line of the new boot is new, even before startup.
+        engine.evaluate(
+            T0 + 60 * MIN,
+            &read(xid(
+                "boot-b",
+                vec![(2, us(T0 + 55 * MIN)), (4, us(T0 + 56 * MIN))],
+            )),
+        );
+        assert_eq!(
+            active(&engine)[0].2,
+            "NVIDIA Xid 13 (2 new kernel log lines): NVRM: Xid (PCI:0000:2b:00): 13, pid=1234, name=ollama, line 4"
+        );
+        assert_eq!(
+            engine.xid_cursor(),
+            Some(("boot-b".into(), "boot-b;i=4".into()))
+        );
+    }
+
+    #[test]
+    fn new_gpu_alerts_have_titles_and_link_to_the_gpu_device_page() {
+        for (key, title) in [
+            ("gpu:xid", "NVIDIA Xid error"),
+            ("gpu:unavailable", "GPU unavailable"),
+            ("gpu:hw_slowdown", "GPU hardware slowdown"),
+        ] {
+            let message = Message::alert(key, "summary <x>");
+            assert_eq!(message.title, title);
+            assert_eq!(
+                message.fields,
+                [("Details".to_string(), "summary <x>".to_string())]
+            );
+            let payload = message
+                .payload(&Config::default(), key, T0, "critical", None)
+                .to_string();
+            assert!(
+                payload.contains("/devices/factory-gpu|Open devices page"),
+                "{payload}"
+            );
+            assert!(payload.contains("summary &lt;x&gt;"), "{payload}");
+        }
     }
 }

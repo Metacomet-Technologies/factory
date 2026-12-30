@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { Resource } from "../api/client";
-import type { Fleet } from "../api/types";
+import type { Fleet, Gpu } from "../api/types";
 import { verdict, type VerdictInput } from "./verdict";
 
 const loaded = <T>(data: unknown): Resource<T> => ({
@@ -105,5 +105,31 @@ describe("verdict", () => {
     });
     expect(result.issues).toContainEqual({ tone: "warn", label: "rdp failing on factory-console" });
     expect(result.issues).toContainEqual({ tone: "warn", label: "factory-console host critical" });
+  });
+  it("adds GPU sampler failures and advisory flags without counting a healthy GPU twice", () => {
+    const gpu = (nvidia_smi: string, flags: unknown[]) =>
+      loaded<Gpu>({ details: { status: { nvidia_smi }, flags } });
+    expect(verdict({ ...base, gpu: gpu("ok", []) }).okCount).toBe(10);
+    const result = verdict({
+      ...base,
+      gpu: gpu("failed", [
+        {
+          key: "pstate_not_idle",
+          since_ms: 0,
+          detail: "idle for 6 min but still in P2; expected P8",
+        },
+        { key: "hw_slowdown", since_ms: 0, detail: "hw_thermal_slowdown active for 3 min" },
+      ]),
+    });
+    expect(result.issues).toContainEqual({ tone: "fail", label: "GPU nvidia-smi failing" });
+    expect(result.issues).toContainEqual({
+      tone: "warn",
+      label: "GPU idle for 6 min but still in P2; expected P8",
+    });
+    expect(result.issues).toContainEqual({
+      tone: "warn",
+      label: "GPU hardware slowdown: hw thermal slowdown active for 3 min",
+    });
+    expect(result.okCount).toBe(10);
   });
 });

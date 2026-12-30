@@ -7,6 +7,7 @@ pub mod devices;
 pub mod devices_history;
 pub mod devices_ingest;
 pub mod fleet;
+pub mod gpu;
 mod kiosk;
 pub mod network;
 pub mod network_diagnosis;
@@ -603,7 +604,34 @@ impl AppState {
             current,
             loaded_models,
             history,
+            details: self.gpu_details(range, since).await,
         }
+    }
+    /// Meter's in-memory extended GPU readings (at most 24 h) and sampler health.
+    pub async fn gpu_details(&self, range: &str, since: i64) -> Option<gpu::GpuDetails> {
+        let meter_range = if range == "1h" { "1h" } else { "24h" };
+        let history_path = format!("/meter/gpu/details/history?range={meter_range}");
+        let (latest, history) = tokio::join!(
+            self.get::<shared::GpuDetailsResponse>("/meter/gpu/details"),
+            self.get::<Vec<shared::GpuDetail>>(&history_path),
+        );
+        let (latest, history) = match (latest, history) {
+            (Ok(latest), Ok(history)) => (latest, history),
+            (Err(error), _) | (_, Err(error)) => {
+                self.warning("gpu details", Some(error.to_string())).await;
+                return None;
+            }
+        };
+        self.warning("gpu details", None).await;
+        let now = now_ms();
+        Some(gpu::GpuDetails {
+            current: latest.gpus.iter().find(|d| d.index == 0).map(gpu::current),
+            processes: latest.processes,
+            status: latest.status,
+            flags: gpu::flags(&history, now),
+            history: gpu::history(&history, since, now - since),
+            history_since_ms: latest.history_since_ms,
+        })
     }
     pub async fn pricing(&self) -> Result<Pricing> {
         let warning = self

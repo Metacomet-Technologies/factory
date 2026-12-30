@@ -265,6 +265,42 @@ async fn history(
         gpu_sample(meter.ts, 1)
     ])))
 }
+fn gpu_detail(ts: i64, reasons: &str) -> Value {
+    json!({"ts":ts,"index":0,"utilization_percent":27.0,"temperature_c":43.0,"power_w":48.5,
+        "power_limit_w":170.0,"fan_percent":31.0,"pstate":2,"clock_graphics_mhz":1800.0,
+        "clock_graphics_max_mhz":2145.0,"clock_sm_mhz":1800.0,"clock_sm_max_mhz":2145.0,
+        "clock_memory_mhz":7501.0,"clock_memory_max_mhz":7501.0,"pcie_gen":1,"pcie_gen_max":4,
+        "pcie_width":16,"pcie_width_max":16,"encoder_percent":0.0,"decoder_percent":null,
+        "clock_event_reasons":u64::from_str_radix(reasons, 16).unwrap()})
+}
+async fn gpu_details(State(meter): State<Meter>) -> Result<Json<Value>, StatusCode> {
+    if meter.down.load(Ordering::Relaxed) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(Json(json!({
+        "status":{"nvidia_smi":"ok","checked_at_ms":meter.ts,"last_success_ms":meter.ts,"failing_since_ms":null,
+            "consecutive_failures":0,"error":null,"pci_present":true,"pci_devices":["0000:2b:00.0"]},
+        "gpus":[gpu_detail(meter.ts, "4")],
+        "processes":[{"pid":4242,"process_name":"/usr/local/bin/ollama","used_memory_mib":9120.0}],
+        "history_since_ms":meter.ts - 600_000,
+    })))
+}
+async fn gpu_details_history(
+    State(meter): State<Meter>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Result<Json<Value>, StatusCode> {
+    assert!(matches!(query["range"].as_str(), "1h" | "24h"));
+    if meter.down.load(Ordering::Relaxed) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    // Hardware thermal slowdown in the last two readings only (since ts - 15 s).
+    Ok(Json(json!([
+        gpu_detail(meter.ts - 7_200_000, "1"),
+        gpu_detail(meter.ts - 30_000, "4"),
+        gpu_detail(meter.ts - 15_000, "44"),
+        gpu_detail(meter.ts, "40"),
+    ])))
+}
 async fn fetch(client: &reqwest::Client, url: &str) -> Value {
     let response = client.get(url).send().await.unwrap();
     assert_eq!(response.status(), 200, "{url}");
@@ -309,6 +345,8 @@ async fn v1_contract_sync_ranges_events_and_outage() -> Result<()> {
             .route("/meter/requests", get(requests))
             .route("/meter/gpu", get(gpu))
             .route("/meter/gpu/history", get(history))
+            .route("/meter/gpu/details", get(gpu_details))
+            .route("/meter/gpu/details/history", get(gpu_details_history))
             .route("/prices", get(prices))
             .route("/meter/health", get(|| async { Json(json!({"status":"ok", "version":"0.2.0", "git_sha":"a1b2c3d", "git_dirty":false, "built_at_ms":1_790_000_000_000_u64, "inputs_fingerprint":"012345abcdef"})) }))
             .route("/legacy-health", get(|| async { Json(json!({"status":"ok"})) }))
@@ -508,7 +546,30 @@ async fn v1_contract_sync_ranges_events_and_outage() -> Result<()> {
     }
     assert_eq!(nodes[1]["services"][0]["ok"], true);
     let gpu = fetch(&client, &format!("{url}/v1/gpu")).await;
-    keys(&gpu, &["current", "loaded_models", "history"]);
+    keys(&gpu, &["current", "loaded_models", "history", "details"]);
+    let details = &gpu["details"];
+    assert_eq!(
+        details["current"],
+        json!({"ts_ms":ts,"utilization_percent":27.0,"power_w":48.5,"power_limit_w":170.0,"fan_percent":31.0,
+            "pstate":2,"clock_graphics_mhz":1800.0,"clock_graphics_max_mhz":2145.0,"clock_sm_mhz":1800.0,
+            "clock_sm_max_mhz":2145.0,"clock_memory_mhz":7501.0,"clock_memory_max_mhz":7501.0,"pcie_gen":1,
+            "pcie_gen_max":4,"pcie_width":16,"pcie_width_max":16,"encoder_percent":0.0,"decoder_percent":null,
+            "clock_event_reasons":["sw_power_cap"]})
+    );
+    assert_eq!(details["processes"][0]["used_memory_mib"], 9120.0);
+    assert_eq!(details["status"]["pci_devices"], json!(["0000:2b:00.0"]));
+    assert_eq!(details["history_since_ms"], ts - 600_000);
+    // The 1 h view drops the 2 h old reading; slowdown since ts - 15 s is flagged, not alerted.
+    let history = details["history"].as_array().unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(
+        history[1]["clock_event_reasons"],
+        json!(["sw_power_cap", "hw_thermal_slowdown"])
+    );
+    assert_eq!(
+        details["flags"],
+        json!([{"key":"hw_slowdown","since_ms":ts - 15_000,"detail":"hw_thermal_slowdown active for 0 min"}])
+    );
     assert_eq!(
         gpu["current"],
         json!({"ts_ms":ts,"memory_used_mib":321.0,"memory_total_mib":12288.0,"utilization_percent":27.0,"temperature_c":43.0,"power_w":48.5})
@@ -664,7 +725,10 @@ async fn v1_contract_sync_ranges_events_and_outage() -> Result<()> {
     meter.down.store(true, Ordering::Relaxed);
     assert!(state.sync_meter().await.is_err());
     let gpu = fetch(&client, &format!("{url}/v1/gpu")).await;
-    assert_eq!(gpu, json!({"current":null,"loaded_models":[],"history":[]}));
+    assert_eq!(
+        gpu,
+        json!({"current":null,"loaded_models":[],"history":[],"details":null})
+    );
     let usage = fetch(&client, &format!("{url}/v1/llm/usage")).await;
     assert_eq!(usage["totals"]["requests"], 3);
     assert!(
@@ -1296,6 +1360,8 @@ async fn measured_endpoint_budgets_and_all_connection_settings() -> Result<()> {
                 .route("/meter/requests", get(requests))
                 .route("/meter/gpu", get(gpu))
                 .route("/meter/gpu/history", get(history))
+                .route("/meter/gpu/details", get(gpu_details))
+                .route("/meter/gpu/details/history", get(gpu_details_history))
                 .with_state(meter),
         )
         .await;

@@ -1,6 +1,6 @@
 import type { Resource } from "../api/client";
 import type { StreamStatus } from "../api/stream";
-import type { DeviceList, Fleet, Gpu, Pricing, Usage, UpsCurrent } from "../api/types";
+import type { DeviceList, Fleet, Gpu, GpuFlag, Pricing, Usage, UpsCurrent } from "../api/types";
 import type { VerdictIssue } from "../components/ui/verdict";
 import type { NetworkBadge } from "./network";
 import type { UpsLabel } from "../components/ups";
@@ -17,6 +17,13 @@ export type VerdictInput = {
   upsCurrent: UpsCurrent | null | undefined;
   stream: StreamStatus;
 };
+
+/** One line for a GPU advisory flag; flags never page. */
+export function gpuFlagText(flag: GpuFlag): string {
+  return flag.key === "hw_slowdown"
+    ? `GPU hardware slowdown: ${flag.detail.replaceAll("_", " ")}`
+    : `GPU ${flag.detail}`;
+}
 
 /**
  * Every signal the overview panels show, reduced to one list. A check is one of: a section
@@ -66,7 +73,12 @@ export function verdict(input: VerdictInput): { issues: VerdictIssue[]; okCount:
       );
     }
   }
-  section("GPU", input.gpu);
+  if (section("GPU", input.gpu)) {
+    // Sampler failure and advisory flags only add issues; a healthy GPU adds no new check.
+    const details = input.gpu.data?.details;
+    if (details?.status.nvidia_smi === "failed") check(false, "fail", "GPU nvidia-smi failing");
+    for (const flag of details?.flags ?? []) check(false, "warn", gpuFlagText(flag));
+  }
   section("Local LLM", input.usage);
   if (section("Pricing", input.pricing)) {
     const pending = input.pricing.data?.families.filter((family) => family.pending).length ?? 0;

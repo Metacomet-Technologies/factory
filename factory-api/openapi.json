@@ -821,6 +821,17 @@
               }
             ]
           },
+          "details": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GpuDetails",
+                "description": "Extended telemetry: power limit, fan, P-state, clocks, PCIe link, encoder and\ndecoder, clock event reasons, compute processes, sampler health and flags.\nNull when meter's details endpoint is unreachable."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "history": {
             "items": {
               "$ref": "#/components/schemas/GpuHistory"
@@ -877,6 +888,228 @@
         ],
         "type": "object"
       },
+      "GpuDetailPoint": {
+        "description": "One extended GPU 0 reading, or a bucket of readings for ranges past 1 h.",
+        "properties": {
+          "clock_event_reasons": {
+            "description": "Named `clocks_event_reasons.active` bits (gpu_idle, sw_power_cap,\nhw_slowdown, hw_thermal_slowdown, hw_power_brake_slowdown, ...). A bucket\nlists every reason active in any of its readings. Null when unreported.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "clock_graphics_max_mhz": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "clock_graphics_mhz": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "clock_memory_max_mhz": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "clock_memory_mhz": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "clock_sm_max_mhz": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "clock_sm_mhz": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "decoder_percent": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "encoder_percent": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "fan_percent": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "pcie_gen": {
+            "description": "Current PCIe link. The driver drops it to gen 1 when the bus is idle, so\ncurrent versus max is only meaningful under PCIe load.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pcie_gen_max": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pcie_width": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pcie_width_max": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "power_limit_w": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "power_w": {
+            "format": "double",
+            "type": "number"
+          },
+          "pstate": {
+            "description": "Performance state number (P0 fastest; P8 is the normal idle state).",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ts_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "utilization_percent": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "ts_ms",
+          "utilization_percent",
+          "power_w"
+        ],
+        "type": "object"
+      },
+      "GpuDetails": {
+        "properties": {
+          "current": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GpuDetailPoint"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "flags": {
+            "items": {
+              "$ref": "#/components/schemas/GpuFlag"
+            },
+            "type": "array"
+          },
+          "history": {
+            "description": "Kept in meter memory only: at most the last 24 h, and empty after meter\nrestarts. Ranges past 1 h are bucketed to about 360 points.",
+            "items": {
+              "$ref": "#/components/schemas/GpuDetailPoint"
+            },
+            "type": "array"
+          },
+          "history_since_ms": {
+            "description": "Oldest extended reading meter still holds.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "processes": {
+            "description": "Compute processes and their GPU memory; null when nvidia-smi could not list them.",
+            "items": {
+              "$ref": "#/components/schemas/GpuProcess"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/GpuSamplerStatus",
+            "description": "The meter sampler's health and GPU PCI presence."
+          }
+        },
+        "required": [
+          "status",
+          "flags",
+          "history"
+        ],
+        "type": "object"
+      },
+      "GpuFlag": {
+        "description": "Advisory verdict text; flags never page.",
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "key": {
+            "description": "`pstate_not_idle` or `hw_slowdown`.",
+            "type": "string"
+          },
+          "since_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "key",
+          "since_ms",
+          "detail"
+        ],
+        "type": "object"
+      },
       "GpuHistory": {
         "properties": {
           "memory_used_mib": {
@@ -906,6 +1139,94 @@
           "utilization_percent",
           "temperature_c",
           "power_w"
+        ],
+        "type": "object"
+      },
+      "GpuProcess": {
+        "description": "One `nvidia-smi --query-compute-apps` row.",
+        "properties": {
+          "pid": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "process_name": {
+            "type": "string"
+          },
+          "used_memory_mib": {
+            "description": "`None` when the driver does not report it (`[N/A]`).",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "pid",
+          "process_name"
+        ],
+        "type": "object"
+      },
+      "GpuSamplerStatus": {
+        "description": "The meter GPU sampler's own health, independent of whether a reading exists.",
+        "properties": {
+          "checked_at_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "consecutive_failures": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failing_since_ms": {
+            "description": "First failure of the current failing streak.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_success_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "nvidia_smi": {
+            "description": "\"pending\" before the first attempt, then \"ok\" or \"failed\".",
+            "type": "string"
+          },
+          "pci_devices": {
+            "description": "The NVIDIA display PCI addresses found, such as 0000:2b:00.0.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pci_present": {
+            "description": "An NVIDIA display controller (vendor 0x10de, class 0x03xxxx) is listed under\n/sys/bus/pci/devices. Null when sysfs could not be read.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "nvidia_smi",
+          "consecutive_failures",
+          "pci_devices"
         ],
         "type": "object"
       },

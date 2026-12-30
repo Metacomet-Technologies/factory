@@ -9,6 +9,9 @@ Wants=network-online.target time-sync.target
 Type=simple
 User=factory-api
 Group=factory-api
+# Read-only journal access for the gpu:xid alert ("NVRM: Xid" kernel lines via
+# journalctl -k). Grants no write, kmsg or root access (docs/alerts.md).
+SupplementaryGroups=systemd-journal
 StateDirectory=factory-api
 StateDirectoryMode=0750
 WorkingDirectory=/var/lib/factory-api

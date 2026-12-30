@@ -350,6 +350,7 @@ export default function App() {
           {(now) => (
             <DevicesPage
               deviceId="factory-gpu"
+              gpu={{ resource: gpu, range: gpuRange, setRange: setGpuRange }}
               view={deviceView}
               history={deviceHistory.data}
               historyLoading={deviceHistory.loading}

@@ -216,6 +216,7 @@ export function fixtures(
           temperature_c: 58 + (index % 6),
           power_w: 110 + (index % 40),
         })),
+    details: outage ? null : gpuDetails(now, window),
   };
   const pricing: Pricing = {
     families: [
@@ -255,4 +256,58 @@ export function fixtures(
     warnings: outage ? ["Pricing provider unavailable. Reference rates are unknown."] : [],
   };
   return { health, fleet, usage, gpu, pricing };
+}
+
+/** Busy, then idle in P8, with one hardware thermal slowdown spell mid-range. Healthy: no flags. */
+function gpuDetails(now: number, window: number): NonNullable<Gpu["details"]> {
+  const points = 120;
+  const history = Array.from({ length: points }, (_, index) => {
+    const ts_ms = now - ((points - 1 - index) * window) / (points - 1);
+    const idle = index >= points - 12;
+    const slowdown = index >= 60 && index < 72;
+    return {
+      ts_ms,
+      utilization_percent: idle ? 1 : 55 + Math.round(Math.sin(index / 5) * 30),
+      power_w: idle ? 32 : 120 + (index % 9) * 4,
+      power_limit_w: 170,
+      fan_percent: idle ? 30 : 45 + (index % 7) * 3,
+      pstate: idle ? 8 : 2,
+      clock_graphics_mhz: idle ? 1410 : slowdown ? 1100 : 1890,
+      clock_graphics_max_mhz: 2145,
+      clock_sm_mhz: idle ? 1410 : slowdown ? 1100 : 1890,
+      clock_sm_max_mhz: 2145,
+      clock_memory_mhz: 7501,
+      clock_memory_max_mhz: 7501,
+      pcie_gen: idle ? 1 : 4,
+      pcie_gen_max: 4,
+      pcie_width: 16,
+      pcie_width_max: 16,
+      encoder_percent: 0,
+      decoder_percent: index % 30 < 3 ? 12 : 0,
+      clock_event_reasons: idle
+        ? ["gpu_idle"]
+        : slowdown
+          ? ["sw_power_cap", "hw_thermal_slowdown"]
+          : index % 11 === 0
+            ? ["sw_power_cap"]
+            : [],
+    };
+  });
+  return {
+    current: history[points - 1] ?? null,
+    processes: [{ pid: 4242, process_name: "/usr/local/bin/ollama", used_memory_mib: 9120 }],
+    status: {
+      nvidia_smi: "ok",
+      checked_at_ms: now,
+      last_success_ms: now,
+      failing_since_ms: null,
+      consecutive_failures: 0,
+      error: null,
+      pci_present: true,
+      pci_devices: ["0000:2b:00.0"],
+    },
+    flags: [],
+    history,
+    history_since_ms: history[0]?.ts_ms ?? null,
+  };
 }

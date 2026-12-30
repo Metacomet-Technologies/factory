@@ -573,6 +573,7 @@ async fn arbitrary_endpoints_errors_openai_and_internal_contract() {
         "/meter/stats?range=bogus",
         "/meter/requests?limit=0",
         "/meter/gpu/history?range=bogus",
+        "/meter/gpu/details/history?range=7d",
     ] {
         assert!(
             client
@@ -601,7 +602,7 @@ async fn arbitrary_endpoints_errors_openai_and_internal_contract() {
         .json()
         .await
         .unwrap();
-    assert_eq!(schema["paths"].as_object().unwrap().len(), 6);
+    assert_eq!(schema["paths"].as_object().unwrap().len(), 8);
     assert!(
         schema["components"]["schemas"]["RequestRecord"]["properties"]["eval_count"].is_object()
     );
@@ -893,6 +894,8 @@ async fn endpoint_budgets_plans_settings_and_openapi() {
                 ("/meter/gpu/history?range=7d", 1, None),
                 ("/meter/gpu/history?range=30d", 2, None),
                 ("/meter/openapi.json", 0, None),
+                ("/meter/gpu/details", 0, None),
+                ("/meter/gpu/details/history?range=24h", 0, None),
             ] {
                 let scope = Scope::recording();
                 let mut scoped = db.clone();
@@ -911,10 +914,12 @@ async fn endpoint_budgets_plans_settings_and_openapi() {
                     .await
                     .unwrap();
                 let counts = scope.counts();
+                // The schema and the in-memory GPU details touch no SQLite at all.
                 let schema = endpoint == "/meter/openapi.json";
+                let memory = schema || endpoint.starts_with("/meter/gpu/details");
                 assert_eq!(counts.data, budget, "{endpoint}: {counts:?}");
                 assert_eq!((counts.setup, counts.maintenance), (0, 0));
-                assert_eq!(counts.transaction, if schema { 0 } else { 2 });
+                assert_eq!(counts.transaction, if memory { 0 } else { 2 });
                 if schema {
                     let path =
                         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("openapi.json");
@@ -962,6 +967,12 @@ async fn endpoint_budgets_plans_settings_and_openapi() {
                         assert_eq!(total, size as u64 + 3);
                         before_rollup = Some(value.clone());
                     }
+                } else if endpoint == "/meter/gpu/details" {
+                    // No sampler runs in this test: nothing is read until the first interval.
+                    assert_eq!(value["status"]["nvidia_smi"], "pending");
+                    assert_eq!(value["gpus"], serde_json::json!([]));
+                } else if endpoint.starts_with("/meter/gpu/details/") {
+                    assert_eq!(value, serde_json::json!([]));
                 } else if endpoint != "/meter/health" {
                     assert!(!value.as_array().unwrap().is_empty());
                 }

@@ -467,6 +467,11 @@ REAL NOT NULL `memory_used_mib`, `memory_total_mib`, `power_w`; REAL NOT NULL
 Indexes: `(ts_ms)` for all-GPU retention/history and `(gpu_index,ts_ms,id)` for
 physical-GPU history. Remove duplicate sample JSON, keep wire `ts` compatibility.
 
+Meter's extended GPU readings (power limit, fan, P-state, clocks, PCIe link,
+encoder/decoder, clock event reasons, compute processes) are not a table: meter
+keeps at most 24 h of them in memory and loses them on restart, so the schema
+and `user_version` stay unchanged.
+
 Meter v1 also owns STRICT `drop_episodes`: `id INTEGER PRIMARY KEY AUTOINCREMENT`,
 `started_at_ms`, `ended_at_ms`, `dropped_requests`, `dropped_gpu_samples`, all
 INTEGER NOT NULL with nonnegative CHECKs and `ended_at_ms>=started_at_ms`.

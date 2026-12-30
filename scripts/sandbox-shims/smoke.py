@@ -44,6 +44,15 @@ assert gpu["current"]["memory_used_mib"] == 9255
 assert gpu["current"]["memory_total_mib"] == 12288
 assert gpu["current"]["power_w"] == 135.5
 evidence["gpu"] = gpu["current"]
+# Extended fields come from meter's in-memory store, filled by the shim's full query.
+details = gpu["details"]
+assert details["status"]["nvidia_smi"] == "ok"
+assert details["current"]["power_limit_w"] == 170
+assert details["current"]["pstate"] == 2
+assert details["current"]["decoder_percent"] is None
+assert details["current"]["clock_event_reasons"] == ["sw_power_cap"]
+assert details["processes"] == [{"pid": 4242, "process_name": "/usr/local/bin/ollama", "used_memory_mib": 9120}]
+evidence["gpu_details"] = details["current"]
 with opener.open(f"http://127.0.0.1:{ports['factory-api']}/v1/stream", timeout=45) as response:
     deadline = time.monotonic() + 90
     event = ""

@@ -39,6 +39,110 @@ pub struct GpuSample {
     pub power_w: f64,
 }
 
+/// nvidia-smi fields beyond `GpuSample`. Meter keeps these in memory only (no
+/// schema change); `None` means the driver reported `[N/A]`, `[Not Supported]`,
+/// or omitted the field.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct GpuDetail {
+    pub ts: i64,
+    pub index: u32,
+    pub utilization_percent: f64,
+    pub temperature_c: f64,
+    pub power_w: f64,
+    pub power_limit_w: Option<f64>,
+    pub fan_percent: Option<f64>,
+    /// Performance state number: 0 is maximum performance, 8 is the usual idle state.
+    pub pstate: Option<u8>,
+    pub clock_graphics_mhz: Option<f64>,
+    pub clock_graphics_max_mhz: Option<f64>,
+    pub clock_sm_mhz: Option<f64>,
+    pub clock_sm_max_mhz: Option<f64>,
+    pub clock_memory_mhz: Option<f64>,
+    pub clock_memory_max_mhz: Option<f64>,
+    pub pcie_gen: Option<u8>,
+    pub pcie_gen_max: Option<u8>,
+    pub pcie_width: Option<u8>,
+    pub pcie_width_max: Option<u8>,
+    pub encoder_percent: Option<f64>,
+    pub decoder_percent: Option<f64>,
+    /// Raw `clocks_event_reasons.active` bitmask; see `clock_event_reasons`.
+    pub clock_event_reasons: Option<u64>,
+}
+
+/// One `nvidia-smi --query-compute-apps` row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct GpuProcess {
+    pub pid: u32,
+    pub process_name: String,
+    /// `None` when the driver does not report it (`[N/A]`).
+    pub used_memory_mib: Option<f64>,
+}
+
+/// The meter GPU sampler's own health, independent of whether a reading exists.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct GpuSamplerStatus {
+    /// "pending" before the first attempt, then "ok" or "failed".
+    pub nvidia_smi: String,
+    pub checked_at_ms: Option<i64>,
+    pub last_success_ms: Option<i64>,
+    /// First failure of the current failing streak.
+    pub failing_since_ms: Option<i64>,
+    pub consecutive_failures: u32,
+    pub error: Option<String>,
+    /// An NVIDIA display controller (vendor 0x10de, class 0x03xxxx) is listed under
+    /// /sys/bus/pci/devices. Null when sysfs could not be read.
+    pub pci_present: Option<bool>,
+    /// The NVIDIA display PCI addresses found, such as 0000:2b:00.0.
+    pub pci_devices: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct GpuDetailsResponse {
+    pub status: GpuSamplerStatus,
+    /// Latest extended reading per GPU; empty while nvidia-smi fails.
+    pub gpus: Vec<GpuDetail>,
+    /// Compute processes on any GPU; null when the query failed.
+    pub processes: Option<Vec<GpuProcess>>,
+    /// Oldest reading still held in memory. Extended history starts when meter starts
+    /// and covers at most `GPU_DETAIL_HISTORY_MS`.
+    pub history_since_ms: Option<i64>,
+}
+
+/// Extended GPU history meter keeps in memory: 24 hours.
+pub const GPU_DETAIL_HISTORY_MS: i64 = 24 * 3_600_000;
+
+/// NVML clocks event reason bits (`nvmlClocksEventReason*`), in bit order.
+pub const CLOCK_EVENT_REASONS: [(u64, &str); 9] = [
+    (0x1, "gpu_idle"),
+    (0x2, "applications_clocks_setting"),
+    (0x4, "sw_power_cap"),
+    (0x8, "hw_slowdown"),
+    (0x10, "sync_boost"),
+    (0x20, "sw_thermal_slowdown"),
+    (0x40, "hw_thermal_slowdown"),
+    (0x80, "hw_power_brake_slowdown"),
+    (0x100, "display_clock_setting"),
+];
+/// Hardware slowdown bits: hw_slowdown, hw_thermal_slowdown, hw_power_brake_slowdown.
+pub const HW_SLOWDOWN_MASK: u64 = 0x8 | 0x40 | 0x80;
+
+/// Named reasons for a `clocks_event_reasons.active` bitmask. Unknown bits are
+/// named `unknown_0x…` so they are never silently dropped.
+pub fn clock_event_reasons(mask: u64) -> Vec<String> {
+    let known = CLOCK_EVENT_REASONS
+        .iter()
+        .fold(0, |all, (bit, _)| all | bit);
+    let mut names: Vec<String> = CLOCK_EVENT_REASONS
+        .iter()
+        .filter(|(bit, _)| mask & bit != 0)
+        .map(|(_, name)| (*name).into())
+        .collect();
+    if mask & !known != 0 {
+        names.push(format!("unknown_{:#x}", mask & !known));
+    }
+    names
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct GpuResponse {
     pub gpus: Vec<GpuSample>,
@@ -122,6 +226,23 @@ pub struct MeterRequestsQuery {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clock_event_reasons_decode_every_bit_and_keep_unknown_ones() {
+        assert_eq!(super::clock_event_reasons(0), Vec::<String>::new());
+        assert_eq!(super::clock_event_reasons(0x1), ["gpu_idle"]);
+        // sw_power_cap + hw_thermal_slowdown, not adjacent names.
+        assert_eq!(
+            super::clock_event_reasons(0x44),
+            ["sw_power_cap", "hw_thermal_slowdown"]
+        );
+        assert_eq!(
+            super::clock_event_reasons(0x88 | 0x1000),
+            ["hw_slowdown", "hw_power_brake_slowdown", "unknown_0x1000"]
+        );
+        assert_eq!(super::clock_event_reasons(0x1ff).len(), 9);
+        assert_eq!(super::HW_SLOWDOWN_MASK, 0xc8);
+    }
+
     #[test]
     fn build_info_json_is_exactly_the_health_build_fields() {
         let health = super::build_info("0123456789ab");

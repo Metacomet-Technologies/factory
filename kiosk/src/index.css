@@ -1482,6 +1482,29 @@
 .device-list li:last-child {
   border-bottom: 0;
 }
+/* factory-gpu GPU history: one small chart per metric, the reasons timeline full width. */
+.gpu-chart-grid {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.gpu-chart {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  min-width: 0;
+}
+.gpu-chart-wide {
+  grid-column: 1 / -1;
+}
+.gpu-chart figcaption {
+  font-size: 12px;
+}
+.gpu-detail-chart {
+  height: 150px;
+  width: 100%;
+  aspect-ratio: auto;
+}
 .device-reasons {
   display: grid;
   gap: 4px;
@@ -1740,8 +1763,12 @@
 
 /* ---- Breakpoints --------------------------------------------------------- */
 @media (min-width: 640px) {
+  .gpu-detail-stats {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
   .ups-chart-grid,
-  .network-chart-grid {
+  .network-chart-grid,
+  .gpu-chart-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .ups-energy {
@@ -2129,7 +2156,8 @@
     height: 300px;
   }
   .ups-chart-grid,
-  .network-chart-grid {
+  .network-chart-grid,
+  .gpu-chart-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }

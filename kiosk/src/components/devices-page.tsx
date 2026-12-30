@@ -9,7 +9,8 @@ import {
   Thermometer,
   Wrench,
 } from "lucide-react";
-import type { DeviceHistory, DeviceRange, DeviceView, Metric } from "../api/types";
+import type { Resource } from "../api/client";
+import type { DeviceHistory, DeviceRange, DeviceView, Gpu, GpuRange, Metric } from "../api/types";
 import type { components } from "../api/generated";
 import { freshenRemote, linkState, metricText, type LinkState } from "../lib/devices";
 import { ms, number, seen } from "../lib/format";
@@ -18,6 +19,7 @@ import { MeterBar } from "./ui/meter-bar";
 import { PageHeader } from "./ui/page-header";
 import { Panel } from "./ui/panel";
 import { ResourceState } from "./sections";
+import { GpuDetailsPanels } from "./gpu-details";
 import { RangeToggle } from "./ui/range-toggle";
 import { Stat, StatGrid } from "./ui/stat";
 import { StatusChip, type Tone } from "./ui/status-chip";
@@ -181,6 +183,7 @@ export default function DevicesPage({
   connected,
   live,
   now,
+  gpu,
 }: {
   deviceId: string;
   view: DeviceView | null;
@@ -194,6 +197,10 @@ export default function DevicesPage({
   connected: boolean;
   live: boolean;
   now: number;
+  /** factory-gpu only: /v1/gpu with its extended details and range. */
+  gpu?:
+    | { resource: Resource<Gpu>; range: GpuRange; setRange: (range: GpuRange) => void }
+    | undefined;
 }) {
   // factory-gpu views come freshened by the server; a remote frame is freshened here
   // every second, because it may be a cached push while refetches fail.
@@ -312,6 +319,15 @@ export default function DevicesPage({
               </Suspense>
             )}
           </Panel>
+
+          {gpu && !remote && (
+            <GpuDetailsPanels
+              resource={gpu.resource}
+              range={gpu.range}
+              setRange={gpu.setRange}
+              now={now}
+            />
+          )}
 
           <Panel title="Memory" subtitle="RAM and swap" icon={<MemoryStick />} index={2}>
             <StatGrid columns={2}>

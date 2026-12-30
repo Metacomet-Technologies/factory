@@ -56,6 +56,7 @@ pub struct AppState {
     pub upstream: String,
     client: Client<HttpConnector, Body>,
     hosts: Arc<RwLock<HashMap<String, String>>>,
+    gpu: Arc<RwLock<telemetry::GpuStore>>,
 }
 
 impl AppState {
@@ -66,6 +67,7 @@ impl AppState {
             upstream: upstream.trim_end_matches('/').into(),
             client: Client::builder(TokioExecutor::new()).build_http(),
             hosts: Default::default(),
+            gpu: Default::default(),
         }
     }
 
@@ -282,7 +284,10 @@ impl Drop for Tap {
 mod api {
     use super::*;
     use axum::{Json, extract::Query, http::Method};
-    use shared::{GpuResponse, Health, MeterQuery, MeterRequestsQuery, ModelStats};
+    use shared::{
+        GpuDetail, GpuDetailsResponse, GpuResponse, Health, MeterQuery, MeterRequestsQuery,
+        ModelStats,
+    };
     use utoipa::OpenApi;
 
     #[derive(serde::Serialize, utoipa::ToSchema)]
@@ -369,6 +374,15 @@ mod api {
                 }
             }
             "/meter/gpu" => gpu(state).await,
+            "/meter/gpu/details" => details(state),
+            "/meter/gpu/details/history" => {
+                let hours = match parameters.range.as_deref().unwrap_or("1h") {
+                    "1h" => 1,
+                    "24h" => 24,
+                    _ => return error(StatusCode::BAD_REQUEST, "range must be 1h or 24h".into()),
+                };
+                details_history(state, now_ms() - hours * 3_600_000)
+            }
             _ => return error(StatusCode::NOT_FOUND, "unknown meter endpoint".into()),
         };
         match result {
@@ -416,6 +430,18 @@ mod api {
         .to_bytes();
         let ollama_ps = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         serde_json::to_value(GpuResponse { gpus, ollama_ps }).map_err(|e| e.to_string())
+    }
+
+    /// Extended nvidia-smi readings, the sampler's own health and PCI presence, from
+    /// the last sample interval. Memory only: no SQLite statement, no nvidia-smi call.
+    #[utoipa::path(get, path = "/meter/gpu/details", responses((status = 200, description = "OK", body = GpuDetailsResponse)))]
+    fn details(state: &AppState) -> Result<serde_json::Value, String> {
+        serde_json::to_value(state.gpu.read().unwrap().details()).map_err(|e| e.to_string())
+    }
+
+    #[utoipa::path(get, path = "/meter/gpu/details/history", params(("range" = Option<String>, Query, description = "1h (default) or 24h. Extended readings are kept in memory for 24 h and start empty when meter restarts.")), responses((status = 200, description = "OK", body = [GpuDetail]), (status = 400, description = "Invalid request", body = ApiError)))]
+    fn details_history(state: &AppState, since: i64) -> Result<serde_json::Value, String> {
+        serde_json::to_value(state.gpu.read().unwrap().history(since)).map_err(|e| e.to_string())
     }
 
     #[utoipa::path(get, path = "/meter/stats", params(("range" = Option<String>, Query, description = "24h (default), 7d, 30d, 365d. Percentiles are exact through 30d and approximate (flagged) beyond."), ("model" = Option<String>, Query)), responses((status = 200, description = "OK", body = [ModelStats]), (status = 400, description = "Invalid request", body = ApiError), (status = 503, description = "Unavailable", body = ApiError)))]
@@ -491,10 +517,23 @@ mod api {
 
     #[derive(OpenApi)]
     #[openapi(
-        paths(health, gpu, stats_doc, requests_doc, history_doc, openapi_doc),
+        paths(
+            health,
+            gpu,
+            details,
+            details_history,
+            stats_doc,
+            requests_doc,
+            history_doc,
+            openapi_doc
+        ),
         components(schemas(
             RequestRecord,
             shared::GpuSample,
+            GpuDetail,
+            GpuDetailsResponse,
+            shared::GpuProcess,
+            shared::GpuSamplerStatus,
             GpuResponse,
             Health,
             MeterHealth,

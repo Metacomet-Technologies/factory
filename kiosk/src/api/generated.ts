@@ -650,6 +650,7 @@ export interface components {
     };
     Gpu: {
       current?: components["schemas"]["GpuCurrent"] | null;
+      details?: components["schemas"]["GpuDetails"] | null;
       history: components["schemas"]["GpuHistory"][];
       loaded_models: string[];
     };
@@ -667,6 +668,84 @@ export interface components {
       /** Format: double */
       utilization_percent: number;
     };
+    /** @description One extended GPU 0 reading, or a bucket of readings for ranges past 1 h. */
+    GpuDetailPoint: {
+      /**
+       * @description Named `clocks_event_reasons.active` bits (gpu_idle, sw_power_cap,
+       *     hw_slowdown, hw_thermal_slowdown, hw_power_brake_slowdown, ...). A bucket
+       *     lists every reason active in any of its readings. Null when unreported.
+       */
+      clock_event_reasons?: string[] | null;
+      /** Format: double */
+      clock_graphics_max_mhz?: number | null;
+      /** Format: double */
+      clock_graphics_mhz?: number | null;
+      /** Format: double */
+      clock_memory_max_mhz?: number | null;
+      /** Format: double */
+      clock_memory_mhz?: number | null;
+      /** Format: double */
+      clock_sm_max_mhz?: number | null;
+      /** Format: double */
+      clock_sm_mhz?: number | null;
+      /** Format: double */
+      decoder_percent?: number | null;
+      /** Format: double */
+      encoder_percent?: number | null;
+      /** Format: double */
+      fan_percent?: number | null;
+      /**
+       * Format: int32
+       * @description Current PCIe link. The driver drops it to gen 1 when the bus is idle, so
+       *     current versus max is only meaningful under PCIe load.
+       */
+      pcie_gen?: number | null;
+      /** Format: int32 */
+      pcie_gen_max?: number | null;
+      /** Format: int32 */
+      pcie_width?: number | null;
+      /** Format: int32 */
+      pcie_width_max?: number | null;
+      /** Format: double */
+      power_limit_w?: number | null;
+      /** Format: double */
+      power_w: number;
+      /**
+       * Format: int32
+       * @description Performance state number (P0 fastest; P8 is the normal idle state).
+       */
+      pstate?: number | null;
+      /** Format: int64 */
+      ts_ms: number;
+      /** Format: double */
+      utilization_percent: number;
+    };
+    GpuDetails: {
+      current?: components["schemas"]["GpuDetailPoint"] | null;
+      flags: components["schemas"]["GpuFlag"][];
+      /**
+       * @description Kept in meter memory only: at most the last 24 h, and empty after meter
+       *     restarts. Ranges past 1 h are bucketed to about 360 points.
+       */
+      history: components["schemas"]["GpuDetailPoint"][];
+      /**
+       * Format: int64
+       * @description Oldest extended reading meter still holds.
+       */
+      history_since_ms?: number | null;
+      /** @description Compute processes and their GPU memory; null when nvidia-smi could not list them. */
+      processes?: components["schemas"]["GpuProcess"][] | null;
+      /** @description The meter sampler's health and GPU PCI presence. */
+      status: components["schemas"]["GpuSamplerStatus"];
+    };
+    /** @description Advisory verdict text; flags never page. */
+    GpuFlag: {
+      detail: string;
+      /** @description `pstate_not_idle` or `hw_slowdown`. */
+      key: string;
+      /** Format: int64 */
+      since_ms: number;
+    };
     GpuHistory: {
       /** Format: double */
       memory_used_mib: number;
@@ -678,6 +757,41 @@ export interface components {
       ts_ms: number;
       /** Format: double */
       utilization_percent: number;
+    };
+    /** @description One `nvidia-smi --query-compute-apps` row. */
+    GpuProcess: {
+      /** Format: int32 */
+      pid: number;
+      process_name: string;
+      /**
+       * Format: double
+       * @description `None` when the driver does not report it (`[N/A]`).
+       */
+      used_memory_mib?: number | null;
+    };
+    /** @description The meter GPU sampler's own health, independent of whether a reading exists. */
+    GpuSamplerStatus: {
+      /** Format: int64 */
+      checked_at_ms?: number | null;
+      /** Format: int32 */
+      consecutive_failures: number;
+      error?: string | null;
+      /**
+       * Format: int64
+       * @description First failure of the current failing streak.
+       */
+      failing_since_ms?: number | null;
+      /** Format: int64 */
+      last_success_ms?: number | null;
+      /** @description "pending" before the first attempt, then "ok" or "failed". */
+      nvidia_smi: string;
+      /** @description The NVIDIA display PCI addresses found, such as 0000:2b:00.0. */
+      pci_devices: string[];
+      /**
+       * @description An NVIDIA display controller (vendor 0x10de, class 0x03xxxx) is listed under
+       *     /sys/bus/pci/devices. Null when sysfs could not be read.
+       */
+      pci_present?: boolean | null;
     };
     GpuSlot: {
       /** Format: int64 */
