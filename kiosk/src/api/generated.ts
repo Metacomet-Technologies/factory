@@ -724,13 +724,15 @@ export interface components {
       current?: components["schemas"]["GpuDetailPoint"] | null;
       flags: components["schemas"]["GpuFlag"][];
       /**
-       * @description Kept in meter memory only: at most the last 24 h, and empty after meter
-       *     restarts. Ranges past 1 h are bucketed to about 360 points.
+       * @description Read from meter's database, so it survives restarts. 1h and 24h use raw
+       *     readings (meter keeps them 7 days); 24h is bucketed to about 360 points.
+       *     7d uses meter's hourly summaries (kept indefinitely), one point per hour
+       *     with `ts_ms` at the hour start.
        */
       history: components["schemas"]["GpuDetailPoint"][];
       /**
        * Format: int64
-       * @description Oldest extended reading meter still holds.
+       * @description Oldest raw extended reading meter still stores.
        */
       history_since_ms?: number | null;
       /** @description Compute processes and their GPU memory; null when nvidia-smi could not list them. */

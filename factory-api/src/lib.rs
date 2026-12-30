@@ -607,17 +607,25 @@ impl AppState {
             details: self.gpu_details(range, since).await,
         }
     }
-    /// Meter's in-memory extended GPU readings (at most 24 h) and sampler health.
+    /// Meter's stored extended GPU readings and sampler health. Flags always come
+    /// from raw readings (1h, else 24h); the 7d chart reads meter's hourly points.
     pub async fn gpu_details(&self, range: &str, since: i64) -> Option<gpu::GpuDetails> {
         let meter_range = if range == "1h" { "1h" } else { "24h" };
         let history_path = format!("/meter/gpu/details/history?range={meter_range}");
-        let (latest, history) = tokio::join!(
+        let hourly_path = (range == "7d").then_some("/meter/gpu/details/history?range=7d");
+        let (latest, history, hourly) = tokio::join!(
             self.get::<shared::GpuDetailsResponse>("/meter/gpu/details"),
             self.get::<Vec<shared::GpuDetail>>(&history_path),
+            async {
+                match hourly_path {
+                    Some(path) => self.get::<Vec<shared::GpuDetail>>(path).await.map(Some),
+                    None => Ok(None),
+                }
+            },
         );
-        let (latest, history) = match (latest, history) {
-            (Ok(latest), Ok(history)) => (latest, history),
-            (Err(error), _) | (_, Err(error)) => {
+        let (latest, history, hourly) = match (latest, history, hourly) {
+            (Ok(latest), Ok(history), Ok(hourly)) => (latest, history, hourly),
+            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
                 self.warning("gpu details", Some(error.to_string())).await;
                 return None;
             }
@@ -629,7 +637,7 @@ impl AppState {
             processes: latest.processes,
             status: latest.status,
             flags: gpu::flags(&history, now),
-            history: gpu::history(&history, since, now - since),
+            history: gpu::history(hourly.as_ref().unwrap_or(&history), since, now - since),
             history_since_ms: latest.history_since_ms,
         })
     }

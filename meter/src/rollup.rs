@@ -283,8 +283,9 @@ pub fn verify_gpu(db: &Connection, last_id: i64) -> Result<usize> {
     Ok(raw.len())
 }
 
-/// Bounded catch-up for both jobs. Caught up means an empty batch, which also
-/// publishes the verified state the first time.
+/// Bounded catch-up for every job (requests, GPU samples, extended GPU readings,
+/// GPU processes). Caught up means an empty batch, which also publishes the
+/// verified state the first time.
 pub fn run(db: &mut Connection, now_ms: i64, batches: usize) -> Result<Progress> {
     let mut progress = Progress {
         caught_up: true,
@@ -293,6 +294,8 @@ pub fn run(db: &mut Connection, now_ms: i64, batches: usize) -> Result<Progress>
     for job in [
         request_batch as fn(&mut Connection, i64) -> Result<usize>,
         gpu_batch,
+        crate::details::detail_batch,
+        crate::details::process_batch,
     ] {
         let mut done = false;
         for _ in 0..batches {
@@ -308,7 +311,14 @@ pub fn run(db: &mut Connection, now_ms: i64, batches: usize) -> Result<Progress>
     }
     progress.verified = ["requests", "gpu"].iter().try_fold(true, |all, job| {
         anyhow::Ok(all && rollup::state(db, job)?.is_some_and(|s| s.verified_at_ms.is_some()))
-    })?;
+    })? && ["gpu_details", "gpu_processes"].iter().try_fold(
+        true,
+        |all, job| {
+            anyhow::Ok(
+                all && crate::details::state(db, job)?.is_some_and(|s| s.verified_at_ms.is_some()),
+            )
+        },
+    )?;
     Ok(progress)
 }
 

@@ -20,8 +20,8 @@ const link = (gen: number | null | undefined, width: number | null | undefined) 
 
 /**
  * factory-gpu's extended GPU telemetry: power limit, fan, P-state, clocks, PCIe link,
- * encoder/decoder, compute processes, sampler health, advisory flags and the in-memory
- * history charts. Flags are verdict text only; paging alerts live in /v1/alerts.
+ * encoder/decoder, compute processes, sampler health, advisory flags and the history
+ * charts meter stores in its database. Flags are verdict text only; paging alerts live in /v1/alerts.
  */
 export function GpuDetailsPanels({
   resource,
@@ -174,9 +174,11 @@ export function GpuDetailsPanels({
       <Panel
         title="GPU history"
         subtitle={
-          details?.history_since_ms == null
-            ? "Kept in meter memory for 24 h"
-            : `Kept in meter memory for 24 h · since ${seen(details.history_since_ms, now)}`
+          range === "7d"
+            ? "Hourly summaries stored by meter"
+            : details?.history_since_ms == null
+              ? "Readings stored by meter for 7 days"
+              : `Readings stored by meter for 7 days · since ${seen(details.history_since_ms, now)}`
         }
         icon={<Activity />}
         index={3}

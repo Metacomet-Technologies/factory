@@ -1,4 +1,5 @@
 pub mod db;
+pub mod details;
 pub mod migrate;
 pub mod rollup;
 mod storage;
@@ -374,14 +375,21 @@ mod api {
                 }
             }
             "/meter/gpu" => gpu(state).await,
-            "/meter/gpu/details" => details(state),
+            "/meter/gpu/details" => details(state).await,
             "/meter/gpu/details/history" => {
                 let hours = match parameters.range.as_deref().unwrap_or("1h") {
                     "1h" => 1,
                     "24h" => 24,
-                    _ => return error(StatusCode::BAD_REQUEST, "range must be 1h or 24h".into()),
+                    "7d" => 7 * 24,
+                    "30d" => 30 * 24,
+                    _ => {
+                        return error(
+                            StatusCode::BAD_REQUEST,
+                            "range must be 1h, 24h, 7d, or 30d".into(),
+                        );
+                    }
                 };
-                details_history(state, now_ms() - hours * 3_600_000)
+                details_history(state, now_ms() - hours * 3_600_000, hours > 24).await
             }
             _ => return error(StatusCode::NOT_FOUND, "unknown meter endpoint".into()),
         };
@@ -433,15 +441,27 @@ mod api {
     }
 
     /// Extended nvidia-smi readings, the sampler's own health and PCI presence, from
-    /// the last sample interval. Memory only: no SQLite statement, no nvidia-smi call.
-    #[utoipa::path(get, path = "/meter/gpu/details", responses((status = 200, description = "OK", body = GpuDetailsResponse)))]
-    fn details(state: &AppState) -> Result<serde_json::Value, String> {
-        serde_json::to_value(state.gpu.read().unwrap().details()).map_err(|e| e.to_string())
+    /// the last sample interval, plus the oldest stored raw reading (one SQLite
+    /// statement). Runs no nvidia-smi.
+    #[utoipa::path(get, path = "/meter/gpu/details", responses((status = 200, description = "OK", body = GpuDetailsResponse), (status = 503, description = "Unavailable", body = ApiError)))]
+    async fn details(state: &AppState) -> Result<serde_json::Value, String> {
+        let mut details = state.gpu.read().unwrap().details();
+        details.history_since_ms = state.db.details_since().await.map_err(|e| e.to_string())?;
+        serde_json::to_value(details).map_err(|e| e.to_string())
     }
 
-    #[utoipa::path(get, path = "/meter/gpu/details/history", params(("range" = Option<String>, Query, description = "1h (default) or 24h. Extended readings are kept in memory for 24 h and start empty when meter restarts.")), responses((status = 200, description = "OK", body = [GpuDetail]), (status = 400, description = "Invalid request", body = ApiError)))]
-    fn details_history(state: &AppState, since: i64) -> Result<serde_json::Value, String> {
-        serde_json::to_value(state.gpu.read().unwrap().history(since)).map_err(|e| e.to_string())
+    #[utoipa::path(get, path = "/meter/gpu/details/history", params(("range" = Option<String>, Query, description = "1h (default), 24h, 7d or 30d. Read from SQLite, so it survives meter restarts. 1h and 24h return raw readings (kept 7 days); 7d and 30d return hourly points (with samples) from the indefinitely kept hourly rollups, including readings not yet rolled up.")), responses((status = 200, description = "OK", body = [GpuDetail]), (status = 400, description = "Invalid request", body = ApiError), (status = 503, description = "Unavailable", body = ApiError)))]
+    async fn details_history(
+        state: &AppState,
+        since: i64,
+        hourly: bool,
+    ) -> Result<serde_json::Value, String> {
+        let history = state
+            .db
+            .details_history(since, hourly)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(history).map_err(|e| e.to_string())
     }
 
     #[utoipa::path(get, path = "/meter/stats", params(("range" = Option<String>, Query, description = "24h (default), 7d, 30d, 365d. Percentiles are exact through 30d and approximate (flagged) beyond."), ("model" = Option<String>, Query)), responses((status = 200, description = "OK", body = [ModelStats]), (status = 400, description = "Invalid request", body = ApiError), (status = 503, description = "Unavailable", body = ApiError)))]

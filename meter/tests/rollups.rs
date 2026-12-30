@@ -755,7 +755,7 @@ async fn v1_fixture_upgrades_in_place_backfills_and_rolls_back_from_backup() {
     let before = counts(&path);
     assert_eq!((before["requests"], before["gpu_samples"]), (5_503, gpu));
     let error = Db::open(&path).err().unwrap().to_string();
-    assert!(error.contains("requires user_version=2"), "{error}");
+    assert!(error.contains("requires user_version=3"), "{error}");
     let check = Command::new(env!("CARGO_BIN_EXE_meter"))
         .args(["migrate", "--check-only", "--db"])
         .arg(&path)
@@ -799,7 +799,7 @@ async fn v1_fixture_upgrades_in_place_backfills_and_rolls_back_from_backup() {
     let report = &reports[0];
     assert_eq!(
         (report["from"].as_u64(), report["to"].as_u64()),
-        (Some(1), Some(2))
+        (Some(1), Some(3))
     );
     assert_eq!(report["before"], report["after"]);
     assert_eq!(report["rollups"]["raw_requests"], 5_503);
@@ -815,7 +815,7 @@ async fn v1_fixture_upgrades_in_place_backfills_and_rolls_back_from_backup() {
             reports[1]["from"].as_u64(),
             reports[1]["rollups"]["batches"].as_u64()
         ),
-        (Some(2), Some(0))
+        (Some(3), Some(0))
     );
     let after = counts(&path);
     for (table, n) in &before {

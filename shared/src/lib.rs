@@ -39,9 +39,9 @@ pub struct GpuSample {
     pub power_w: f64,
 }
 
-/// nvidia-smi fields beyond `GpuSample`. Meter keeps these in memory only (no
-/// schema change); `None` means the driver reported `[N/A]`, `[Not Supported]`,
-/// or omitted the field.
+/// nvidia-smi fields beyond `GpuSample`, stored by meter in `gpu_details` (raw,
+/// seven days) and `gpu_detail_hourly` (indefinitely). `None` means the driver
+/// reported `[N/A]`, `[Not Supported]`, or omitted the field.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct GpuDetail {
     pub ts: i64,
@@ -67,6 +67,12 @@ pub struct GpuDetail {
     pub decoder_percent: Option<f64>,
     /// Raw `clocks_event_reasons.active` bitmask; see `clock_event_reasons`.
     pub clock_event_reasons: Option<u64>,
+    /// Hourly history points only: readings summarized; `ts` is the UTC hour
+    /// start. Rates and current clocks are means; power limit, max clocks,
+    /// P-state and PCIe link are the hour's last reading; the bitmask ORs every
+    /// reading. Absent for raw readings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples: Option<u64>,
 }
 
 /// One `nvidia-smi --query-compute-apps` row.
@@ -103,13 +109,10 @@ pub struct GpuDetailsResponse {
     pub gpus: Vec<GpuDetail>,
     /// Compute processes on any GPU; null when the query failed.
     pub processes: Option<Vec<GpuProcess>>,
-    /// Oldest reading still held in memory. Extended history starts when meter starts
-    /// and covers at most `GPU_DETAIL_HISTORY_MS`.
+    /// Oldest raw extended reading meter still stores (raw readings are kept
+    /// seven days; hourly summaries of older readings are kept indefinitely).
     pub history_since_ms: Option<i64>,
 }
-
-/// Extended GPU history meter keeps in memory: 24 hours.
-pub const GPU_DETAIL_HISTORY_MS: i64 = 24 * 3_600_000;
 
 /// NVML clocks event reason bits (`nvmlClocksEventReason*`), in bit order.
 pub const CLOCK_EVENT_REASONS: [(u64, &str); 9] = [

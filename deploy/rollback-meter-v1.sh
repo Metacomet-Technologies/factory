@@ -33,10 +33,20 @@ done
 mode=$(cat "$snapshot/mode")
 enabled=$(cat "$snapshot/enabled")
 active=$(cat "$snapshot/active")
-# v1: the stopped v1 generation is restored (MET-205 upgrades it in place to
-# v2). v2: an install over v2 changed no schema, so the DB is kept.
-case "$mode" in legacy|fresh|v1|v2) ;; *) fail "Invalid DB mode: $mode" ;; esac
-if [[ "$mode" == v2 && -f "$snapshot/db-changing" ]]; then fail 'A v2 snapshot never changes the DB.'; fi
+# v1/v2: the stopped v1/v2 generation is restored (the installer upgrades it in
+# place to v3). v3: an install over v3 changed no schema, so the DB is kept.
+# Snapshots of earlier installs over v2 (before v3) record mode v2 without
+# db-changing; those also kept the DB.
+case "$mode" in legacy|fresh|v1|v2|v3) ;; *) fail "Invalid DB mode: $mode" ;; esac
+if [[ "$mode" == v3 && -f "$snapshot/db-changing" ]]; then fail 'A v3 snapshot never changes the DB.'; fi
+if [[ ! -f "$snapshot/db-changing" && "$mode" =~ ^v[0-9]+$ ]]; then
+    # A binary-only rollback restores the binary that ran on this generation. If
+    # the DB has since been migrated, that binary would refuse to start: use the
+    # migration's snapshot instead.
+    [[ -f "$snapshot/version" ]] || fail 'Snapshot records no DB version.'
+    current=$(sudo -u meter sqlite3 -readonly "$db" 'PRAGMA user_version;') || fail "Cannot read the current DB version: $db"
+    [[ "$current" == "$(cat "$snapshot/version")" ]] || fail "Snapshot predates a DB migration (it ran on user_version $(cat "$snapshot/version"), the DB is now $current); roll back with the migration's snapshot."
+fi
 case "$enabled" in enabled|disabled|static|indirect|not-found) ;; *) fail "Invalid enable state: $enabled" ;; esac
 case "$active" in active|inactive|failed|unknown) ;; *) fail "Invalid active state: $active" ;; esac
 [[ ! -d /etc/systemd/system/meter.service.d ]] || fail 'Review meter unit drop-ins first.'
@@ -66,8 +76,7 @@ if [[ -f "$snapshot/db-changing" ]]; then
                 chmod 0600 "$check/meter.db$suffix"
             fi
         done
-        expected=1
-        [[ "$mode" != legacy ]] || expected=0
+        case "$mode" in legacy) expected=0 ;; v1) expected=1 ;; v2) expected=2 ;; *) fail "No DB generation to restore for mode $mode" ;; esac
         [[ $(sudo -u meter sqlite3 -readonly "$check/meter.db" 'PRAGMA user_version;') == "$expected" ]] || fail 'Snapshot schema version does not match previous binary generation.'
         [[ $(sudo -u meter sqlite3 -readonly "$check/meter.db" 'PRAGMA integrity_check;') == ok ]] || fail 'Snapshot integrity failed.'
     fi

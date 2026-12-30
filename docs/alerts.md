@@ -120,7 +120,7 @@ than 2 min) and neither fires nor clears.
   2 min of continuous successful samples with the GPU present; any failure
   restarts that 2 min. A missing reading alone (meter down, stale sample) is
   not this alert.
-- `gpu:hw_slowdown` reads meter's in-memory detail history. A run starts at the
+- `gpu:hw_slowdown` reads meter's stored raw detail history (last hour). A run starts at the
   first sample of the newest stretch where every sample has a hardware slowdown
   bit; a sample without one, or a gap of more than 60 s between samples, ends
   it. It fires when the run is 5 min old, never on a blip. While open, a short

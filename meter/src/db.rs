@@ -1,4 +1,4 @@
-use crate::{migrate, rollup, storage};
+use crate::{details, migrate, rollup, storage};
 use anyhow::Context;
 use anyhow::{Result, bail};
 use factory_db::rollup::{self as rollups, Latencies, Window};
@@ -6,7 +6,7 @@ use factory_db::{Pool, Scope};
 pub use rusqlite::Connection;
 use rusqlite::params;
 use serde::Serialize;
-use shared::{GpuSample, ModelStats, RequestRecord};
+use shared::{GpuDetail, GpuProcess, GpuSample, ModelStats, RequestRecord};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -15,7 +15,37 @@ use std::{
 
 pub enum Event {
     Request(Box<RequestRecord>),
+    /// Samples alone; an empty list (a failed cycle) only runs GPU pruning.
     Gpu(Vec<GpuSample>),
+    /// One successful sampling cycle, written in one transaction.
+    GpuCycle(Box<GpuCycle>),
+}
+
+/// A sampling cycle: core samples, their extended readings, and the compute
+/// processes (None when the process query failed), all at `ts`.
+pub struct GpuCycle {
+    pub ts: i64,
+    pub samples: Vec<GpuSample>,
+    pub details: Vec<GpuDetail>,
+    pub processes: Option<Vec<GpuProcess>>,
+}
+
+/// Inserts a cycle's rows and runs seven-day pruning of verified rolled-up raw
+/// GPU rows, inside the caller's transaction.
+fn write_gpu(tx: &Connection, cycle: &GpuCycle) -> Result<()> {
+    for sample in &cycle.samples {
+        storage::insert_gpu(tx, None, sample)?;
+    }
+    for detail in &cycle.details {
+        details::insert_detail(tx, detail)?;
+    }
+    for process in cycle.processes.iter().flatten() {
+        details::insert_process(tx, cycle.ts, process)?;
+    }
+    let now = crate::now_ms();
+    rollup::prune_gpu(tx, now)?;
+    details::prune(tx, now)?;
+    Ok(())
 }
 
 #[derive(Default, Clone, Serialize, utoipa::ToSchema)]
@@ -122,6 +152,7 @@ impl Db {
                 migrate::require_current(&db)?;
                 if !reader {
                     rollup::prune_gpu(&db, crate::now_ms())?;
+                    details::prune(&db, crate::now_ms())?;
                 }
                 Ok(db)
             },
@@ -151,6 +182,7 @@ impl Db {
         let (requests, gpu) = match &event {
             Event::Request(_) => (1, 0),
             Event::Gpu(s) => (0, s.len() as u64),
+            Event::GpuCycle(c) => (0, c.samples.len() as u64),
         };
         let state = self.state.clone();
         let mut admission = self.state.lock().unwrap();
@@ -161,10 +193,21 @@ impl Db {
                     Event::Request(r) => storage::insert_request(db, None, &r),
                     Event::Gpu(samples) => (|| -> Result<()> {
                         let tx = db.transaction()?;
-                        for sample in samples {
-                            storage::insert_gpu(&tx, None, &sample)?;
-                        }
-                        rollup::prune_gpu(&tx, crate::now_ms())?;
+                        write_gpu(
+                            &tx,
+                            &GpuCycle {
+                                ts: 0,
+                                samples,
+                                details: vec![],
+                                processes: None,
+                            },
+                        )?;
+                        tx.commit()?;
+                        Ok(())
+                    })(),
+                    Event::GpuCycle(cycle) => (|| -> Result<()> {
+                        let tx = db.transaction()?;
+                        write_gpu(&tx, &cycle)?;
                         tx.commit()?;
                         Ok(())
                     })(),
@@ -240,6 +283,21 @@ impl Db {
                     storage::insert_gpu(&tx, None, &s)?;
                 }
                 rollup::prune_gpu(&tx, crate::now_ms())?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Awaited bulk import of sampling cycles for fixtures, through the same
+    /// write path as live sampling; all cycles or none.
+    pub async fn import_cycles(&self, cycles: Vec<GpuCycle>) -> Result<()> {
+        self.pool
+            .write(&self.scope.clone().unwrap_or_default(), move |db| {
+                let tx = db.transaction()?;
+                for cycle in &cycles {
+                    write_gpu(&tx, cycle)?;
+                }
                 tx.commit()?;
                 Ok(())
             })
@@ -323,6 +381,24 @@ impl Db {
     /// the resolution never depends on how long the read waited.
     pub async fn history_at(&self, since: i64, now: i64) -> Result<Vec<rollup::GpuPoint>> {
         self.read(move |db| history(db, since, now)).await
+    }
+
+    /// Extended GPU readings since `since`: raw readings when `hourly` is false
+    /// (one statement), otherwise hourly points (two statements).
+    pub async fn details_history(&self, since: i64, hourly: bool) -> Result<Vec<GpuDetail>> {
+        self.read(move |db| {
+            if hourly {
+                details::hourly_history(db, since)
+            } else {
+                details::raw_history(db, since)
+            }
+        })
+        .await
+    }
+
+    /// Oldest raw extended GPU reading still stored.
+    pub async fn details_since(&self) -> Result<Option<i64>> {
+        self.read(details::oldest).await
     }
 
     /// Bounded rollup catch-up on the writer, outside any ingestion transaction.

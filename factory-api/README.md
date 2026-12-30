@@ -73,11 +73,13 @@ Endpoints:
   supplies memory; Ollama model sizes never do. Failed upstream calls return
   null current/empty lists with HTTP 200, log diagnostics, and surface warnings
   in usage (the GPU contract has no warnings field). `details` adds meter's
-  in-memory extended telemetry (power limit, fan, P-state, clocks, PCIe link,
+  extended telemetry (power limit, fan, P-state, clocks, PCIe link,
   encoder/decoder, decoded clock event reasons, compute processes, sampler and
-  PCI health), advisory `flags` (`pstate_not_idle`, `hw_slowdown`) and up to 24 h
-  of detail history, bucketed to about 360 points past 1 h. `details` is null
-  when meter's details endpoints are unreachable. See docs/alerts.md for the
+  PCI health), advisory `flags` (`pstate_not_idle`, `hw_slowdown`) and detail
+  history that meter stores in SQLite, so it survives restarts: raw readings for
+  1h, raw readings bucketed to about 360 points for 24h, and meter's hourly
+  summaries for 7d. Flags always use raw readings. `details` is null when
+  meter's details endpoints are unreachable. See docs/alerts.md for the
   rules behind the flags and the `gpu:*` alerts.
 - `GET /v1/pricing` and `POST /v1/pricing/refresh`: selected/pending families,
   confirmed-model rates and warnings. A source outage preserves the last snapshot

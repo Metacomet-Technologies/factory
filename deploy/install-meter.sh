@@ -67,12 +67,30 @@ meter_sqlite() {
 counts() {
     meter_sqlite "$1" 'SELECT COUNT(*) FROM requests; SELECT COUNT(*) FROM gpu_samples;'
 }
-# v1+ telemetry tables that the in-place v2 upgrade must leave unchanged.
+# v1+ telemetry tables that the in-place upgrade must leave unchanged.
 telemetry_counts() {
     meter_sqlite "$1" 'SELECT COUNT(*) FROM requests; SELECT COUNT(*) FROM gpu_samples; SELECT COUNT(*) FROM drop_episodes;'
 }
+# Every table of a v2 database, name|count: the v2 -> v3 upgrade adds tables only,
+# so raw tables and checkpoints stay equal and rollup tables can only grow.
+v2_counts() {
+    local table
+    for table in requests gpu_samples drop_episodes rollup_state request_hourly request_daily request_latency_hourly request_latency_daily gpu_hourly; do
+        printf '%s|%s\n' "$table" "$(meter_sqlite "$1" "SELECT COUNT(*) FROM $table;")"
+    done
+}
+check_v2_counts() {
+    local table count now
+    while IFS='|' read -r table count; do
+        now=$(meter_sqlite "$2" "SELECT COUNT(*) FROM $table;")
+        case "$table" in
+            requests|gpu_samples|drop_episodes|rollup_state) [[ $now == "$count" ]] || return 1 ;;
+            *) (( now >= count )) || return 1 ;;
+        esac
+    done < "$1"
+}
 rollup_state() {
-    meter_sqlite "$1" "SELECT job||'|'||last_id||'|'||COALESCE(verified_at_ms,'unverified') FROM rollup_state ORDER BY job;"
+    meter_sqlite "$1" "SELECT job||'|'||last_id||'|'||COALESCE(verified_at_ms,'unverified') FROM rollup_state UNION ALL SELECT job||'|'||last_id||'|'||COALESCE(verified_at_ms,'unverified') FROM gpu_detail_rollup_state ORDER BY 1;"
 }
 checkpoint_meter_db() {
     local path=$1 result sidecar
@@ -108,11 +126,11 @@ assert_meter_ready() {
     done
 }
 # Read-only DB-generation classification shared by --plan, --no-db-change and
-# the install. No DB and no sidecars is fresh; a regular DB is legacy, v1 or v2
-# by its committed user_version. Anything else is unknown and callers fail
+# the install. No DB and no sidecars is fresh; a regular DB is legacy, v1, v2 or
+# v3 by its committed user_version. Anything else is unknown and callers fail
 # closed: an unreadable DB, a hot rollback journal, a symlinked or non-regular
 # DB or sidecar, a symlinked or non-directory parent, or no coherent capture.
-# Only a v2 rerun leaves the DB generation unchanged. SQLite creates WAL/SHM
+# Only a v3 rerun leaves the DB generation unchanged. SQLite creates WAL/SHM
 # files even for -readonly opens, so the live files are never opened: the
 # committed generation (main file plus any WAL, which may hold a newer
 # user_version) is read from a private scratch copy removed before returning.
@@ -147,7 +165,7 @@ classify_meter_db() {
                 && capture_current "$scratch" "$wal" \
                 && version=$(sqlite3 -readonly "$scratch/meter.db" 'PRAGMA user_version;' 2>/dev/null) \
                 && capture_current "$scratch" "$wal"; then
-                case "$version" in 0) mode=legacy ;; 1) mode=v1 ;; 2) mode=v2 ;; esac
+                case "$version" in 0) mode=legacy ;; 1) mode=v1 ;; 2) mode=v2 ;; 3) mode=v3 ;; esac
                 if capture_current "$scratch" "$wal"; then break; fi
             fi
             mode=unknown
@@ -167,7 +185,7 @@ capture_current() {
 classified_plan() {
     [[ "$version" =~ ^[0-9]+$ ]] || version=
     db_changing=yes
-    if [[ "$mode" == v2 ]]; then db_changing=no; fi
+    if [[ "$mode" == v3 ]]; then db_changing=no; fi
     printf -v meter_plan 'meter-plan mode=%s user_version=%s db_changing=%s' "$mode" "${version:-none}" "$db_changing"
 }
 # Source only the DB helpers for non-root shell regression tests.
@@ -244,7 +262,7 @@ fi
 # file comparisons, is the exclusion: no comparison can see a writer that
 # bypasses it (a manual sqlite3 or meter migrate outside these scripts). The
 # post-stop recheck is the last check; it fails such a change before the
-# backup, migration or binary swap, leaving a binaries-only v2 snapshot.
+# backup, migration or binary swap, leaving a binaries-only v3 snapshot.
 lock=/var/backups/factory-db/.backup.lock
 locked=0
 if (( no_db_change )); then
@@ -268,8 +286,9 @@ chmod 0755 "$stage"
 install -m 0755 "$binary" "$stage/meter"
 case "$mode" in
     legacy) sudo -u meter "$stage/meter" migrate --legacy "$db" --check-only ;;
-    # v1 upgrades in place to v2 (MET-205 rollups); v2 is a rerun.
-    v1|v2) sudo -u meter "$stage/meter" migrate --check-only --db "$db" ;;
+    # v1 and v2 upgrade in place to v3 (MET-205 rollups, extended GPU
+    # telemetry); v3 is a rerun.
+    v1|v2|v3) sudo -u meter "$stage/meter" migrate --check-only --db "$db" ;;
 esac
 if [[ "$mode" == legacy ]]; then
     [[ -f "$destination" && -f "$installed_unit" ]] || fail 'Legacy conversion requires a previous binary and unit.'
@@ -287,7 +306,7 @@ for path in /srv/factory /var/backups /usr/local/bin; do
 done
 if (( check_only )); then
     printf 'Check only: mode=%s user_version=%s; no service, DB or deployment file changed.\n' "$mode" "${version:-none}"
-    if [[ "$mode" == v1 || "$mode" == v2 ]]; then
+    if [[ "$mode" == v1 || "$mode" == v2 || "$mode" == v3 ]]; then
         printf 'Telemetry rows (requests, gpu_samples, drop_episodes):\n%s\n' "$(telemetry_counts "$db")"
     fi
     trap - ERR
@@ -364,14 +383,21 @@ if [[ "$mode" == fresh || "$mode" == legacy ]]; then
         sudo -u meter "$stage/meter" migrate --db "$migration_dir/meter.db"
     fi
 fi
-# A v2 rerun changes no schema; the runtime job resumes any rollup work.
-[[ "$mode" == v2 ]] || touch "$snapshot/db-changing"
-if [[ "$mode" == v1 ]]; then
-    # In place on the stopped, backed-up file: add v2 tables, then the
-    # batched backfill and raw comparison. The file is never replaced.
+# A v3 rerun changes no schema; the runtime job resumes any rollup work.
+[[ "$mode" == v3 ]] || touch "$snapshot/db-changing"
+if [[ "$mode" == v1 || "$mode" == v2 ]]; then
+    # In place on the stopped, backed-up file: add the missing tables, then
+    # the batched backfill and raw comparisons. The file is never replaced.
+    # meter migrate also checks every existing table's count inside the
+    # migration transaction and prints before/after counts.
     telemetry_counts "$db" > "$snapshot/telemetry-counts"
+    if [[ "$mode" == v2 ]]; then v2_counts "$db" > "$snapshot/v2-counts"; fi
     sudo -u meter "$stage/meter" migrate --db "$db" | tee "$snapshot/upgrade.json"
     [[ $(telemetry_counts "$db") == "$(cat "$snapshot/telemetry-counts")" ]] || fail 'Upgrade changed telemetry row counts.'
+    if [[ "$mode" == v2 ]]; then
+        check_v2_counts "$snapshot/v2-counts" "$db" || fail 'Upgrade changed existing v2 table row counts.'
+        printf 'v2 table rows before upgrade (table|count):\n%s\n' "$(cat "$snapshot/v2-counts")"
+    fi
 fi
 printf 'Migration elapsed ms: %s (mode: %s)\n' "$(( $(date +%s%3N) - started ))" "$mode"
 if [[ "$mode" == legacy ]]; then
@@ -387,7 +413,7 @@ if [[ "$mode" == fresh || "$mode" == legacy ]]; then
         if [[ -e "$migration_dir/meter.db$suffix" ]]; then mv -- "$migration_dir/meter.db$suffix" "$db$suffix"; fi
     done
 fi
-[[ $(meter_sqlite "$db" 'PRAGMA user_version;') == 2 ]] || fail 'Expected meter schema v2.'
+[[ $(meter_sqlite "$db" 'PRAGMA user_version;') == 3 ]] || fail 'Expected meter schema v3.'
 [[ $(meter_sqlite "$db" 'PRAGMA integrity_check;') == ok ]] || fail 'Meter DB integrity failed.'
 if [[ "$mode" == legacy ]]; then
     [[ $(counts "$db") == "$(cat "$snapshot/counts")" ]] || fail 'Migration row counts differ.'
@@ -425,7 +451,21 @@ print(json.dumps(data, indent=2))
 '
 systemctl is-active --quiet meter.service
 printf 'Rollup state (job|last_id|verified_at_ms):\n%s\n' "$(rollup_state "$db")"
-if [[ "$mode" == v1 || "$mode" == v2 ]]; then
+if [[ "$mode" == v1 || "$mode" == v2 || "$mode" == v3 ]]; then
     [[ $(meter_sqlite "$db" 'SELECT COUNT(*) FROM rollup_state WHERE verified_at_ms IS NOT NULL;') == 2 ]] || fail 'Meter rollups are not verified.'
+    [[ $(meter_sqlite "$db" 'SELECT COUNT(*) FROM gpu_detail_rollup_state WHERE verified_at_ms IS NOT NULL;') == 2 ]] || fail 'Extended GPU rollups are not verified.'
 fi
-printf '\nMeter v2 installed; service-user NVIDIA/Tailscale and live GPU checks passed.\n'
+# Extended GPU readings persist: the running service has stored at least one.
+deadline=$((SECONDS + 45))
+until [[ $(meter_sqlite "$db" 'SELECT COUNT(*) FROM gpu_details;') -gt 0 ]]; do
+    (( SECONDS < deadline )) || fail 'Meter stored no extended GPU reading within 45 seconds.'
+    sleep 1
+done
+sudo -u meter curl -fsS --max-time 10 'http://127.0.0.1:11434/meter/gpu/details/history?range=1h' | python3 -c '
+import json, sys
+rows = json.load(sys.stdin)
+if not rows or any(row.get("pstate") is None and row.get("power_limit_w") is None for row in rows):
+    sys.exit("ERROR: /meter/gpu/details/history returned no stored extended readings")
+print(f"Stored extended GPU readings in the last hour: {len(rows)}")
+'
+printf '\nMeter v3 installed; service-user NVIDIA/Tailscale, live GPU and stored extended GPU checks passed.\n'

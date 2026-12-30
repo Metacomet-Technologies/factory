@@ -7,10 +7,10 @@ use axum::{
 use futures_util::stream;
 use meter::{
     AppState,
-    db::{Db, Event},
+    db::{Db, Event, GpuCycle},
 };
 use serde_json::{Value, json};
-use shared::{GpuSample, RequestRecord};
+use shared::{GpuDetail, GpuProcess, GpuSample, RequestRecord};
 use std::{
     convert::Infallible,
     net::SocketAddr,
@@ -573,7 +573,7 @@ async fn arbitrary_endpoints_errors_openai_and_internal_contract() {
         "/meter/stats?range=bogus",
         "/meter/requests?limit=0",
         "/meter/gpu/history?range=bogus",
-        "/meter/gpu/details/history?range=7d",
+        "/meter/gpu/details/history?range=365d",
     ] {
         assert!(
             client
@@ -815,18 +815,43 @@ async fn endpoint_budgets_plans_settings_and_openapi() {
                     ..Default::default()
                 })
                 .collect();
-            let gpu = (0..size)
-                .map(|id| GpuSample {
-                    ts: now - (id % 7) * 86_400_000,
-                    index: (id % 2) as u32,
-                    memory_used_mib: 10.0,
-                    memory_total_mib: 100.0,
-                    utilization_percent: 37.0,
-                    temperature_c: 45.0,
-                    power_w: 80.0,
+            // Each GPU sample with its extended reading and one process row,
+            // through the live sampling cycle's write path.
+            let cycles = (0..size)
+                .map(|id| {
+                    let sample = GpuSample {
+                        ts: now - (id % 7) * 86_400_000,
+                        index: (id % 2) as u32,
+                        memory_used_mib: 10.0,
+                        memory_total_mib: 100.0,
+                        utilization_percent: 37.0,
+                        temperature_c: 45.0,
+                        power_w: 80.0,
+                    };
+                    GpuCycle {
+                        ts: sample.ts,
+                        details: vec![GpuDetail {
+                            ts: sample.ts,
+                            index: sample.index,
+                            utilization_percent: 37.0,
+                            temperature_c: 45.0,
+                            power_w: 80.0,
+                            pstate: Some(2),
+                            fan_percent: Some(30.0),
+                            clock_event_reasons: Some(4),
+                            ..Default::default()
+                        }],
+                        samples: vec![sample],
+                        processes: Some(vec![GpuProcess {
+                            pid: 4242,
+                            process_name: "ollama".into(),
+                            used_memory_mib: Some(9120.0),
+                        }]),
+                    }
                 })
                 .collect();
-            db.import(rows, gpu).await.unwrap();
+            db.import(rows, vec![]).await.unwrap();
+            db.import_cycles(cycles).await.unwrap();
             db.pool
                 .write(&Scope::default(), |c| {
                     c.execute_batch("ANALYZE")?;
@@ -894,8 +919,11 @@ async fn endpoint_budgets_plans_settings_and_openapi() {
                 ("/meter/gpu/history?range=7d", 1, None),
                 ("/meter/gpu/history?range=30d", 2, None),
                 ("/meter/openapi.json", 0, None),
-                ("/meter/gpu/details", 0, None),
-                ("/meter/gpu/details/history?range=24h", 0, None),
+                ("/meter/gpu/details", 1, None),
+                ("/meter/gpu/details/history?range=1h", 1, None),
+                ("/meter/gpu/details/history?range=24h", 1, None),
+                ("/meter/gpu/details/history?range=7d", 2, None),
+                ("/meter/gpu/details/history?range=30d", 2, None),
             ] {
                 let scope = Scope::recording();
                 let mut scoped = db.clone();
@@ -914,12 +942,11 @@ async fn endpoint_budgets_plans_settings_and_openapi() {
                     .await
                     .unwrap();
                 let counts = scope.counts();
-                // The schema and the in-memory GPU details touch no SQLite at all.
+                // The schema touches no SQLite at all.
                 let schema = endpoint == "/meter/openapi.json";
-                let memory = schema || endpoint.starts_with("/meter/gpu/details");
                 assert_eq!(counts.data, budget, "{endpoint}: {counts:?}");
                 assert_eq!((counts.setup, counts.maintenance), (0, 0));
-                assert_eq!(counts.transaction, if memory { 0 } else { 2 });
+                assert_eq!(counts.transaction, if schema { 0 } else { 2 });
                 if schema {
                     let path =
                         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("openapi.json");
@@ -968,11 +995,29 @@ async fn endpoint_budgets_plans_settings_and_openapi() {
                         before_rollup = Some(value.clone());
                     }
                 } else if endpoint == "/meter/gpu/details" {
-                    // No sampler runs in this test: nothing is read until the first interval.
+                    // No sampler runs in this test: nothing is read until the first
+                    // interval, but the stored history's start is known.
                     assert_eq!(value["status"]["nvidia_smi"], "pending");
                     assert_eq!(value["gpus"], serde_json::json!([]));
+                    assert_eq!(
+                        value["history_since_ms"],
+                        now - (size - 1).min(6) * 86_400_000
+                    );
                 } else if endpoint.starts_with("/meter/gpu/details/") {
-                    assert_eq!(value, serde_json::json!([]));
+                    let points = value.as_array().unwrap();
+                    let hourly = endpoint.ends_with("7d") || endpoint.ends_with("30d");
+                    // Raw within 24 h: the readings at `now` (every seventh ID).
+                    let expected = if hourly {
+                        size as u64
+                    } else {
+                        (0..size).filter(|id| id % 7 == 0).count() as u64
+                    };
+                    let readings: u64 = points
+                        .iter()
+                        .map(|p| p["samples"].as_u64().unwrap_or(1))
+                        .sum();
+                    assert_eq!(readings, expected, "{endpoint}");
+                    assert!(points.iter().all(|p| p.get("samples").is_some() == hourly));
                 } else if endpoint != "/meter/health" {
                     assert!(!value.as_array().unwrap().is_empty());
                 }
@@ -992,6 +1037,10 @@ async fn endpoint_budgets_plans_settings_and_openapi() {
                             ]
                         } else if sql.contains("INDEXED BY requests_ts_latency") {
                             &[("requests", Some("requests_ts_latency"))]
+                        } else if sql.contains("FROM gpu_detail_hourly") {
+                            &[("gpu_detail_hourly", None)]
+                        } else if sql.contains("FROM gpu_details") {
+                            &[("gpu_details", None)]
                         } else if sql.contains("FROM gpu_hourly") {
                             &[("gpu_hourly", None)]
                         } else if sql.contains("FROM gpu_samples") {

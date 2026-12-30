@@ -236,8 +236,9 @@ rollups through the latest ID. Rollbacks restore those verified v1/v5 snapshots
 (**all telemetry returns to backup time**). Reruns on v2/v6 restore no DB. No
 production migration, deployment or production read has been run.
 
-Sandbox launcher: `scripts/sandbox-shims/runtime.py` starts meter on v2. A reused
-v1 `meter.db` is upgraded in place by `meter migrate --db` (log in
+Sandbox launcher: `scripts/sandbox-shims/runtime.py` starts meter on the current
+version (v3 since the extended GPU telemetry section below). A reused v1 or v2
+`meter.db` is upgraded in place by `meter migrate --db` (log in
 `.sandbox/meter-upgrade.json`); a failed upgrade stops startup with a clear
 message. A reused pre-MET-205 requests cache (v5) still needs the offline
 `factory-api migrate --requests-db`; the API refuses it with that instruction.
@@ -334,7 +335,9 @@ state read) plus one. Usage, stats, health and sync budgets are unchanged.
   v6 rerun the full raw comparison (`factory_db::rollup::verify`). After
   retention prunes rows, that comparison fails. Installers do not run these
   commands on v2/v6. A future migration that re-verifies must compare from the
-  retained boundary, as GPU verification does.
+  retained boundary, as GPU verification does. Meter's v2 → v3 upgrade (below)
+  therefore repeats only the GPU comparisons, which start at the retained
+  boundary, and skips the request comparison.
 - Sandbox finding (2026-10-23): with per-row pruning, meter left holes above
   rows it kept. The API had not fetched those rows yet, so it reported 4,386
   pruned IDs as gaps. Pruning only from the lowest ID removes that case.
@@ -358,6 +361,69 @@ strict cutoff, each gate, late rows, failure, restart idempotence and identical
 public ranges on a 400-day fixture. `factory-api/tests/cache_recovery.rs` covers
 sync past meter's pruning and a real gap. The `alerts` unit tests cover the
 24-hour threshold.
+
+## Extended GPU telemetry persistence (meter v3)
+
+Meter v3 stores the extended `nvidia-smi` readings that were memory-only (at most
+24 h, lost on restart). Migration 3 (`meter/src/v3.sql`, checksum
+`0x574e20ec6271c066`) only creates tables and indexes; every v1/v2 table and row
+is unchanged. Runtime meter refuses v1 and v2 with the offline-migration message,
+as it refused v1 under v2, and never creates tables.
+
+| Table | Contents | Key and indexes |
+| --- | --- | --- |
+| `gpu_details` | One row per GPU per sampling cycle, written in the transaction that writes its `gpu_samples` row: the shared utilization/temperature/power, then power limit, fan, P-state, current and max graphics/SM/memory clocks, PCIe gen/width current and max, encoder/decoder, and the `clocks_event_reasons.active` bitmask (u64 bits in a signed INTEGER). NULL is `[N/A]`/unsupported | `id` AUTOINCREMENT; `(ts_ms,gpu_index)` |
+| `gpu_detail_processes` | One row per compute process per cycle: `ts_ms` (the cycle's), `pid`, `process_name`, nullable `used_memory_mib`. The process query is host-wide, so there is no GPU index | `id` AUTOINCREMENT; `(ts_ms)` |
+| `gpu_detail_hourly` | Per GPU and UTC hour (see rules below) | PK `(bucket_ms,gpu_index)`, WITHOUT ROWID |
+| `gpu_process_hourly` | Per process name and UTC hour: cycles listed (`samples`), `last_pid`, and memory count/sum/min/max/last | PK `(bucket_ms,process_name)`, WITHOUT ROWID |
+| `gpu_detail_rollup_state` | Checkpoints `gpu_details` and `gpu_processes`, same contract as `rollup_state` (whose job CHECK cannot change without a rebuild) | PK `job` |
+
+All five are STRICT with CHECKs on units, bucket alignment, `samples>0`, counts
+within `samples`, NULL min/max exactly when nothing reported, `min<=last<=max`,
+P-state and PCIe in 0–255, and the last bitmask inside the OR of the hour.
+
+**Hourly rules** (`gpu_detail_hourly`; a missing cycle adds nothing, never zeros):
+
+| Readings | Stored per hour | History point (`samples` set, `ts` = hour start) |
+| --- | --- | --- |
+| Utilization, temperature, power, power limit, fan, the six clocks, encoder, decoder | `_count` (readings that reported it), `_sum`, `_min`, `_max`, `_last` | Mean = sum/count for rates and current clocks; `_last` for power limit and max clocks |
+| P-state, PCIe gen/width current and max | `_count`, `_min`, `_max`, `_last` | `_last`. `pstate_min` is the fastest state reached and `pcie_*_min` the lowest link, for diagnosis |
+| Clock event reasons | `clock_event_reasons_count`, `_any` (OR of every bitmask), `hw_slowdown_samples` (readings with 0x8, 0x40 or 0x80), `_last` | `_any`, so a short slowdown never averages away |
+
+`_last` is the value of the hour's greatest `(ts_ms,id)` reading, NULL when that
+reading did not report it. Memory is a measurement summary, not time-weighted.
+
+**Jobs.** Both jobs run in meter's existing rollup run (startup, then every five
+minutes, at most 20 batches per job): at most 5,000 IDs above the checkpoint per
+transaction, upserting hours and advancing the checkpoint together; late rows
+update older hours. The first catch-up compares every hour against raw from the
+first whole retained hour before setting `verified_at_ms`. `/meter/health`
+`maintenance` covers all four jobs.
+
+**Retention.** Raw `gpu_details` and `gpu_detail_processes` keep seven days, like
+`gpu_samples`: `ts_ms < now − 7 days` and only IDs at or below that job's verified
+checkpoint, on writer open and in every sampling transaction. Hourly tables and
+checkpoints are never time-pruned (table below).
+
+**Reads.** `/meter/gpu/details/history?range=1h|24h` returns raw readings (one
+statement, `(ts_ms,gpu_index)` index). `range=7d|30d` returns hourly points from
+the verified rollup plus every reading above the checkpoint, merged per hour by
+the same rules, so the newest minutes and late rows are included (two
+statements). `/meter/gpu/details` adds one `MIN(ts_ms)` read for
+`history_since_ms`, the oldest stored raw reading; the latest reading and
+sampler health stay in memory. factory-api `/v1/gpu` reads 1h and 24h raw and
+7d hourly; its flags still use raw readings. Budgets and `EXPLAIN QUERY PLAN`
+checks are in `meter/tests/proxy.rs`.
+
+**Upgrade.** `meter migrate --db` upgrades v1 or v2 in place: a read-only schema
+fingerprint check, then the migration with every existing table's count checked
+before commit, then the backfill. The report lists those tables before the
+upgrade and after the backfill: raw tables and checkpoints are equal, rollup
+tables can only grow (the backfill rolls up rows the stopped meter had not). From
+v2 it repeats the GPU comparisons but not the raw request comparison (see the
+MET-206 limits above). `deploy/install-meter.sh` wraps it with the snapshot,
+fresh MET-74 archive and count checks; `meter/README.md` has the commands.
+Tests: `meter/tests/details.rs` and `meter/tests/installer-db.sh`.
 
 ## Legacy schemas
 
@@ -468,9 +534,9 @@ Indexes: `(ts_ms)` for all-GPU retention/history and `(gpu_index,ts_ms,id)` for
 physical-GPU history. Remove duplicate sample JSON, keep wire `ts` compatibility.
 
 Meter's extended GPU readings (power limit, fan, P-state, clocks, PCIe link,
-encoder/decoder, clock event reasons, compute processes) are not a table: meter
-keeps at most 24 h of them in memory and loses them on restart, so the schema
-and `user_version` stay unchanged.
+encoder/decoder, clock event reasons) and compute processes are stored since v3
+in `gpu_details` and `gpu_detail_processes`; see "Extended GPU telemetry
+persistence (meter v3)".
 
 Meter v1 also owns STRICT `drop_episodes`: `id INTEGER PRIMARY KEY AUTOINCREMENT`,
 `started_at_ms`, `ended_at_ms`, `dropped_requests`, `dropped_gpu_samples`, all
@@ -686,9 +752,11 @@ deferred to step 5; they must be fixed, versioned and additive.
 | Both `request_hourly`, `request_daily`; API `spend_hourly`, `spend_daily` | Indefinite | No scheduled deletion; late arrivals correct affected buckets |
 | meter `gpu_samples` | Seven days raw | Same strict `<` cutoff; only committed rolled-up IDs |
 | meter `gpu_hourly` | Indefinite | No scheduled deletion |
+| meter `gpu_details`, `gpu_detail_processes` | Seven days raw | Same strict `<` cutoff; only IDs at or below the job's verified checkpoint in `gpu_detail_rollup_state` |
+| meter `gpu_detail_hourly`, `gpu_process_hourly` | Indefinite | No scheduled deletion; late readings correct their hour |
 | pricing `refreshes`, `price_snapshots`, `reference_selection`, `pricing_items` | Indefinite append-only | Historical rate/selection provenance must remain valid; index latest items instead of deleting |
 | API `warnings` | Unresolved indefinitely; resolved 365 days after resolution | Scheduled indexed cleanup; acknowledgment must be explicit |
-| API `sync_state`, both `rollup_state` | Indefinite singleton/checkpoint rows | Replace state atomically; never time-prune |
+| API `sync_state`, both `rollup_state`, meter `gpu_detail_rollup_state` | Indefinite singleton/checkpoint rows | Replace state atomically; never time-prune |
 
 Scheduled rollup/retention cycle every five minutes plus startup catch-up, bounded
 to 5,000 input rows per transaction with rescheduling until caught up. Acquire

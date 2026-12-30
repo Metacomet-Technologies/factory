@@ -193,20 +193,25 @@ fn cli_initialization_empty_conversion_dry_run_rerun_and_version_refusal() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        2
+        3
     );
-    let strict: Vec<(String,i64)> = db.prepare("SELECT name,strict FROM pragma_table_list WHERE name IN ('requests','gpu_samples','drop_episodes') ORDER BY name").unwrap()
+    let strict: Vec<(String,i64)> = db.prepare("SELECT name,strict FROM pragma_table_list WHERE name IN ('requests','gpu_samples','drop_episodes','gpu_details','gpu_detail_processes','gpu_detail_hourly','gpu_process_hourly','gpu_detail_rollup_state') ORDER BY name").unwrap()
         .query_map([], |r| Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<Result<_,_>>().unwrap();
     assert_eq!(
         strict,
         [
             ("drop_episodes".into(), 1),
+            ("gpu_detail_hourly".into(), 1),
+            ("gpu_detail_processes".into(), 1),
+            ("gpu_detail_rollup_state".into(), 1),
+            ("gpu_details".into(), 1),
+            ("gpu_process_hourly".into(), 1),
             ("gpu_samples".into(), 1),
             ("requests".into(), 1)
         ]
     );
     drop(db);
-    // Rerunning on an existing v2 file is the idempotent in-place upgrade:
+    // Rerunning on an existing v3 file is the idempotent in-place upgrade:
     // no schema change, and the (empty) rollup backfill is published.
     let rerun = cli(&["migrate".as_ref(), "--db".as_ref(), target.as_os_str()]);
     assert!(
@@ -217,15 +222,16 @@ fn cli_initialization_empty_conversion_dry_run_rerun_and_version_refusal() {
     let rerun: serde_json::Value = serde_json::from_slice(&rerun.stdout).unwrap();
     assert_eq!(
         (rerun["from"].as_i64(), rerun["to"].as_i64()),
-        (Some(2), Some(2))
+        (Some(3), Some(3))
     );
     assert_eq!(rerun["rollups"]["tables"]["rollup_state"], 2);
+    assert_eq!(rerun["rollups"]["tables"]["gpu_detail_rollup_state"], 2);
     let source = dir.path().join("legacy.db");
     drop(legacy(&source));
     let empty = dir.path().join("empty.db");
     let report = migrate(Some(&source), Some(&empty), false).unwrap();
     assert_eq!(report.verified_rows, 0);
-    for version in [0, 1, 3] {
+    for version in [0, 1, 2, 4] {
         let db = Connection::open(&target).unwrap();
         db.pragma_update(None, "user_version", version).unwrap();
         drop(db);
@@ -238,7 +244,9 @@ fn cli_initialization_empty_conversion_dry_run_rerun_and_version_refusal() {
             "127.0.0.1:0".as_ref(),
         ]);
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("requires user_version=2"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("requires user_version=3"), "{stderr}");
+        assert!(stderr.contains("meter migrate --db"), "{stderr}");
         assert_eq!(std::fs::read(&target).unwrap(), before);
     }
 }

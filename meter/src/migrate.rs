@@ -10,9 +10,10 @@ use std::{collections::BTreeMap, path::Path, time::Instant};
 
 const SQL: &str = include_str!("v1.sql");
 const SQL_V2: &str = include_str!("v2.sql");
-pub const VERSION: i64 = 2;
+const SQL_V3: &str = include_str!("v3.sql");
+pub const VERSION: i64 = 3;
 
-fn manifest() -> [migrations::Migration<'static>; 2] {
+fn manifest() -> [migrations::Migration<'static>; 3] {
     [
         migrations::Migration {
             version: 1,
@@ -24,6 +25,11 @@ fn manifest() -> [migrations::Migration<'static>; 2] {
             sql: SQL_V2,
             checksum: 0xdefc08deaf53df27,
         },
+        migrations::Migration {
+            version: 3,
+            sql: SQL_V3,
+            checksum: 0x574e20ec6271c066,
+        },
     ]
 }
 // DDL-only capture, 2026-10-11; SHA256 e75e3e70fffa58d15832577345618cdde44e0630bab27af05eed4dbcfd8bf959.
@@ -33,18 +39,18 @@ pub fn require_current(db: &Connection) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
         version == VERSION,
-        "meter requires user_version={VERSION}, found {version}; stop meter, take a verified backup, then run meter migrate --db <path> offline"
+        "meter requires user_version={VERSION}, found {version}; stop meter, take a verified backup, then run meter migrate --db <path> offline (deploy/install-meter.sh without --no-db-change does all three; see meter/README.md)"
     );
     Ok(())
 }
 
-/// Read-only preflight of an existing typed database: v1 (to upgrade) or v2,
-/// with exactly the schema this binary's migrations produce.
+/// Read-only preflight of an existing typed database: v1 or v2 (to upgrade) or
+/// v3, with exactly the schema this binary's migrations produce.
 pub fn check_current(db: &Connection) -> Result<i64> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
-        version == 1 || version == VERSION,
-        "typed meter user_version must be 1 or {VERSION}, found {version}"
+        (1..=VERSION).contains(&version),
+        "typed meter user_version must be 1 to {VERSION}, found {version}"
     );
     let mut expected = Connection::open_in_memory()?;
     let manifest = manifest();
@@ -192,7 +198,7 @@ pub struct Report {
 }
 
 /// Backfill result: every rollup table's row count and the aggregate-versus-raw
-/// comparison that published the verified state.
+/// comparisons that published the verified state.
 #[derive(Serialize)]
 pub struct RollupReport {
     pub batches: usize,
@@ -200,17 +206,22 @@ pub struct RollupReport {
     pub elapsed_ms: u128,
     pub requests_last_id: i64,
     pub gpu_last_id: i64,
+    pub gpu_details_last_id: i64,
+    pub gpu_processes_last_id: i64,
     pub tables: BTreeMap<String, i64>,
-    pub raw_requests: i64,
-    pub dimension_keys: usize,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub input_known: i64,
-    pub output_known: i64,
+    /// The full raw request comparison, repeated only for a v1 upgrade: from
+    /// v2 on, the request rollup was verified at publication, and 365-day
+    /// retention may since have pruned raw rows the comparison would need.
+    #[serde(flatten)]
+    pub requests: Option<RequestComparison>,
     pub gpu_samples: usize,
+    /// Raw `gpu_details` and `gpu_detail_processes` rows the v3 comparisons checked.
+    pub gpu_details: usize,
+    pub gpu_detail_processes: usize,
 }
 
-const TABLES: [&str; 9] = [
+/// Every table, in schema version order: v1 (raw), v2 (rollups), v3 (extended GPU).
+const TABLES: [&str; 14] = [
     "requests",
     "gpu_samples",
     "drop_episodes",
@@ -220,6 +231,21 @@ const TABLES: [&str; 9] = [
     "request_latency_daily",
     "gpu_hourly",
     "rollup_state",
+    "gpu_details",
+    "gpu_detail_processes",
+    "gpu_detail_hourly",
+    "gpu_process_hourly",
+    "gpu_detail_rollup_state",
+];
+/// Tables each schema version has: `TABLES[..TABLES_AT[version]]`.
+const TABLES_AT: [usize; 4] = [0, 3, 9, 14];
+/// Raw telemetry tables, which no migration or rollup backfill may change.
+const RAW: [&str; 5] = [
+    "requests",
+    "gpu_samples",
+    "drop_episodes",
+    "gpu_details",
+    "gpu_detail_processes",
 ];
 
 fn counts(db: &Connection, tables: &[&str]) -> Result<BTreeMap<String, i64>> {
@@ -234,9 +260,21 @@ fn counts(db: &Connection, tables: &[&str]) -> Result<BTreeMap<String, i64>> {
         .collect()
 }
 
+#[derive(Serialize)]
+pub struct RequestComparison {
+    pub raw_requests: i64,
+    pub dimension_keys: usize,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub input_known: i64,
+    pub output_known: i64,
+}
+
 /// Resumable batched backfill to completion, then a repeat comparison for the
-/// report. Each batch commits its aggregates and checkpoint together.
-pub fn backfill(db: &mut Connection) -> Result<RollupReport> {
+/// report. Each batch commits its aggregates and checkpoint together. GPU
+/// comparisons start at the first whole retained hour, so they hold after
+/// pruning; the raw request comparison runs only with `compare_requests`.
+pub fn backfill(db: &mut Connection, compare_requests: bool) -> Result<RollupReport> {
     let started = Instant::now();
     let (mut batches, mut rows) = (0, 0);
     loop {
@@ -252,10 +290,29 @@ pub fn backfill(db: &mut Connection) -> Result<RollupReport> {
             .context("rollup state missing")?
             .last_id)
     };
+    let detail_state = |job| -> Result<i64> {
+        Ok(crate::details::state(db, job)?
+            .context("rollup state missing")?
+            .last_id)
+    };
     let (requests_last_id, gpu_last_id) = (state("requests")?, state("gpu")?);
+    let (gpu_details_last_id, gpu_processes_last_id) =
+        (detail_state("gpu_details")?, detail_state("gpu_processes")?);
     let tx = db.transaction()?;
-    let verified = factory_db::rollup::verify(&tx, requests_last_id, crate::rollup::TPS)?;
+    let requests = compare_requests
+        .then(|| factory_db::rollup::verify(&tx, requests_last_id, crate::rollup::TPS))
+        .transpose()?
+        .map(|verified| RequestComparison {
+            raw_requests: verified.raw_requests,
+            dimension_keys: verified.dimension_keys,
+            input_tokens: verified.input_tokens,
+            output_tokens: verified.output_tokens,
+            input_known: verified.input_known,
+            output_known: verified.output_known,
+        });
     let gpu_samples = crate::rollup::verify_gpu(&tx, gpu_last_id)?;
+    let gpu_details = crate::details::verify_details(&tx, gpu_details_last_id)?;
+    let gpu_detail_processes = crate::details::verify_processes(&tx, gpu_processes_last_id)?;
     let tables = counts(&tx, &TABLES)?;
     drop(tx);
     Ok(RollupReport {
@@ -264,14 +321,13 @@ pub fn backfill(db: &mut Connection) -> Result<RollupReport> {
         elapsed_ms: started.elapsed().as_millis(),
         requests_last_id,
         gpu_last_id,
+        gpu_details_last_id,
+        gpu_processes_last_id,
         tables,
-        raw_requests: verified.raw_requests,
-        dimension_keys: verified.dimension_keys,
-        input_tokens: verified.input_tokens,
-        output_tokens: verified.output_tokens,
-        input_known: verified.input_known,
-        output_known: verified.output_known,
+        requests,
         gpu_samples,
+        gpu_details,
+        gpu_detail_processes,
     })
 }
 
@@ -279,40 +335,59 @@ pub fn backfill(db: &mut Connection) -> Result<RollupReport> {
 pub struct UpgradeReport {
     pub from: u32,
     pub to: u32,
+    /// Row counts of every table the database had before the upgrade, before
+    /// it and after the backfill. Migration leaves every one unchanged (checked
+    /// before commit); the backfill changes only rollup tables and checkpoints.
     pub before: BTreeMap<String, i64>,
     pub after: BTreeMap<String, i64>,
     pub rollups: RollupReport,
 }
 
-/// In-place v1 -> v2 upgrade of a stopped, checkpointed, backed-up database.
+/// In-place v1/v2 -> v3 upgrade of a stopped, checkpointed, backed-up database.
 /// Adds tables only; the file is never replaced and no existing row changes.
-/// A rerun on v2 resumes the backfill without schema changes.
+/// A rerun on v3 resumes the backfill without schema changes.
 pub fn upgrade(path: &Path) -> Result<UpgradeReport> {
     let meta = std::fs::symlink_metadata(path)?;
     ensure!(
         meta.is_file() && meta.len() > 0,
         "--db must be an existing meter database"
     );
-    check_current(&readonly(path)?)?;
+    let version = check_current(&readonly(path)?)?;
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     factory_db::settings::apply(&db, false, 65_536)?;
-    let before = counts(&db, &TABLES[..3])?;
+    let existing = &TABLES[..TABLES_AT[version as usize]];
+    let before = counts(&db, existing)?;
     let report = migrations::run(
         &mut db,
         &manifest(),
         None,
-        |_, _| Ok(()),
+        |tx, from| {
+            ensure!(
+                i64::from(from) == version,
+                "user_version changed since preflight"
+            );
+            ensure!(
+                counts(tx, existing)? == before,
+                "row counts changed since preflight"
+            );
+            Ok(())
+        },
         |tx, _| {
             ensure!(
-                counts(tx, &TABLES[..3])? == before,
-                "migration changed telemetry row counts"
+                counts(tx, existing)? == before,
+                "migration changed existing table row counts"
             );
             Ok(())
         },
     )?;
-    let rollups = backfill(&mut db)?;
-    let after = counts(&db, &TABLES[..3])?;
-    ensure!(after == before, "backfill changed telemetry row counts");
+    let rollups = backfill(&mut db, version == 1)?;
+    let after = counts(&db, existing)?;
+    for table in RAW.iter().filter(|t| before.contains_key(**t)) {
+        ensure!(
+            after[*table] == before[*table],
+            "backfill changed {table} row count"
+        );
+    }
     Ok(UpgradeReport {
         from: report.from,
         to: report.to,

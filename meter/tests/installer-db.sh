@@ -33,7 +33,7 @@ sudo -u meter "$meter_binary" migrate --legacy "$legacy_db" --db "$temp/v1.db" >
 for suffix in '' -wal -shm; do cmp "$legacy_db$suffix" "$temp/snapshot/meter.db$suffix"; done
 [[ $(counts "$temp/v1.db") == $'0\n0' ]]
 for suffix in -wal -shm ''; do mv "$temp/v1.db$suffix" "$temp/swapped.db$suffix"; done
-[[ $(meter_sqlite "$temp/swapped.db" 'PRAGMA user_version;') == 2 ]]
+[[ $(meter_sqlite "$temp/swapped.db" 'PRAGMA user_version;') == 3 ]]
 [[ $(meter_sqlite "$temp/swapped.db" 'PRAGMA integrity_check;') == ok ]]
 for suffix in '' -wal -shm; do
     [[ $(stat -c %u:%g:%a "$temp/swapped.db$suffix") == "$(id -u):$(id -g):600" ]]
@@ -106,8 +106,8 @@ sudo -u meter "$meter_binary" migrate --legacy "$crashed" --db "$temp/recovered.
 [[ $(meter_sqlite "$temp/recovered.db" 'SELECT id,prompt_eval_count,eval_count,status FROM requests;') == '7|13|7|502' ]]
 # v1 reruns also checkpoint; never infer pending frames from WAL size alone.
 checkpoint_meter_db "$temp/recovered.db"
-# MET-205: a v1 file upgrades in place (same inode) with unchanged telemetry
-# counts, then reports verified rollup state; a rerun on v2 is a no-op.
+# MET-205: a v1 file upgrades in place (same inode, to v3) with unchanged
+# telemetry counts, then reports verified rollup state; a rerun is a no-op.
 v1=$temp/v1-inplace.db
 sqlite3 "$v1" < "$repo/meter/src/v1.sql"
 sqlite3 "$v1" "PRAGMA user_version=1; PRAGMA journal_mode=WAL;
@@ -121,8 +121,8 @@ before=$(telemetry_counts "$v1")
 [[ $before == $'2\n1\n1' ]]
 sudo -u meter "$meter_binary" migrate --db "$v1" >/dev/null
 [[ $(stat -c %i "$v1") == "$inode" && $(telemetry_counts "$v1") == "$before" ]]
-[[ $(meter_sqlite "$v1" 'PRAGMA user_version;') == 2 ]]
-[[ $(rollup_state "$v1" | cut -d'|' -f1,2) == $'gpu|1\nrequests|2' ]]
+[[ $(meter_sqlite "$v1" 'PRAGMA user_version;') == 3 ]]
+[[ $(rollup_state "$v1" | cut -d'|' -f1,2) == $'gpu_details|0\ngpu_processes|0\ngpu|1\nrequests|2' ]]
 if rollup_state "$v1" | grep -q unverified; then
     echo 'Unverified rollup job after upgrade.' >&2
     exit 1
@@ -131,4 +131,52 @@ fi
 sudo -u meter "$meter_binary" migrate --check-only --db "$v1" >/dev/null
 sudo -u meter "$meter_binary" migrate --db "$v1" >/dev/null
 [[ $(telemetry_counts "$v1") == "$before" ]]
-printf 'Installer DB reads, sidecar modes, checkpoint recovery, immutable conversion, swap, in-place v2 upgrade, and rollback comparison passed (UID %s).\n' "$EUID"
+# Extended GPU telemetry: a v2 file (as the v2 binary leaves it, with rollup
+# checkpoints) upgrades in place to v3 with the installer's own count checks;
+# the stopped v2 copy the snapshot keeps is what rollback restores.
+v2=$temp/v2-inplace.db
+cat "$repo/meter/src/v1.sql" "$repo/meter/src/v2.sql" | sqlite3 "$v2"
+sqlite3 "$v2" "PRAGMA user_version=2; PRAGMA journal_mode=WAL;
+INSERT INTO requests(ts_ms,endpoint,model,prompt_eval_count,latency_ms,status,stream,client_ip,client_hostname)
+  VALUES(7200000,'/api/chat','m',3,1.5,200,0,'127.0.0.1','fixture');
+INSERT INTO gpu_samples(ts_ms,gpu_index,memory_used_mib,memory_total_mib,utilization_percent,temperature_c,power_w) VALUES(3600000,0,1,2,3,4,5);
+INSERT INTO drop_episodes(started_at_ms,ended_at_ms,dropped_requests,dropped_gpu_samples) VALUES(1,2,3,4);
+INSERT INTO rollup_state VALUES('requests',0,0,NULL),('gpu',0,0,NULL);" >/dev/null
+sudo -u meter "$meter_binary" migrate --check-only --db "$v2" | grep -qx 'meter user_version=2; schema fingerprint verified'
+checkpoint_meter_db "$v2"
+mkdir "$temp/v2-snapshot"
+cp -p "$v2" "$temp/v2-snapshot/meter.db"
+inode=$(stat -c %i "$v2")
+before=$(telemetry_counts "$v2")
+v2_counts "$v2" > "$temp/v2-counts"
+[[ $(grep -c . "$temp/v2-counts") == 9 ]]
+sudo -u meter "$meter_binary" migrate --db "$v2" > "$temp/v2-upgrade.json"
+[[ $(stat -c %i "$v2") == "$inode" && $(telemetry_counts "$v2") == "$before" ]]
+check_v2_counts "$temp/v2-counts" "$v2"
+python3 - "$temp/v2-upgrade.json" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[1]))
+assert (report["from"], report["to"]) == (2, 3), report
+assert len(report["before"]) == 9 and set(report["before"]) == set(report["after"]), report
+for table in ("requests", "gpu_samples", "drop_episodes", "rollup_state"):
+    assert report["before"][table] == report["after"][table], table
+assert report["after"]["request_hourly"] == 1 and report["after"]["gpu_hourly"] == 1, report
+PY
+[[ $(meter_sqlite "$v2" 'PRAGMA user_version;') == 3 ]]
+[[ $(meter_sqlite "$v2" 'PRAGMA integrity_check;') == ok ]]
+[[ $(rollup_state "$v2" | grep -c unverified) == 0 ]]
+# A changed count is caught: removed GPU samples.
+sqlite3 "$v2" 'DELETE FROM gpu_samples;'
+if check_v2_counts "$temp/v2-counts" "$v2"; then
+    echo 'v2 count check accepted a removed GPU sample.' >&2; exit 1
+fi
+# Rollback restores the snapshot's stopped v2 generation: version 2, intact.
+for suffix in -wal -shm ''; do
+    if [[ -e "$v2$suffix" ]]; then mv "$v2$suffix" "$temp/v2-snapshot/displaced$suffix"; fi
+done
+cp -p "$temp/v2-snapshot/meter.db" "$v2"
+[[ $(meter_sqlite "$v2" 'PRAGMA user_version;') == 2 ]]
+[[ $(meter_sqlite "$v2" 'PRAGMA integrity_check;') == ok ]]
+[[ $(telemetry_counts "$v2") == "$before" ]]
+sudo -u meter "$meter_binary" migrate --check-only --db "$v2" >/dev/null
+printf 'Installer DB reads, sidecar modes, checkpoint recovery, immutable conversion, swap, in-place v1/v2 upgrades to v3, and rollback comparison passed (UID %s).\n' "$EUID"

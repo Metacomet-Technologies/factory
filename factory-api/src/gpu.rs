@@ -1,4 +1,4 @@
-//! Extended GPU 0 telemetry from meter's in-memory store, the flags derived from it,
+//! Extended GPU 0 telemetry from meter's database, the flags derived from it,
 //! and the kernel-log Xid reader the alert engine uses (docs/alerts.md, GPU alerts).
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -68,10 +68,12 @@ pub struct GpuDetails {
     /// The meter sampler's health and GPU PCI presence.
     pub status: GpuSamplerStatus,
     pub flags: Vec<GpuFlag>,
-    /// Kept in meter memory only: at most the last 24 h, and empty after meter
-    /// restarts. Ranges past 1 h are bucketed to about 360 points.
+    /// Read from meter's database, so it survives restarts. 1h and 24h use raw
+    /// readings (meter keeps them 7 days); 24h is bucketed to about 360 points.
+    /// 7d uses meter's hourly summaries (kept indefinitely), one point per hour
+    /// with `ts_ms` at the hour start.
     pub history: Vec<GpuDetailPoint>,
-    /// Oldest extended reading meter still holds.
+    /// Oldest raw extended reading meter still stores.
     pub history_since_ms: Option<i64>,
 }
 

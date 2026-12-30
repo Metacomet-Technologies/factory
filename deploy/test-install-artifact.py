@@ -425,7 +425,9 @@ DB_STATES = {
     "fresh": ("meter-plan mode=fresh user_version=none db_changing=yes", None),
     "legacy": ("meter-plan mode=legacy user_version=0 db_changing=yes", 0),
     "v1": ("meter-plan mode=v1 user_version=1 db_changing=yes", 1),
-    "future": ("meter-plan mode=unknown user_version=3 db_changing=yes", 3),
+    # v2 predates extended GPU telemetry: migrating it to v3 is Devon's manual operation.
+    "v2": ("meter-plan mode=v2 user_version=2 db_changing=yes", 2),
+    "future": ("meter-plan mode=unknown user_version=4 db_changing=yes", 4),
     "unreadable": ("meter-plan mode=unknown user_version=none db_changing=yes", "garbage"),
     "orphan sidecar": ("meter-plan mode=unknown user_version=none db_changing=yes", "orphan"),
     "symlink": ("meter-plan mode=unknown user_version=none db_changing=yes", "symlink"),
@@ -435,9 +437,11 @@ DB_STATES = {
     # The application runs WAL: a stopped WAL DB has no sidecars, and a committed version can still be in the WAL.
     "stopped WAL v1": ("meter-plan mode=v1 user_version=1 db_changing=yes", ("wal", 1)),
     "v1 committed in WAL over a v2 file": ("meter-plan mode=v1 user_version=1 db_changing=yes", ("pending", 2, 1)),
+    "stopped WAL v2": ("meter-plan mode=v2 user_version=2 db_changing=yes", ("wal", 2)),
+    "v2 committed in WAL over a v3 file": ("meter-plan mode=v2 user_version=2 db_changing=yes", ("pending", 3, 2)),
 }
-V2_PLAN = "meter-plan mode=v2 user_version=2 db_changing=no"
-V2_STATES = {"v2": 2, "stopped WAL v2": ("wal", 2), "v2 committed in WAL over a v1 file": ("pending", 1, 2)}
+V3_PLAN = "meter-plan mode=v3 user_version=3 db_changing=no"
+V3_STATES = {"v3": 3, "stopped WAL v3": ("wal", 3), "v3 committed in WAL over a v2 file": ("pending", 2, 3)}
 # Scratch mktemp (no template, under TMPDIR) is allowed; any templated host path is a mutation.
 MUTATIONS = re.compile(r"^(mktemp .*/|install|useradd|flock|systemctl (?!show|is-)|meter migrate(?!.*--check-only))", re.M)
 
@@ -575,7 +579,7 @@ class MeterPlanTest(unittest.TestCase):
         return result
 
     def test_plan_reports_each_generation_read_only_and_fails_closed(self):
-        for case, (line, state) in {**DB_STATES, **{name: (V2_PLAN, state) for name, state in V2_STATES.items()}}.items():
+        for case, (line, state) in {**DB_STATES, **{name: (V3_PLAN, state) for name, state in V3_STATES.items()}}.items():
             with self.subTest(case=case):
                 self.make_db(state)
                 result = self.assert_unchanged("--plan", 0)
@@ -591,13 +595,13 @@ class MeterPlanTest(unittest.TestCase):
                 self.assertIn(line, result.stdout.splitlines())
                 self.assertIn("Refusing automatic meter install", result.stderr)
 
-    def test_v2_stays_eligible_and_a_generation_change_after_plan_is_refused(self):
-        for case, state in V2_STATES.items():
+    def test_v3_stays_eligible_and_a_generation_change_after_plan_is_refused(self):
+        for case, state in V3_STATES.items():
             with self.subTest(eligible=case):
                 self.make_db(state)
-                self.assertEqual(self.assert_unchanged("--plan", 0).stdout.splitlines()[-1], V2_PLAN)
+                self.assertEqual(self.assert_unchanged("--plan", 0).stdout.splitlines()[-1], V3_PLAN)
                 files = {path.name: path.read_bytes() for path in self.db.parent.iterdir()}
-                # Control: v2 passes the recheck, then stops at the busy backup lock before
+                # Control: v3 passes the recheck, then stops at the busy backup lock before
                 # staging, any snapshot, service change or DB write.
                 with self.hold_backup_lock():
                     result, calls = self.run_installer("--no-db-change")
@@ -609,7 +613,7 @@ class MeterPlanTest(unittest.TestCase):
                 self.assertNotRegex(calls, "meter migrate|systemctl (?!show|is-)")
                 self.assertEqual({path.name: path.read_bytes() for path in self.db.parent.iterdir()}, files)
                 self.assertFalse((self.tree / "var/backups/meter").exists())
-                # Control: with the lock free, v2 passes the locked recheck and stages, and the read-only
+                # Control: with the lock free, v3 passes the locked recheck and stages, and the read-only
                 # check runs on the unchanged DB; the fixture then stops at the stopped-PID check.
                 result, calls = self.run_installer("--no-db-change")
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -620,8 +624,9 @@ class MeterPlanTest(unittest.TestCase):
                 self.assertRegex(calls, r"meter migrate --check-only --db .*/meter\.db")
                 self.assertEqual({path.name: path.read_bytes() for path in self.db.parent.iterdir()}, files)
                 shutil.rmtree(self.tree / "var/backups/meter")
-        # Drift between the Deployer's plan and its install: v1 or a vanished DB is refused unchanged.
-        for state, line in ((1, DB_STATES["v1"][0]), (None, DB_STATES["fresh"][0]), ("symlink", DB_STATES["symlink"][0])):
+        # Drift between the Deployer's plan and its install: v1, v2 or a vanished DB is refused unchanged.
+        for state, line in ((1, DB_STATES["v1"][0]), (2, DB_STATES["v2"][0]), (None, DB_STATES["fresh"][0]),
+                            ("symlink", DB_STATES["symlink"][0])):
             with self.subTest(drift=state):
                 self.make_db(state)
                 result = self.assert_unchanged("--no-db-change", 1)
@@ -656,13 +661,13 @@ class MeterPlanTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("Refusing automatic meter install", result.stderr)
 
-    def test_a_checkpoint_between_the_copies_never_reads_a_stale_v2(self):
-        # The main file says 2 while the committed generation (in the WAL) is 1 or 3 throughout;
+    def test_a_checkpoint_between_the_copies_never_reads_a_stale_v3(self):
+        # The main file says 3 while the committed generation (in the WAL) is 2 or 4 throughout;
         # a real checkpoint right after the main-file copy must not pair it with the consumed WAL.
         for flag in ("--plan", "--no-db-change"):
-            for committed, line in ((1, DB_STATES["v1"][0]), (3, DB_STATES["future"][0])):
+            for committed, line in ((2, DB_STATES["v2"][0]), (4, DB_STATES["future"][0])):
                 with self.subTest(flag=flag, committed=committed):
-                    self.make_db(("pending", 2, committed))
+                    self.make_db(("pending", 3, committed))
                     con = sqlite3.connect(self.db, isolation_level=None)
                     self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], committed)
                     result, _ = self.run_with_writer(flag, "once")
@@ -673,26 +678,26 @@ class MeterPlanTest(unittest.TestCase):
     def test_a_db_changing_on_every_capture_fails_closed_after_bounded_retries(self):
         for flag in ("--plan", "--no-db-change"):
             with self.subTest(flag=flag):
-                self.make_db(("wal", 2))
+                self.make_db(("wal", 3))
                 result, runs = self.run_with_writer(flag, "churn")
                 self.assertEqual(runs, "xxxxx")
                 self.assert_plan(flag, result, "meter-plan mode=unknown user_version=none db_changing=yes")
 
-    def test_a_commit_after_the_comparison_never_reads_a_stale_v2(self):
-        # Committed v2 in a non-empty WAL; right after the classifier's first successful WAL comparison a
-        # writer commits user_version=1 (WAL grows, main file unchanged). The scratch copy still says 2.
+    def test_a_commit_after_the_comparison_never_reads_a_stale_v3(self):
+        # Committed v3 in a non-empty WAL; right after the classifier's first successful WAL comparison a
+        # writer commits user_version=1 (WAL grows, main file unchanged). The scratch copy still says 3.
         for flag in ("--plan", "--no-db-change"):
             with self.subTest(flag=flag):
-                self.make_db(("pending", 1, 2))
+                self.make_db(("pending", 1, 3))
                 con = sqlite3.connect(self.db, isolation_level=None)
-                self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 2)
+                self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 3)
                 result, _ = self.run_with_writer(flag, "downgrade", on="cmp")
                 self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 1)
                 con.close()
                 self.assert_plan(flag, result, DB_STATES["v1"][0])
 
     def test_a_commit_after_the_last_comparison_is_refused_before_staging(self):
-        # Committed v2 in a non-empty WAL. The writer commits user_version=1 (left in the WAL, or
+        # Committed v3 in a non-empty WAL. The writer commits user_version=1 (left in the WAL, or
         # checkpointed so the main-file header says 1) right after the second WAL comparison, which the
         # post-mode comparison catches; or after the last comparison, which only the classification under
         # the backup lock catches. Generation writers hold that lock, so the locked read is current.
@@ -700,7 +705,7 @@ class MeterPlanTest(unittest.TestCase):
         cases += [("--no-db-change", mode, 2, True) for mode in ("downgrade", "downgrade checkpoint")]
         for flag, mode, after, lock in cases:
             with self.subTest(flag=flag, mode=mode, after=after):
-                self.make_db(("pending", 1, 2))
+                self.make_db(("pending", 1, 3))
                 result, _ = self.run_with_writer(flag, mode, on="cmp", after=after, locked=lock)
                 con = sqlite3.connect(self.db, isolation_level=None)
                 self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 1)
@@ -717,7 +722,7 @@ class MeterPlanTest(unittest.TestCase):
         # rollback-meter-v1.sh) takes the backup lock nonblocking, and meter serve never writes
         # user_version. A protocol writer that tries to commit user_version=1 (and checkpoint it) after the
         # locked classification's last WAL comparison, before staging, before the snapshot or before the stop
-        # finds the lock busy and writes nothing, so the v2 the install accepted is the live generation
+        # finds the lock busy and writes nothing, so the v3 the install accepted is the live generation
         # through every mutation up to the stop; the fixture then stops at the stopped-PID check.
         boundaries = {"last locked comparison": {"WRITER_ON": "cmp", "WRITER_AFTER": "5"},
                       "staging": {"WRITER_ON": "mktemp", "WRITER_MATCH": ".meter-stage"},
@@ -728,7 +733,7 @@ class MeterPlanTest(unittest.TestCase):
         marker = self.scratch.parent / "writer-ran"
         for boundary, hook_env in boundaries.items():
             with self.subTest(boundary=boundary):
-                self.make_db(("pending", 1, 2))
+                self.make_db(("pending", 1, 3))
                 shutil.rmtree(self.tree / "var/backups/meter", ignore_errors=True)
                 marker.unlink(missing_ok=True)
                 env = {"WRITER": str(hook), "WRITER_MODE": "downgrade checkpoint", "WRITER_MARK": str(marker),
@@ -743,10 +748,10 @@ class MeterPlanTest(unittest.TestCase):
                 self.assertIn("Meter PID remains after stop", result.stderr)
                 self.assertRegex(calls, r"meter migrate --check-only --db .*/meter\.db")
                 (snapshot,) = (self.tree / "var/backups/meter").iterdir()
-                self.assertEqual((snapshot / "mode").read_text(), "v2\n")
+                self.assertEqual((snapshot / "mode").read_text(), "v3\n")
                 self.assertFalse((snapshot / "db-changing").exists())
                 con = sqlite3.connect(self.db, isolation_level=None)
-                self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 2)
+                self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 3)
                 con.close()
                 # Control: once the installer exits and releases the lock, the same writer commits.
                 marker.unlink()

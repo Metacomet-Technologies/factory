@@ -1,12 +1,11 @@
-use crate::{AppState, db::Event, now_ms};
+use crate::{
+    AppState,
+    db::{Event, GpuCycle},
+    now_ms,
+};
 use serde_json::Value;
-use shared::{
-    GPU_DETAIL_HISTORY_MS, GpuDetail, GpuDetailsResponse, GpuProcess, GpuSample, GpuSamplerStatus,
-};
-use std::{
-    collections::{HashMap, VecDeque},
-    path::Path,
-};
+use shared::{GpuDetail, GpuDetailsResponse, GpuProcess, GpuSample, GpuSamplerStatus};
+use std::{collections::HashMap, path::Path};
 use tokio::process::Command;
 
 /// The original six fields first (parsed strictly, as before), then the extended
@@ -119,6 +118,7 @@ pub fn parse(stdout: &str, ts: i64) -> Result<Vec<(GpuSample, GpuDetail)>, Strin
                 clock_event_reasons: field(21).and_then(|m| {
                     u64::from_str_radix(m.strip_prefix("0x").or(m.strip_prefix("0X"))?, 16).ok()
                 }),
+                samples: None,
             };
             Ok((sample, detail))
         })
@@ -163,13 +163,13 @@ pub fn pci_gpus(root: &Path) -> Option<Vec<String>> {
     Some(found)
 }
 
-/// Latest extended readings, sampler health and up to 24 h of in-memory history.
+/// Latest extended readings and sampler health. History is in SQLite
+/// (`gpu_details`), written by the sampling cycle.
 #[derive(Default)]
 pub struct GpuStore {
     status: GpuSamplerStatus,
     latest: Vec<GpuDetail>,
     processes: Option<Vec<GpuProcess>>,
-    history: VecDeque<GpuDetail>,
 }
 
 impl GpuStore {
@@ -192,7 +192,6 @@ impl GpuStore {
                 status.consecutive_failures = 0;
                 status.error = None;
                 self.latest = rows.iter().map(|(_, detail)| detail.clone()).collect();
-                self.history.extend(self.latest.iter().cloned());
                 self.processes = processes;
             }
             Err(error) => {
@@ -204,15 +203,10 @@ impl GpuStore {
                 self.processes = None;
             }
         }
-        while self
-            .history
-            .front()
-            .is_some_and(|d| d.ts < now - GPU_DETAIL_HISTORY_MS)
-        {
-            self.history.pop_front();
-        }
     }
 
+    /// The latest reading and sampler health. `history_since_ms` comes from the
+    /// database, so the caller fills it in.
     pub fn details(&self) -> GpuDetailsResponse {
         let mut status = self.status.clone();
         if status.checked_at_ms.is_none() {
@@ -222,13 +216,8 @@ impl GpuStore {
             status,
             gpus: self.latest.clone(),
             processes: self.processes.clone(),
-            history_since_ms: self.history.front().map(|d| d.ts),
+            history_since_ms: None,
         }
-    }
-
-    pub fn history(&self, since: i64) -> Vec<GpuDetail> {
-        let start = self.history.partition_point(|d| d.ts < since);
-        self.history.range(start..).cloned().collect()
     }
 }
 
@@ -290,7 +279,12 @@ pub fn start(state: AppState, seconds: u64) -> tokio::task::JoinHandle<()> {
                     };
                     let pci = pci_gpus(Path::new(PCI_DEVICES));
                     match &result {
-                        Ok(rows) => state.db.send(Event::Gpu(rows.iter().map(|(sample, _)| sample.clone()).collect())),
+                        Ok(rows) => state.db.send(Event::GpuCycle(Box::new(GpuCycle {
+                            ts: rows[0].0.ts,
+                            samples: rows.iter().map(|(sample, _)| sample.clone()).collect(),
+                            details: rows.iter().map(|(_, detail)| detail.clone()).collect(),
+                            processes: processes.clone(),
+                        }))),
                         Err(error) => {
                             tracing::warn!(%error, "GPU sampling failed");
                             state.db.send(Event::Gpu(Vec::new()));
@@ -368,6 +362,7 @@ mod tests {
                 encoder_percent: Some(0.0),
                 decoder_percent: Some(0.0),
                 clock_event_reasons: Some(1),
+                samples: None,
             }
         );
     }
@@ -455,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn store_tracks_failure_streaks_and_keeps_24h_of_history() {
+    fn store_tracks_failure_streaks_and_the_latest_reading() {
         let mut store = GpuStore::default();
         assert_eq!(store.details().status.nvidia_smi, "pending");
         let ok = |ts| parse(IDLE, ts);
@@ -485,7 +480,7 @@ mod tests {
             (Some(false), 0)
         );
         assert_eq!(details.processes, None);
-        let later = 1_000 + GPU_DETAIL_HISTORY_MS + 1;
+        let later = 46_000;
         store.record(later, &ok(later), None, None);
         let details = store.details();
         assert_eq!(
@@ -496,8 +491,6 @@ mod tests {
             (0, None)
         );
         assert_eq!(details.status.pci_present, None);
-        assert_eq!(details.history_since_ms, Some(later));
-        assert_eq!(store.history(0).len(), 1);
-        assert_eq!(store.history(later + 1).len(), 0);
+        assert_eq!(details.gpus[0].ts, later);
     }
 }

@@ -13,7 +13,7 @@
         "type": "object"
       },
       "GpuDetail": {
-        "description": "nvidia-smi fields beyond `GpuSample`. Meter keeps these in memory only (no\nschema change); `None` means the driver reported `[N/A]`, `[Not Supported]`,\nor omitted the field.",
+        "description": "nvidia-smi fields beyond `GpuSample`, stored by meter in `gpu_details` (raw,\nseven days) and `gpu_detail_hourly` (indefinitely). `None` means the driver\nreported `[N/A]`, `[Not Supported]`, or omitted the field.",
         "properties": {
           "clock_event_reasons": {
             "description": "Raw `clocks_event_reasons.active` bitmask; see `clock_event_reasons`.",
@@ -144,6 +144,15 @@
               "null"
             ]
           },
+          "samples": {
+            "description": "Hourly history points only: readings summarized; `ts` is the UTC hour\nstart. Rates and current clocks are means; power limit, max clocks,\nP-state and PCIe link are the hour's last reading; the bitmask ORs every\nreading. Absent for raw readings.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "temperature_c": {
             "format": "double",
             "type": "number"
@@ -176,7 +185,7 @@
             "type": "array"
           },
           "history_since_ms": {
-            "description": "Oldest reading still held in memory. Extended history starts when meter starts\nand covers at most `GPU_DETAIL_HISTORY_MS`.",
+            "description": "Oldest raw extended reading meter still stores (raw readings are kept\nseven days; hourly summaries of older readings are kept indefinitely).",
             "format": "int64",
             "type": [
               "integer",
@@ -833,9 +842,19 @@
               }
             },
             "description": "OK"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unavailable"
           }
         },
-        "summary": "Extended nvidia-smi readings, the sampler's own health and PCI presence, from\nthe last sample interval. Memory only: no SQLite statement, no nvidia-smi call.",
+        "summary": "Extended nvidia-smi readings, the sampler's own health and PCI presence, from\nthe last sample interval, plus the oldest stored raw reading (one SQLite\nstatement). Runs no nvidia-smi.",
         "tags": []
       }
     },
@@ -844,7 +863,7 @@
         "operationId": "details_history",
         "parameters": [
           {
-            "description": "1h (default) or 24h. Extended readings are kept in memory for 24 h and start empty when meter restarts.",
+            "description": "1h (default), 24h, 7d or 30d. Read from SQLite, so it survives meter restarts. 1h and 24h return raw readings (kept 7 days); 7d and 30d return hourly points (with samples) from the indefinitely kept hourly rollups, including readings not yet rolled up.",
             "in": "query",
             "name": "range",
             "required": false,
@@ -876,6 +895,16 @@
               }
             },
             "description": "Invalid request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unavailable"
           }
         },
         "tags": []
