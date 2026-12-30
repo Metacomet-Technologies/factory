@@ -166,7 +166,8 @@ for node in gpu console; do
 done
 ```
 
-`agent` has no sudo. If the plan needs system packages, setup stops and prints
+`agent` has passwordless sudo on both nodes, so setup installs missing system
+packages through `sudo -n`. If sudo is unavailable, setup stops and prints
 `sudo apt-get install --no-install-recommends -y …`; run that line as yourself
 (`"$node-ssh" "sudo apt-get install …"`), then rerun the loop. Expected from the
 baseline below: Playwright Chromium for `agent` on factory-console, nothing on
