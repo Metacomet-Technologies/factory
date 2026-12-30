@@ -182,17 +182,20 @@ pub struct TimeMachine {
     pub detail: Option<String>,
 }
 
-/// The GitHub Actions runner's launchd job (`actions.runner.*`).
+/// The CI runner's launchd job: factory-mac's `tech.metacomet.factory-mac-runner`
+/// supervisor daemon, or a GitHub `actions.runner.*` daemon or CI-user agent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct GithubRunner {
     /// `unsupported` when no runner is installed.
     pub availability: Availability,
     pub observed_at_ms: i64,
+    /// The job launchd runs, else the first loaded, else the first installed.
     pub label: Option<String>,
     /// `Runner.Listener` is running: connected to GitHub as far as this host knows.
     pub online: Option<bool>,
     /// `Runner.Worker` is running: a job is executing.
     pub busy: Option<bool>,
+    /// When available: the other installed runner jobs and their launchd state.
     pub detail: Option<String>,
 }
 

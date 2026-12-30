@@ -527,35 +527,99 @@ pub fn time_machine(
     block
 }
 
-/// The runner's launchd job from its plist name; online and busy from its processes.
-pub fn runner(at: i64, paths: &Paths, ps: Result<Output, String>) -> GithubRunner {
-    let mut dirs = vec![paths.under("Library/LaunchDaemons")];
-    if let Some(home) = paths.home() {
-        dirs.push(home.join("Library/LaunchAgents"));
-    }
-    let label = dirs.iter().find_map(|dir| {
-        let mut names: Vec<String> = fs::read_dir(dir)
-            .ok()?
+/// factory-mac's own runner supervisor, a system LaunchDaemon.
+pub const SUPERVISOR: &str = "tech.metacomet.factory-mac-runner";
+
+/// A runner launchd job as launchd reports it (`launchctl print`, read only).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum JobState {
+    Running,
+    Loaded,
+    NotLoaded,
+}
+
+/// Installed runner launchd jobs from their plists, as (label, domain), in order of
+/// preference: the factory-mac supervisor daemon, GitHub's `actions.runner.*` daemons,
+/// then the CI user's `actions.runner.*` agents. `domain` is `system` or `user`.
+pub fn runner_jobs(paths: &Paths) -> Vec<(String, &'static str)> {
+    let plists = |dir: PathBuf, matches: &dyn Fn(&str) -> bool| -> Vec<String> {
+        let mut labels: Vec<String> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
             .flatten()
             .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| n.starts_with("actions.runner.") && n.ends_with(".plist"))
+            .filter_map(|n| n.strip_suffix(".plist").map(str::to_string))
+            .filter(|l| matches(l))
             .collect();
-        names.sort();
-        names
-            .first()
-            .map(|n| n.trim_end_matches(".plist").to_string())
-    });
+        labels.sort();
+        labels
+    };
+    let github = |l: &str| l.starts_with("actions.runner.");
+    let daemons = paths.under("Library/LaunchDaemons");
+    let mut jobs: Vec<(String, &'static str)> = plists(daemons.clone(), &|l| l == SUPERVISOR)
+        .into_iter()
+        .chain(plists(daemons, &github))
+        .map(|l| (l, "system"))
+        .collect();
+    if let Some(home) = paths.home() {
+        jobs.extend(
+            plists(home.join("Library/LaunchAgents"), &github)
+                .into_iter()
+                .map(|l| (l, "user")),
+        );
+    }
+    jobs
+}
+
+/// The runner: `label` is the job launchd runs (else the first loaded, else the first
+/// installed); `detail` names the other installed runner jobs and their state. Online
+/// and busy come from the `Runner.Listener` and `Runner.Worker` processes. Nothing
+/// here loads, unloads or signals a runner.
+pub fn runner(
+    at: i64,
+    paths: &Paths,
+    state: impl Fn(&str, &str) -> JobState,
+    ps: Result<Output, String>,
+) -> GithubRunner {
+    let jobs: Vec<_> = runner_jobs(paths)
+        .into_iter()
+        .map(|(label, domain)| {
+            let s = state(&label, domain);
+            (label, domain, s)
+        })
+        .collect();
+    let active = [JobState::Running, JobState::Loaded, JobState::NotLoaded]
+        .iter()
+        .find_map(|want| jobs.iter().position(|j| j.2 == *want));
     let mut block = GithubRunner {
         availability: Availability::Unsupported,
         observed_at_ms: at,
-        label: label.clone(),
+        label: active.map(|i| jobs[i].0.clone()),
         online: None,
         busy: None,
         detail: None,
     };
-    if label.is_none() {
-        block.detail = Some("no actions.runner.* launchd job is installed".into());
+    let Some(active) = active else {
+        block.detail = Some(format!(
+            "no {SUPERVISOR} or actions.runner.* launchd job is installed"
+        ));
         return block;
+    };
+    let others: Vec<String> = jobs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != active)
+        .map(|(_, (label, domain, s))| {
+            let s = match s {
+                JobState::Running => "running",
+                JobState::Loaded => "loaded, not running",
+                JobState::NotLoaded => "not loaded",
+            };
+            format!("{label} ({domain}, {s})")
+        })
+        .collect();
+    if !others.is_empty() {
+        block.detail = Some(format!("also installed: {}", others.join("; ")));
     }
     match ok(ps, "ps") {
         Ok(text) => {
@@ -570,6 +634,23 @@ pub fn runner(at: i64, paths: &Paths, ps: Result<Output, String>) -> GithubRunne
         }
     }
     block
+}
+
+/// `launchctl print system/<label>` or `gui/<uid>/<label>`: read only.
+fn job_state(label: &str, domain: &str, ci_uid: Option<u32>) -> JobState {
+    let target = match (domain, ci_uid) {
+        ("system", _) => format!("system/{label}"),
+        (_, Some(uid)) => format!("gui/{uid}/{label}"),
+        _ => return JobState::NotLoaded,
+    };
+    match ok(
+        run(LAUNCHCTL, &["print", &target], Duration::from_secs(10)),
+        "launchctl print",
+    ) {
+        Ok(text) if text.lines().any(|l| l.trim() == "state = running") => JobState::Running,
+        Ok(_) => JobState::Loaded,
+        Err(_) => JobState::NotLoaded,
+    }
 }
 
 /// Allocated bytes under `dir` (like `du`), without following symlinks. Err when the
@@ -878,9 +959,11 @@ fn read_time_machine(_: &Paths, at: i64, slow: &mut Slow) {
 }
 
 fn read_runner(paths: &Paths, at: i64, slow: &mut Slow) {
+    let uid = paths.ci_user.as_deref().and_then(uid_of);
     slow.runner = runner(
         at,
         paths,
+        |label, domain| job_state(label, domain, uid),
         run("/bin/ps", &["-axo", "comm="], Duration::from_secs(10)),
     );
 }

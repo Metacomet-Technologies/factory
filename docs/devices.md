@@ -778,7 +778,7 @@ allowlist change: enrolling its token is enough.
 | Crash reports | `.ips`/`.crash` in `/Library/Logs/DiagnosticReports` and the user's | row, chart |
 | Pending update or restart | `softwareupdate -l --no-scan` | row, chart |
 | Time Machine | `tmutil destinationinfo`, `status`, `latestbackup` | row; `unsupported` with no destination |
-| GitHub runner | `actions.runner.*` launchd job; `Runner.Listener` (online) and `Runner.Worker` (busy) processes | CI host panel, chart |
+| CI runner | the launchd job that runs it: `tech.metacomet.factory-mac-runner` (system supervisor daemon), else an `actions.runner.*` daemon or the `agent` LaunchAgent; `Runner.Listener` (online) and `Runner.Worker` (busy) processes | CI host panel (job, other installed jobs), chart |
 | Xcode DerivedData | size of `~agent/Library/Developer/Xcode/DerivedData` | CI host panel, chart |
 | Simulators | `~agent/Library/Developer/CoreSimulator/Devices` | CI host panel, chart |
 
@@ -824,9 +824,11 @@ op read 'op://Factory/factory-mac devices token/credential' | ssh agent@factory-
 ```
 
 The installer refuses any host but factory-mac and a binary not built from
-the clean checkout, only ever loads and unloads its own label, and prints the
-GitHub runner LaunchDaemon's pid before (`--check-only`) and after the install
-as `GitHub runner untouched: actions.runner.… pid N` (a warning if it changed). It runs the binary only as `agent`, writes the token
+the clean checkout, and only ever loads and unloads its own label. It prints
+every CI runner job's pid before (`--check-only`) and after the install, under
+`CI runner jobs untouched:`, as `system/tech.metacomet.factory-mac-runner pid N`
+and `gui/<uid>/actions.runner.… pid` (no pid: not running), and warns if any
+changed. It runs the binary only as `agent`, writes the token
 root:wheel 0600 to `/usr/local/etc/factory-devices-agent/token`, loads the
 daemon and waits up to 30 s for `agent started`. It prints a backup path and
 the exact rollback command; save them. To update later, build again and rerun
@@ -834,13 +836,15 @@ the install with `</dev/null` to keep the installed token. Then verify:
 
 ```sh
 ssh agent@factory-mac.bearded-pompano.ts.net 'sudo launchctl print system/com.metacomet.factory-devices-agent | grep -E "state =|pid ="; sudo tail -n 5 /Library/Logs/factory-devices-agent.log; sudo grep -ciE "fdv1_|bearer|authorization" /Library/Logs/factory-devices-agent.log'
-curl -fsS https://factory-gpu.bearded-pompano.ts.net/v1/devices/factory-mac | jq '{health: .device.health.status, macos: .device.macos | {free: .data_volume.free_percent, thermal: .thermal.level, memory: .memory_pressure.level, ssd: [.ssd[] | {device, smart_status, availability}], runner: .runner | {label, online, busy}, derived_gib: ((.derived_data.bytes // 0) / 1073741824), simulators: .simulators.count, updates: .updates | {pending, restart_required}, time_machine: .time_machine.availability, fans: .fans.availability}}'
+curl -fsS https://factory-gpu.bearded-pompano.ts.net/v1/devices/factory-mac | jq '{health: .device.health.status, macos: .device.macos | {free: .data_volume.free_percent, thermal: .thermal.level, memory: .memory_pressure.level, ssd: [.ssd[] | {device, smart_status, availability}], runner: .runner | {label, online, busy, detail}, derived_gib: ((.derived_data.bytes // 0) / 1073741824), simulators: .simulators.count, updates: .updates | {pending, restart_required}, time_machine: .time_machine.availability, fans: .fans.availability}}'
 ```
 
 Expect `state = running`, a `discovered sources` log line, `0` from the grep,
 health not `stale`, thermal `nominal`, SSD `disk0` `Verified`, the runner
-`actions.runner.Metacomet-Technologies-ranger-stations.mac-mini` online, and
-fans `unsupported`. Then open
+label `tech.metacomet.factory-mac-runner` online (the old
+`actions.runner.Metacomet-Technologies-ranger-stations.mac-mini` LaunchAgent,
+if its plist remains, under "Other runner jobs" as not loaded), and fans
+`unsupported`. Then open
 `https://factory-gpu.bearded-pompano.ts.net/devices/factory-mac`.
 
 ### Rollback

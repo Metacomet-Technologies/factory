@@ -177,23 +177,59 @@ fn time_machine_and_runner_report_unsupported_when_absent() {
         root: root.path().into(),
         ci_user: Some("agent".into()),
     };
-    let ps = || out("/Users/agent/actions-runner/bin/Runner.Listener\n", 0);
-    let missing = runner(AT, &paths, ps());
+    let ps = || out("/Users/agent/factory-mac-runner/bin/Runner.Listener\n", 0);
+    let none = |_: &str, _: &str| JobState::NotLoaded;
+    let missing = runner(AT, &paths, none, ps());
     assert_eq!(missing.availability, Availability::Unsupported);
-    // factory-mac installs its runner as a system LaunchDaemon.
+    // Only the old GitHub LaunchAgent, not loaded: still reported, as the one installed.
+    let old = "actions.runner.Metacomet-Technologies-ranger-stations.mac-mini";
+    let agents = root.path().join("Users/agent/Library/LaunchAgents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(agents.join(format!("{old}.plist")), "").unwrap();
+    let only_old = runner(AT, &paths, none, ps());
+    assert_eq!(only_old.label.as_deref(), Some(old));
+    assert_eq!(only_old.detail, None);
+    // factory-mac's supervisor daemon runs the listener now; the old agent is not loaded.
     let daemons = root.path().join("Library/LaunchDaemons");
     fs::create_dir_all(&daemons).unwrap();
-    fs::write(
-        daemons.join("actions.runner.Metacomet-Technologies-ranger-stations.mac-mini.plist"),
-        "",
-    )
-    .unwrap();
-    let found = runner(AT, &paths, ps());
+    fs::write(daemons.join(format!("{SUPERVISOR}.plist")), "").unwrap();
+    fs::write(daemons.join("com.example.other.plist"), "").unwrap();
+    let asked = std::cell::RefCell::new(Vec::new());
+    let state = |label: &str, domain: &str| {
+        asked.borrow_mut().push(format!("{domain}/{label}"));
+        if label == SUPERVISOR {
+            JobState::Running
+        } else {
+            JobState::NotLoaded
+        }
+    };
+    let found = runner(AT, &paths, state, ps());
+    assert_eq!(found.label.as_deref(), Some(SUPERVISOR));
     assert_eq!(
-        found.label.as_deref(),
-        Some("actions.runner.Metacomet-Technologies-ranger-stations.mac-mini")
+        found.detail.as_deref(),
+        Some(format!("also installed: {old} (user, not loaded)").as_str())
+    );
+    assert_eq!(
+        *asked.borrow(),
+        [format!("system/{SUPERVISOR}"), format!("user/{old}")]
     );
     assert_eq!((found.online, found.busy), (Some(true), Some(false)));
+    // Whichever job launchd runs wins, even the old one.
+    let old_running = |label: &str, _: &str| {
+        if label == old {
+            JobState::Running
+        } else {
+            JobState::Loaded
+        }
+    };
+    let found = runner(AT, &paths, old_running, ps());
+    assert_eq!(found.label.as_deref(), Some(old));
+    assert!(
+        found
+            .detail
+            .unwrap()
+            .contains("(system, loaded, not running)")
+    );
 }
 
 #[test]

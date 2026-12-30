@@ -914,13 +914,18 @@ export interface components {
       ok: boolean;
       service: string;
     };
-    /** @description The GitHub Actions runner's launchd job (`actions.runner.*`). */
+    /**
+     * @description The CI runner's launchd job: factory-mac's `tech.metacomet.factory-mac-runner`
+     *     supervisor daemon, or a GitHub `actions.runner.*` daemon or CI-user agent.
+     */
     GithubRunner: {
       /** @description `unsupported` when no runner is installed. */
       availability: components["schemas"]["Availability"];
       /** @description `Runner.Worker` is running: a job is executing. */
       busy?: boolean | null;
+      /** @description When available: the other installed runner jobs and their launchd state. */
       detail?: string | null;
+      /** @description The job launchd runs, else the first loaded, else the first installed. */
       label?: string | null;
       /** Format: int64 */
       observed_at_ms: number;

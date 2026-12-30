@@ -103,14 +103,24 @@ artifacts[0]="$binary|$bin|0755"
 
 # Root-owned files; skipped in fixture tests, which cannot chown.
 own() { [[ -n $root ]] || chown "$@"; }
-# The GitHub runner's LaunchDaemons, as "label pid" lines. The installer only ever
-# loads and unloads its own label; this proves the runner kept running.
+# The CI runner's launchd jobs, as "domain/label pid N" lines: factory-mac's
+# supervisor daemon, GitHub's actions.runner.* daemons, and the CI user's
+# actions.runner.* agents. The installer only ever loads and unloads its own label;
+# this proves every runner kept its process. Read only (launchctl print).
 runners() {
-    local plist name
-    for plist in "$root"/Library/LaunchDaemons/actions.runner.*.plist; do
+    local plist name target uid
+    uid=$(id -u "$ci_user")
+    for plist in "$root"/Library/LaunchDaemons/tech.metacomet.factory-mac-runner.plist \
+        "$root"/Library/LaunchDaemons/actions.runner.*.plist \
+        "$root/Users/$ci_user"/Library/LaunchAgents/actions.runner.*.plist; do
         [[ -f $plist ]] || continue
         name=$(basename "$plist" .plist)
-        printf '%s pid %s\n' "$name" "$(launchctl print "system/$name" 2>/dev/null | awk '$1 == "pid" { print $3; exit }')"
+        case $plist in
+            */LaunchAgents/*) target=gui/$uid/$name ;;
+            *) target=system/$name ;;
+        esac
+        # An unloaded job makes launchctl fail; that is "no pid", not an error.
+        printf '%s pid %s\n' "$target" "$({ launchctl print "$target" 2>/dev/null || true; } | awk '$1 == "pid" { print $3; exit }')"
     done
 }
 runners_before=$(runners)
@@ -136,9 +146,9 @@ if $check_only; then
         echo "Daemon $label is not loaded; the install loads it."
     fi
     if [[ -n $runners_before ]]; then
-        printf 'GitHub runner, never touched: %s\n' "$runners_before"
+        printf 'CI runner jobs, never touched (no pid: not running):\n%s\n' "$runners_before"
     else
-        echo 'No actions.runner.* LaunchDaemon is installed.'
+        echo 'No CI runner launchd job is installed.'
     fi
     command -v powermetrics >/dev/null && echo 'powermetrics is installed (thermal pressure).' \
         || echo 'powermetrics is missing: thermal pressure will be reported as an error.'
@@ -226,9 +236,9 @@ done
 $started || fail "$label is not running or never logged 'agent started'; see ${log#"$root"}. Rollback: sudo bash $here/rollback-devices-agent-mac.sh $snapshot"
 runners_after=$(runners)
 if [[ $runners_after != "$runners_before" ]]; then
-    printf 'WARNING: the GitHub runner changed during the install (this installer never touches it).\nBefore:\n%s\nAfter:\n%s\n' "$runners_before" "$runners_after" >&2
+    printf 'WARNING: a CI runner changed during the install (this installer never touches it).\nBefore:\n%s\nAfter:\n%s\n' "$runners_before" "$runners_after" >&2
 elif [[ -n $runners_after ]]; then
-    printf 'GitHub runner untouched: %s\n' "$runners_after"
+    printf 'CI runner jobs untouched:\n%s\n' "$runners_after"
 fi
 echo "Installed factory-devices-agent ($version) as launchd daemon $label."
 echo "Log: ${log#"$root"}"

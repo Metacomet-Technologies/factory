@@ -227,10 +227,11 @@ function macBlock(now: number, freePercent: number): MacOs {
     runner: {
       availability: "available",
       observed_at_ms: now - 50_000,
-      label: "actions.runner.Metacomet-Technologies-ranger-stations.mac-mini",
+      label: "tech.metacomet.factory-mac-runner",
       online: true,
       busy: true,
-      detail: null,
+      detail:
+        "also installed: actions.runner.Metacomet-Technologies-ranger-stations.mac-mini (user, not loaded)",
     },
     derived_data: {
       availability: "available",

@@ -241,6 +241,9 @@ export function MacPanels({
                 : `${runner.online ? "Listener running" : "Listener not running"} · ${runner.busy ? "job running" : "no job"}`,
             ],
             ["Runner job", runner.label ?? "—"],
+            ...(runner.availability === "available" && runner.detail
+              ? [["Also installed", runner.detail.replace(/^also installed: /, "")] as const]
+              : []),
           ]}
         />
         <p className="muted">
