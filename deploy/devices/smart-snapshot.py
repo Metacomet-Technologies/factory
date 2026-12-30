@@ -92,6 +92,10 @@ def entry(name: str, parsed: dict | None) -> dict:
     unsafe = nvme.get("unsafe_shutdowns") if isinstance(nvme, dict) else None
     if type(unsafe) is int and unsafe >= 0:
         body["unsafe_shutdowns"] = unsafe
+    # NVMe wear estimate; it may pass 100 and the field holds 0 to 255.
+    used = nvme.get("percentage_used") if isinstance(nvme, dict) else None
+    if type(used) is int and 0 <= used <= 255:
+        body["percentage_used"] = used
     if spare is not None:
         body["available_spare_percent"] = spare
     if threshold is not None:

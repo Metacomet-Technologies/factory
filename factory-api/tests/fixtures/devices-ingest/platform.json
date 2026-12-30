@@ -1,0 +1,145 @@
+{
+  "observed_at_ms": 1792238415000,
+  "kernel": "7.2.9-2-t2-resolute",
+  "battery": {
+    "availability": "available",
+    "cycle_count": 193,
+    "full": 7603000,
+    "full_design": 8790000,
+    "unit": "uAh",
+    "health_percent": 86.5,
+    "detail": "BAT0"
+  },
+  "charge_limit": {
+    "availability": "available",
+    "percent": 100.0,
+    "source": "/sys/bus/acpi/devices/APP0001:00/battery_charge_limit",
+    "detail": null
+  },
+  "cpu_package": {
+    "value": 51.0,
+    "unit": "C",
+    "observed_at_ms": 1792238415000,
+    "availability": "available",
+    "detail": null
+  },
+  "chassis_fans": [
+    {
+      "name": "applesmc fan1",
+      "metric": {
+        "value": 1834.0,
+        "unit": "rpm",
+        "observed_at_ms": 1792238415000,
+        "availability": "available",
+        "detail": null
+      }
+    },
+    {
+      "name": "applesmc fan2",
+      "metric": {
+        "value": 1693.0,
+        "unit": "rpm",
+        "observed_at_ms": 1792238415000,
+        "availability": "available",
+        "detail": null
+      }
+    }
+  ],
+  "gpu_temperature": {
+    "value": 52.0,
+    "unit": "C",
+    "observed_at_ms": 1792238415000,
+    "availability": "available",
+    "detail": null
+  },
+  "throttling": {
+    "availability": "available",
+    "core_events": 8,
+    "package_events": 7,
+    "detail": null
+  },
+  "memory_pressure": {
+    "availability": "available",
+    "some": {
+      "avg10": 1.5,
+      "avg60": 0.75,
+      "avg300": 0.1,
+      "total_us": 123456
+    },
+    "full": {
+      "avg10": 0.25,
+      "avg60": 0.0,
+      "avg300": 0.0,
+      "total_us": 99
+    },
+    "detail": null
+  },
+  "t2": {
+    "availability": "available",
+    "components": [
+      {
+        "name": "t2bce_core",
+        "present": true,
+        "detail": null
+      },
+      {
+        "name": "t2bce_vhci",
+        "present": true,
+        "detail": null
+      },
+      {
+        "name": "applesmc",
+        "present": true,
+        "detail": null
+      },
+      {
+        "name": "fans",
+        "present": true,
+        "detail": "2 applesmc fan inputs readable"
+      },
+      {
+        "name": "keyboard",
+        "present": true,
+        "detail": "Apple Inc. Apple Internal Keyboard / Trackpad"
+      },
+      {
+        "name": "sensors",
+        "present": true,
+        "detail": "coretemp readable"
+      }
+    ],
+    "detail": null
+  },
+  "oom_kills": {
+    "availability": "available",
+    "count": 0,
+    "detail": null
+  },
+  "units": {
+    "availability": "available",
+    "failed": [],
+    "detail": null
+  },
+  "ssd": [
+    {
+      "kernel": "nvme0n1",
+      "availability": "available",
+      "percentage_used": 3.0,
+      "unsafe_shutdowns": 42,
+      "detail": null
+    }
+  ],
+  "kiosk": {
+    "availability": "available",
+    "browser_running": true,
+    "browser_user": "console",
+    "app_host": "factory-gpu.bearded-pompano.ts.net",
+    "panel": "eDP-1",
+    "panel_status": "connected",
+    "panel_dpms": "On",
+    "backlight": "gmux_backlight",
+    "backlight_percent": 8.2,
+    "screen_on": true,
+    "detail": null
+  }
+}

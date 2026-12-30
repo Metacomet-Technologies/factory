@@ -10,7 +10,8 @@ use factory_db::migrations::{Migration, run};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
-pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// 7 days unsent plus 24 h synced at about 7 KiB per console sample is about 330 MiB.
+pub const DEFAULT_MAX_BYTES: u64 = 384 * 1024 * 1024;
 pub const SYNCED_RETENTION_MS: i64 = 24 * 3_600_000;
 pub const UNSYNCED_RETENTION_MS: i64 = 7 * 24 * 3_600_000;
 /// Rows removed per retention statement, so one pass never holds a long write.
@@ -248,6 +249,7 @@ mod tests {
             root: root.path().into(),
             clock: || Some(true),
             probe_timeout: Duration::from_millis(100),
+            units: |_| Ok(vec![]),
         };
         Collector::new(sources, "6f1c2a9e-3b4d-4e8f-9a01-2c3d4e5f6a7b".into()).sample(NOW)
     }

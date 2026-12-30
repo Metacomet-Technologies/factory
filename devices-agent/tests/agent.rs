@@ -9,6 +9,7 @@ use axum::{
 };
 use factory_api::devices::Availability;
 use factory_api::devices_ingest::{self, DeviceSampleV1, Last, Outcome};
+use factory_api::platform;
 use factory_devices_agent::*;
 use serde_json::{Value, json};
 use std::{
@@ -82,6 +83,10 @@ fn console(root: &Path) {
     );
 }
 
+fn no_failed_units(_: Duration) -> Result<Vec<platform::FailedUnit>, String> {
+    Ok(vec![])
+}
+
 fn synced() -> Option<bool> {
     Some(true)
 }
@@ -92,6 +97,7 @@ fn collector(root: &Path, session: &str) -> Collector {
             root: root.to_path_buf(),
             clock: synced,
             probe_timeout: Duration::from_millis(500),
+            units: no_failed_units,
         },
         session.into(),
     )
@@ -669,6 +675,7 @@ fn clock_failure_is_an_error_not_unsynchronized() {
                 root: dir.path().into(),
                 clock,
                 probe_timeout: Duration::from_millis(500),
+                units: no_failed_units,
             },
             "s".into(),
         );
@@ -2038,4 +2045,306 @@ async fn local_self_checks_run_only_while_offline() {
                 .all(|(_, authorized)| *authorized)
         );
     }
+}
+
+/// factory-console's T2 platform as verified live (docs/devices.md, "Console platform
+/// health"), with the traps a plausible collector could fall into.
+fn t2_console(root: &Path) {
+    write(root, "proc/sys/kernel/osrelease", "7.2.9-2-t2-resolute\n");
+    let bat = "sys/class/power_supply/BAT0";
+    write(root, &format!("{bat}/type"), "Battery\n");
+    write(root, &format!("{bat}/status"), "Full\n");
+    write(root, &format!("{bat}/capacity"), "90\n");
+    write(root, &format!("{bat}/cycle_count"), "193\n");
+    write(root, &format!("{bat}/charge_full"), "7603000\n");
+    write(root, &format!("{bat}/charge_full_design"), "8790000\n");
+    let smc = "sys/bus/acpi/devices/APP0001:00";
+    write(root, &format!("{smc}/battery_charge_limit"), "100\n");
+    write(root, &format!("{smc}/fan1_input"), "1834\n");
+    write(root, &format!("{smc}/fan2_input"), "1693\n");
+    // The discrete GPU's fan reads 0 and is no chassis fan.
+    write(root, "sys/class/hwmon/hwmon3/name", "amdgpu\n");
+    write(root, "sys/class/hwmon/hwmon3/fan1_input", "0\n");
+    write(root, "sys/class/hwmon/hwmon3/temp1_input", "52000\n");
+    write(root, "sys/class/hwmon/hwmon3/temp1_label", "edge\n");
+    // A core runs hotter than the package sensor; the package sensor wins.
+    write(root, "sys/class/hwmon/hwmon0/temp2_input", "60000\n");
+    write(root, "sys/class/hwmon/hwmon0/temp2_label", "Core 0\n");
+    // cpu0 and cpu1 are hyperthread siblings of core 0; every CPU repeats the package.
+    for (cpu, core, count) in [(0, 0, 5), (1, 0, 5), (2, 1, 3)] {
+        let dir = format!("sys/devices/system/cpu/cpu{cpu}");
+        write(root, &format!("{dir}/topology/physical_package_id"), "0\n");
+        write(
+            root,
+            &format!("{dir}/topology/core_id"),
+            &format!("{core}\n"),
+        );
+        write(
+            root,
+            &format!("{dir}/thermal_throttle/core_throttle_count"),
+            &format!("{count}\n"),
+        );
+        write(
+            root,
+            &format!("{dir}/thermal_throttle/package_throttle_count"),
+            "7\n",
+        );
+    }
+    write(
+        root,
+        "proc/pressure/memory",
+        "some avg10=1.50 avg60=0.75 avg300=0.10 total=123456\nfull avg10=0.25 avg60=0.00 avg300=0.00 total=99\n",
+    );
+    write(root, "proc/vmstat", "nr_free_pages 1\noom_kill 2\n");
+    write(root, "sys/module/t2bce_core/initstate", "live\n");
+    write(root, "sys/module/applesmc/initstate", "live\n");
+    write(
+        root,
+        "proc/bus/input/devices",
+        "I: Bus=0003\nN: Name=\"Apple Inc. Touch Bar Display Keyboard\"\nH: Handlers=sysrq kbd event5\n\n\
+         I: Bus=0003\nN: Name=\"Apple Inc. Apple Internal Keyboard / Trackpad\"\nH: Handlers=sysrq kbd leds event3\n",
+    );
+    write(
+        root,
+        "etc/passwd",
+        "root:x:0:0::/root:/bin/bash\nconsole:x:1001:1001::/home/console:/bin/bash\n",
+    );
+    // The browser and a renderer child that repeats --kiosk.
+    write(root, "proc/4242/comm", "chrome\n");
+    write(
+        root,
+        "proc/4242/cmdline",
+        "/opt/google/chrome/chrome\0--kiosk\0--app=https://factory-gpu.bearded-pompano.ts.net\0",
+    );
+    write(
+        root,
+        "proc/4242/status",
+        "Name:\tchrome\nUid:\t1001\t1001\t1001\t1001\n",
+    );
+    write(root, "proc/4300/comm", "chrome\n");
+    write(
+        root,
+        "proc/4300/cmdline",
+        "/opt/google/chrome/chrome\0--type=renderer\0--kiosk\0",
+    );
+    write(root, "proc/4300/status", "Uid:\t0\t0\t0\t0\n");
+    let panel = "sys/class/drm/card1-eDP-1";
+    write(root, &format!("{panel}/status"), "connected\n");
+    write(root, &format!("{panel}/enabled"), "enabled\n");
+    write(root, &format!("{panel}/dpms"), "On\n");
+    write(
+        root,
+        "sys/class/backlight/appletb_backlight/brightness",
+        "0\n",
+    );
+    write(
+        root,
+        "sys/class/backlight/appletb_backlight/max_brightness",
+        "2\n",
+    );
+    write(
+        root,
+        "sys/class/backlight/gmux_backlight/brightness",
+        "5384\n",
+    );
+    write(
+        root,
+        "sys/class/backlight/gmux_backlight/max_brightness",
+        "65535\n",
+    );
+    write(
+        root,
+        "var/lib/factory-devices/smart.json",
+        r#"{"observed_at_ms":1,"drives":[{"kernel":"nvme0n1","passed":true,"available_spare_percent":100,"spare_threshold_percent":2,"media_errors":0,"media_critical":false,"temperature_c":38,"percentage_used":3,"unsafe_shutdowns":42}]}"#,
+    );
+}
+
+fn one_failed_unit(_: Duration) -> Result<Vec<platform::FailedUnit>, String> {
+    Ok(vec![platform::FailedUnit {
+        name: "foo.service".into(),
+        unit_file_state: Some("enabled".into()),
+    }])
+}
+
+#[test]
+fn console_platform_block_reads_the_t2_laptop_and_reaches_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    console(root);
+    t2_console(root);
+    let mut agent = Collector::new(
+        Sources {
+            root: root.into(),
+            clock: synced,
+            probe_timeout: Duration::from_millis(500),
+            units: one_failed_unit,
+        },
+        new_session_id().unwrap(),
+    );
+    let sample = agent.sample(1_000_000);
+    let parsed = accepted(&sample)
+        .host
+        .platform
+        .expect("platform block kept");
+    let p = sample.platform.as_ref().unwrap();
+    assert_eq!(&parsed, p, "the server keeps the block as sent");
+    assert_eq!(p.kernel.as_deref(), Some("7.2.9-2-t2-resolute"));
+    assert_eq!(
+        (
+            p.battery.cycle_count,
+            p.battery.health_percent,
+            p.battery.unit.as_deref()
+        ),
+        (Some(193), Some(86.5), Some("uAh"))
+    );
+    assert_eq!(p.charge_limit.percent, Some(100.0));
+    assert!(
+        p.charge_limit
+            .source
+            .as_deref()
+            .unwrap()
+            .ends_with("APP0001:00/battery_charge_limit")
+    );
+    assert_eq!(p.cpu_package.value, Some(51.0));
+    assert_eq!(p.gpu_temperature.value, Some(52.0));
+    let fans: Vec<_> = p
+        .chassis_fans
+        .iter()
+        .map(|f| (f.name.as_str(), f.metric.value))
+        .collect();
+    assert_eq!(
+        fans,
+        [
+            ("applesmc fan1", Some(1834.0)),
+            ("applesmc fan2", Some(1693.0))
+        ]
+    );
+    assert_eq!(
+        (p.throttling.core_events, p.throttling.package_events),
+        (Some(8), Some(7)),
+        "siblings share a core count and CPUs repeat the package count"
+    );
+    assert_eq!(p.memory_pressure.some.as_ref().unwrap().avg10, 1.5);
+    assert_eq!(p.oom_kills.count, Some(2));
+    let t2: Vec<_> =
+        p.t2.components
+            .iter()
+            .map(|c| (c.name.as_str(), c.present))
+            .collect();
+    assert_eq!(
+        t2,
+        [
+            ("t2bce_core", true),
+            ("t2bce_vhci", false),
+            ("applesmc", true),
+            ("fans", true),
+            ("keyboard", true),
+            ("sensors", true),
+        ]
+    );
+    assert_eq!(
+        p.t2.components[4].detail.as_deref(),
+        Some("Apple Inc. Apple Internal Keyboard / Trackpad")
+    );
+    assert_eq!(p.units.failed[0].name, "foo.service");
+    assert_eq!(
+        (p.ssd[0].percentage_used, p.ssd[0].unsafe_shutdowns),
+        (Some(3.0), Some(42))
+    );
+    let k = &p.kiosk;
+    assert_eq!(k.browser_running, Some(true));
+    assert_eq!(k.browser_user.as_deref(), Some("console"));
+    assert_eq!(
+        k.app_host.as_deref(),
+        Some("factory-gpu.bearded-pompano.ts.net")
+    );
+    assert_eq!(
+        (k.panel.as_deref(), k.backlight.as_deref()),
+        (Some("eDP-1"), Some("gmux_backlight"))
+    );
+    assert_eq!((k.backlight_percent, k.screen_on), (Some(8.2), Some(true)));
+
+    // The browser gone (only a renderer left) and the panel blanked.
+    fs::remove_dir_all(root.join("proc/4242")).unwrap();
+    write(root, "sys/class/drm/card1-eDP-1/dpms", "Off\n");
+    let p = agent.sample(1_015_000).platform.unwrap();
+    assert_eq!(
+        (p.kiosk.browser_running, p.kiosk.screen_on),
+        (Some(false), Some(false))
+    );
+}
+
+#[test]
+fn platform_block_on_a_bare_host_is_unsupported_not_healthy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    console(root);
+    write(root, "proc/1/comm", "systemd\n");
+    fn broken_units(_: Duration) -> Result<Vec<platform::FailedUnit>, String> {
+        Err("systemctl: No such file or directory".into())
+    }
+    let mut agent = Collector::new(
+        Sources {
+            root: root.into(),
+            clock: synced,
+            probe_timeout: Duration::from_millis(500),
+            units: broken_units,
+        },
+        new_session_id().unwrap(),
+    );
+    let sample = agent.sample(1_000_000);
+    accepted(&sample);
+    let p = sample.platform.unwrap();
+    for availability in [
+        p.battery.availability,
+        p.charge_limit.availability,
+        p.gpu_temperature.availability,
+        p.throttling.availability,
+        p.memory_pressure.availability,
+        p.t2.availability,
+    ] {
+        assert_eq!(availability, Availability::Unsupported);
+    }
+    assert_eq!(p.units.availability, Availability::Error);
+    assert!(p.chassis_fans.is_empty());
+    // An older SMART snapshot passes the drive through but lacks the wear fields.
+    assert_eq!(
+        (p.ssd[0].percentage_used, p.ssd[0].detail.as_deref()),
+        (
+            None,
+            Some("not reported: percentage_used, unsafe_shutdowns")
+        )
+    );
+    assert_eq!(
+        (p.kiosk.browser_running, p.kiosk.screen_on),
+        (Some(false), None)
+    );
+}
+
+#[test]
+fn out_of_contract_platform_readings_fail_only_their_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    console(root);
+    t2_console(root);
+    // A degenerate design capacity gives a health far over the 200 % ceiling, and a
+    // broken SMC reports a fan beyond 30000 rpm.
+    write(
+        root,
+        "sys/class/power_supply/BAT0/charge_full_design",
+        "1000\n",
+    );
+    write(
+        root,
+        "sys/bus/acpi/devices/APP0001:00/fan2_input",
+        "65535\n",
+    );
+    let sample = collector(root, &new_session_id().unwrap()).sample(1_000_000);
+    accepted(&sample);
+    let p = sample.platform.unwrap();
+    assert_eq!(p.battery.availability, Availability::Error);
+    assert_eq!(p.battery.health_percent, None);
+    assert_eq!(p.chassis_fans[0].metric.value, Some(1834.0));
+    assert_eq!(p.chassis_fans[1].metric.availability, Availability::Error);
+    assert_eq!(p.oom_kills.count, Some(2), "other parts stay");
 }

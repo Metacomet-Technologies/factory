@@ -652,6 +652,106 @@ error handling, installer and rollback). The sandbox runs the real helper with
 the recorded kvmd answer instead of SSH. It lists factory-kvm as an offline
 satellite, and `smoke.py` checks its view and history.
 
+## Phase 4: factory-console platform
+
+The console agent adds a `platform` block to every 15 s sample
+([contract](devices-ingest.md#platform-block)). It reads everything
+unprivileged inside the existing unit sandbox; no root helper, timer,
+capability or writable path was added. The SMART helper now also passes NVMe
+`percentage_used` through, so SSD wear needs only the existing snapshot.
+
+| Reading | Source on factory-console | Shown as |
+| --- | --- | --- |
+| Battery cycles and health (full ÷ design) | `BAT0` `cycle_count`, `charge_full`, `charge_full_design` | stat, chart, alert |
+| Charge limit | applesmc `APP0001:00/battery_charge_limit` (read only) | stat, chart |
+| CPU package temperature, chassis fans | coretemp `Package id 0`; applesmc `fan1_input`, `fan2_input` (never amdgpu) | row, chart, alert |
+| Discrete GPU temperature | amdgpu `temp1_input` | stat, chart |
+| Thermal throttling | `/sys/devices/system/cpu/cpu*/thermal_throttle/*_count` | row, chart |
+| Memory pressure | `/proc/pressure/memory` | stat, chart |
+| T2 drivers | `/sys/module/{t2bce_core,t2bce_vhci,applesmc}/initstate`, applesmc fans, Apple keyboard in `/proc/bus/input/devices`, coretemp | chips, alert |
+| OOM kills | `oom_kill` in `/proc/vmstat` | row, alert |
+| Failed units | `systemctl list-units --state=failed` over D-Bus | row, alert |
+| SSD wear | SMART snapshot (`smartctl` NVMe health log) | row; `unsupported`, never healthy, without data |
+| Kiosk | Chrome `--kiosk` process, `--app` host and user; `eDP-1` status, DPMS, `gmux_backlight` | Kiosk panel, alert |
+
+The API returns these in `/v1/devices/factory-console` (`device.platform`,
+`dashboard_refresh`) and `/v1/devices/factory-console/history`
+(`platform`, 24 h in memory). The kiosk's `/devices/factory-console` shows a
+**Laptop health** panel, a **Kiosk** panel (Live or Not live) and **Laptop
+history** charts (battery health with charge limit and cycles, CPU and GPU
+temperature, memory pressure, throttle events). `/v1/fleet` is unchanged: the
+agent collects, and the API only stores what it receives. The six alerts and
+their hysteresis are in
+[alerts.md](alerts.md#factory-console-platform-alerts); none fires while the
+console is off, and backfilled samples only fill the charts.
+
+In the sandbox, `python3 scripts/sandbox-shims/fake-device-agent.py --interval 5
+--platform` adds the fixture block to the fake console's samples.
+
+### Charge cap
+
+**Setting 80 is supported by the driver; that it holds charging at 80 on this
+unit is credible but not yet observed.** Nothing here changes the value.
+
+- The attribute comes from t2linux's
+  [`3009-applesmc-battery-charge-limiter.patch`](https://github.com/t2linux/linux-t2-patches/blob/main/3009-applesmc-battery-charge-limiter.patch),
+  which the `t2-resolute` kernel carries: on the applesmc ACPI device, reading
+  returns the SMC key `BCLM`, and writing stores a whole number from 0 to 100
+  into `BCLM` and rejects anything else. BCLM is the SMC's own charge ceiling,
+  the key macOS tools such as `bclm` set, so the firmware enforces it, not
+  Linux.
+- A t2linux maintainer gives exactly this method
+  ([T2-Debian-and-Ubuntu-Kernel#185](https://github.com/t2linux/T2-Debian-and-Ubuntu-Kernel/issues/185)):
+  `echo 80 | sudo tee /sys/bus/acpi/drivers/applesmc/APP0001:00/battery_charge_limit`;
+  the reporter tested it and set it from a boot unit. On a MacBookPro15,2 the
+  same SMC limit stops charging at 80
+  ([omarchy#22517](https://github.com/omacom/omarchy/issues/22517)).
+- It does not persist on its own: on that MacBookPro15,2 the limit read 0
+  after a reboot and the pack charged to 100, and under applesmc the same
+  reporter needed a udev rule to rewrite it whenever the driver loaded. A kernel update to 7.3 or later replaces it with
+  `macsmc-battery/charge_control_end_threshold`
+  ([#185](https://github.com/t2linux/T2-Debian-and-Ubuntu-Kernel/issues/185)),
+  which the agent also reads.
+- On factory-console today the attribute reads 100 and the pack reports Full
+  at 90 %, so the current state proves nothing either way.
+
+The persistent method is a udev rule, because it runs on every applesmc bind,
+including a module reload after a kernel update, where a boot-time tmpfiles
+line can run before the device exists. With Devon's approval:
+
+```sh
+console-ssh 'echo "ACTION==\"add|bind\", SUBSYSTEM==\"acpi\", KERNEL==\"APP0001:00\", DRIVER==\"applesmc\", ATTR{battery_charge_limit}=\"80\"" | sudo tee /etc/udev/rules.d/90-factory-charge-limit.rules && sudo udevadm control --reload && echo 80 | sudo tee /sys/bus/acpi/devices/APP0001:00/battery_charge_limit'
+```
+
+Then the Laptop history chart shows the limit at 80. To prove enforcement,
+watch `BAT0` on AC once capacity is below 80: it should rise to about 80 and
+then report `Not charging` or `Full` with `current_now` near 0. After the next
+planned reboot, the limit should still read 80. If either fails, remove the
+rule (`sudo rm /etc/udev/rules.d/90-factory-charge-limit.rules`) and set 100.
+
+### Install (factory-api first, then the console)
+
+Green main deploys factory-api to factory-gpu by itself. An older factory-api
+ignores the new block, so the order is safe either way, but the panels stay
+empty until the new API runs. Then build and preflight the agent as in
+[Phase 2B](#deploy-devon-from-the-mac) and reinstall it with the installed
+token. The same installer updates the SMART helper:
+
+```sh
+console-ssh 'sudo -u agent bash -lc "cd /home/agent/work/factory && test -z \"\$(git status --porcelain)\" && git fetch origin && git merge --ff-only origin/main && cargo build --release --locked -p factory-devices-agent"'
+console-ssh "sudo bash /home/agent/work/factory/deploy/devices-agent/install-devices-agent.sh /home/agent/work/factory/target/release/factory-devices-agent --check-only"
+console-ssh 'sudo bash /home/agent/work/factory/deploy/devices-agent/install-devices-agent.sh /home/agent/work/factory/target/release/factory-devices-agent' </dev/null
+console-ssh 'sudo systemctl start factory-devices-smart.service'
+curl -fsS https://factory-gpu.bearded-pompano.ts.net/v1/devices/factory-console | jq '{platform: .device.platform | {battery, charge_limit, fans: [.chassis_fans[] | {name, rpm: .metric.value}], t2: [.t2.components[] | {name, present}], kiosk}, dashboard_refresh}'
+```
+
+Expect battery health about 86.5 % at 193 cycles, the charge limit 100, two
+applesmc fans, all six T2 pieces present, the kiosk browser running as
+`console` with the screen on, and `dashboard_refresh.last_refresh_ms` within
+the last minute. The agent queue's default cap is now 384 MiB, so 7 days
+unsent still fits with the larger sample. Rollback is the Phase 2B rollback, or
+reinstalling the previous agent build.
+
 ## Rollback of the API
 
 Revert the factory-api binary. Version 2 tables can stay. They are unused by

@@ -11,6 +11,7 @@ use std::{
 
 const COMPLETE: &str = include_str!("fixtures/devices-ingest/complete.json");
 const UNSUPPORTED: &str = include_str!("fixtures/devices-ingest/unsupported.json");
+const PLATFORM: &str = include_str!("fixtures/devices-ingest/platform.json");
 const CONSOLE: &str = "fdv1_c0nsoleSyntheticToken0000000000000000000000";
 const ROTATED: &str = "fdv1_r0tatedSyntheticToken0000000000000000000000";
 const OTHER: &str = "fdv1_0therDeviceSyntheticToken000000000000000000";
@@ -1089,5 +1090,110 @@ async fn clock_skew_is_flagged_on_the_view_without_an_alert() {
     let (_, view) = api.get("/v1/devices/factory-console").await;
     assert_eq!(view["ingest"]["clock_skew_flagged"], false);
     assert_eq!(view["warnings"], json!([]));
+    api.server.abort();
+}
+
+/// The complete fixture with the console platform block, before `sample` shifts it.
+fn with_platform() -> String {
+    let mut value: Value = serde_json::from_str(COMPLETE).unwrap();
+    value["platform"] = serde_json::from_str(PLATFORM).unwrap();
+    value.to_string()
+}
+
+#[tokio::test]
+async fn platform_charts_live_and_backfilled_samples_and_attributes_dashboard_fetches() {
+    let (dir, tokens) = setup();
+    enroll(&tokens, &[("factory-console", CONSOLE)]);
+    let state = state(dir.path(), &tokens).await;
+    let api = serve(state.clone()).await;
+    let fixture = with_platform();
+    let now = now_ms();
+    let fetch = |path: &str, from: &str| {
+        api.client
+            .get(format!("{}{path}", api.url))
+            .header("x-forwarded-for", from)
+            .send()
+    };
+
+    // A live sample through Tailscale Serve names the console's tailnet address.
+    let response = api
+        .client
+        .post(format!("{}/v1/devices/factory-console/samples", api.url))
+        .bearer_auth(CONSOLE)
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", "100.64.0.7")
+        .body(sample(&fixture, SESSION_B, 10, now - 2_000).to_string())
+        .send()
+        .await
+        .unwrap();
+    let value: Value = response.json().await.unwrap();
+    assert_eq!(value["current_updated"], true, "{value}");
+    let (_, view) = api.get("/v1/devices/factory-console").await;
+    assert_eq!(
+        view["device"]["platform"]["battery"]["health_percent"],
+        86.5
+    );
+    assert_eq!(view["dashboard_refresh"]["availability"], "available");
+    assert!(view["dashboard_refresh"]["last_refresh_ms"].is_null());
+
+    // Another address, a failed fetch and a plain loopback call are not its dashboard.
+    assert_eq!(
+        fetch("/v1/health", "100.64.0.9").await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fetch("/v1/nope", "100.64.0.7").await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let (_, view) = api.get("/v1/devices/factory-console").await;
+    assert!(
+        view["dashboard_refresh"]["last_refresh_ms"].is_null(),
+        "{}",
+        view["dashboard_refresh"]
+    );
+    let before_fetch = now_ms();
+    assert_eq!(
+        fetch("/v1/health", "100.64.0.7").await.unwrap().status(),
+        StatusCode::OK
+    );
+    let (_, view) = api.get("/v1/devices/factory-console").await;
+    assert!(
+        view["dashboard_refresh"]["last_refresh_ms"]
+            .as_i64()
+            .unwrap()
+            >= before_fetch
+    );
+
+    // Older backlog with new OOM kills and no browser charts but never goes live.
+    let at = |seq: i64, observed: i64, kills: i64, browser: bool| {
+        let mut body = sample(&fixture, SESSION_A, seq, observed);
+        body["platform"]["oom_kills"]["count"] = kills.into();
+        body["platform"]["kiosk"]["browser_running"] = browser.into();
+        body
+    };
+    let (status, value) = api
+        .batch(
+            CONSOLE,
+            &[at(1, now - 60_000, 0, true), at(2, now - 45_000, 3, false)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (_, after) = api.get("/v1/devices/factory-console").await;
+    assert_eq!(after["device"]["platform"], view["device"]["platform"]);
+    let (_, history) = api
+        .get("/v1/devices/factory-console/history?range=1h")
+        .await;
+    let points = history["platform"].as_array().unwrap();
+    let column = |key: &str| points.iter().map(|p| p[key].clone()).collect::<Vec<_>>();
+    assert_eq!(
+        column("browser_running"),
+        [json!(true), json!(false), json!(true)]
+    );
+    // Kills are increases within one boot; the live sample's lower count is no increase.
+    assert_eq!(column("oom_kills"), [Value::Null, json!(3), Value::Null]);
+    assert_eq!(
+        history["platform_since_ms"].as_i64(),
+        points[0]["ts_ms"].as_i64()
+    );
     api.server.abort();
 }

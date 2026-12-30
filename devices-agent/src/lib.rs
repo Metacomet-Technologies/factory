@@ -1,7 +1,8 @@
 //! factory-console telemetry agent (docs/devices-ingest.md, "Agent upload rules").
 //!
 //! Collection is factory-api's phase-1 collector (`devices::sample_timeout`), run
-//! against this host. The agent adds the v1 contract identity, marks unpublished
+//! against this host, plus the console platform block (`platform::collect`). The
+//! agent adds the v1 contract identity, marks unpublished
 //! status files unsupported, keeps every value inside the contract so one bad
 //! sensor cannot get a whole sample rejected, and writes every sample to a local
 //! SQLite queue before sending it (`queue`). The newest sample goes live; samples
@@ -9,6 +10,7 @@
 //! takes no remediation; offline self-checks act only on this host.
 use factory_api::devices::{self, Availability, ClockView, Drive, Filesystem, Metric, NamedMetric};
 use factory_api::devices_ingest::{self, DeviceSampleV1, SampleAgent, SampleMaintenance};
+use factory_api::platform;
 use std::{
     collections::{BTreeSet, HashMap},
     fmt, fs, io,
@@ -132,6 +134,8 @@ pub struct Sources {
     pub root: PathBuf,
     pub clock: fn() -> Option<bool>,
     pub probe_timeout: Duration,
+    /// Failed systemd units: `systemctl` over D-Bus on the host, a fake in tests.
+    pub units: fn(Duration) -> Result<Vec<platform::FailedUnit>, String>,
 }
 
 impl Sources {
@@ -140,6 +144,7 @@ impl Sources {
             root,
             clock: clock_synchronized,
             probe_timeout: Duration::from_secs(1),
+            units: platform::systemctl_failed_units,
         }
     }
 }
@@ -230,6 +235,12 @@ impl Collector {
             network: host.network,
             cooling: host.cooling,
             power: host.power,
+            platform: Some(platform::collect(
+                &root,
+                now,
+                self.sources.probe_timeout,
+                &self.sources.units,
+            )),
             maintenance,
             collector: host.collector,
         };
@@ -541,6 +552,9 @@ pub fn conform(sample: &mut DeviceSampleV1) {
         r.last_decision = None;
     }
     clip_opt(&mut sample.collector.detail);
+    if let Some(platform) = &mut sample.platform {
+        platform::conform(platform, at);
+    }
 }
 
 /// What this host exposes: one row per source, `(path, availability, detail)`.
@@ -581,6 +595,76 @@ pub fn capabilities(sample: &mut DeviceSampleV1) -> Vec<(String, Availability, O
     ];
     if let Some(power) = &sample.power {
         rows.push(("power".into(), power.availability, None));
+    }
+    if let Some(p) = &sample.platform {
+        for (path, availability, detail) in [
+            (
+                "platform.battery",
+                p.battery.availability,
+                &p.battery.detail,
+            ),
+            (
+                "platform.charge_limit",
+                p.charge_limit.availability,
+                &p.charge_limit.detail,
+            ),
+            (
+                "platform.cpu_package",
+                p.cpu_package.availability,
+                &p.cpu_package.detail,
+            ),
+            (
+                "platform.gpu_temperature",
+                p.gpu_temperature.availability,
+                &p.gpu_temperature.detail,
+            ),
+            (
+                "platform.throttling",
+                p.throttling.availability,
+                &p.throttling.detail,
+            ),
+            (
+                "platform.memory_pressure",
+                p.memory_pressure.availability,
+                &p.memory_pressure.detail,
+            ),
+            ("platform.t2", p.t2.availability, &p.t2.detail),
+            (
+                "platform.oom_kills",
+                p.oom_kills.availability,
+                &p.oom_kills.detail,
+            ),
+            ("platform.units", p.units.availability, &p.units.detail),
+            ("platform.kiosk", p.kiosk.availability, &p.kiosk.detail),
+        ] {
+            rows.push((path.into(), availability, detail.clone()));
+        }
+        for fan in &p.chassis_fans {
+            rows.push((
+                format!("platform.chassis_fans[{}]", fan.name),
+                fan.metric.availability,
+                fan.metric.detail.clone(),
+            ));
+        }
+        for c in &p.t2.components {
+            let availability = if c.present {
+                Availability::Available
+            } else {
+                Availability::Unsupported
+            };
+            rows.push((
+                format!("platform.t2.{}", c.name),
+                availability,
+                c.detail.clone(),
+            ));
+        }
+        for ssd in &p.ssd {
+            rows.push((
+                format!("platform.ssd[{}]", ssd.kernel),
+                ssd.availability,
+                ssd.detail.clone(),
+            ));
+        }
     }
     for drive in &sample.drives {
         rows.push((

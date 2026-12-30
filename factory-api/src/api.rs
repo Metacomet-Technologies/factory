@@ -49,11 +49,16 @@ pub fn router(state: AppState) -> Router {
                 .load_shed()
                 .layer(tower::limit::GlobalConcurrencyLimitLayer::new(16)),
         );
+    let fetches = state.clone();
     Router::new()
         .merge(api)
         .route("/{*path}", axum::routing::any(dispatch))
         .fallback(dispatch)
         .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(
+            fetches,
+            dashboard_fetch,
+        ))
         .layer(axum::middleware::map_response(
             |mut response: Response| async move {
                 response.headers_mut().insert(
@@ -64,6 +69,45 @@ pub fn router(state: AppState) -> Router {
             },
         ))
 }
+/// Tailscale Serve's client address. Serve overwrites any X-Forwarded-For a client
+/// sends; a direct loopback caller has none.
+fn forwarded_address(headers: &axum::http::HeaderMap) -> Option<std::net::IpAddr> {
+    headers
+        .get("x-forwarded-for")?
+        .to_str()
+        .ok()?
+        .split(',')
+        .next()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Records each successful dashboard fetch (`GET /v1/…` or `/version.json`, which the
+/// kiosk repeats every 60 s) by tailnet address, for `DeviceView.dashboard_refresh`.
+/// One map insert; nothing else on the request path.
+async fn dashboard_fetch(
+    State(state): State<AppState>,
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = request.uri().path();
+    let fetch =
+        request.method() == Method::GET && (path.starts_with("/v1/") || path == "/version.json");
+    let address = if fetch {
+        forwarded_address(request.headers())
+    } else {
+        None
+    };
+    let response = next.run(request).await;
+    if let Some(address) = address
+        && response.status().is_success()
+    {
+        state.remote.note_dashboard(address, now_ms());
+    }
+    response
+}
+
 async fn layer_error(error_value: tower::BoxError) -> Response {
     if error_value.is::<tower::timeout::error::Elapsed>() {
         error(
@@ -414,7 +458,7 @@ async fn device_current(state: &AppState) -> Json<DeviceView> {
 /// factory-gpu timer and carries `kvm` (docs/devices.md).
 #[utoipa::path(get, path="/v1/devices/{device_id}", params(("device_id"=String, Path)), responses((status=200, description="OK", body=DeviceView),(status=404, description="Not found", body=ApiError)))]
 async fn remote_device_current(state: &AppState, device_id: &str) -> Json<DeviceView> {
-    let mut view = state.remote.view(device_id, now_ms()).await;
+    let mut view = state.remote_view(device_id, now_ms()).await;
     view.satellite = state.is_satellite(device_id);
     Json(view)
 }
@@ -470,6 +514,8 @@ async fn history_for(state: &AppState, device_id: &str, request: Request<Body>) 
     } else {
         (vec![], None)
     };
+    let (platform, platform_since_ms) =
+        state.remote.platform_history(device_id, since, now - since);
     match points {
         Ok(points) => Json(DeviceHistory {
             device_id: device_id.into(),
@@ -480,6 +526,8 @@ async fn history_for(state: &AppState, device_id: &str, request: Request<Body>) 
             monitoring_since_ms,
             kvm,
             kvm_since_ms,
+            platform,
+            platform_since_ms,
         })
         .into_response(),
         Err(failure) => error(
@@ -630,6 +678,7 @@ fn rate_limited(state: &AppState, device_id: &str, now: i64) -> Option<Response>
         (status=500, description="Internal error", body=ApiError)
     ))]
 async fn ingest_sample(state: &AppState, device_id: &str, request: Request<Body>) -> Response {
+    let address = forwarded_address(request.headers());
     let (claimed, body) =
         match ingest_body(state, device_id, request, devices_ingest::MAX_BODY).await {
             Ok(checked) => checked,
@@ -644,7 +693,13 @@ async fn ingest_sample(state: &AppState, device_id: &str, request: Request<Body>
         return response;
     }
     match state.ingest_sample(sample, received_at_ms).await {
-        Ok(result) => Json(result).into_response(),
+        Ok(result) => {
+            // An authenticated live sample tells which tailnet address is this device.
+            if let Some(address) = address.filter(|_| result.current_updated) {
+                state.remote.note_address(device_id, address).await;
+            }
+            Json(result).into_response()
+        }
         Err(failure) => {
             tracing::error!(device = %claimed, error = %failure, "device ingest storage failed");
             error(

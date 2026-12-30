@@ -15,6 +15,7 @@ pub mod network;
 pub mod network_diagnosis;
 pub mod network_history;
 pub mod network_speed;
+pub mod platform;
 pub mod pool;
 pub mod retention;
 pub mod rollups;

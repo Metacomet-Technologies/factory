@@ -45,8 +45,12 @@ def shift(value, delta):
             shift(item, delta)
 
 
-def build(variant, session, seq, observed_ms, smart_failed=False, slow_at_ms=None):
+def build(variant, session, seq, observed_ms, smart_failed=False, slow_at_ms=None, platform=False):
     sample = json.loads((FIXTURES / f"{variant}.json").read_text())
+    if platform:
+        block = json.loads((FIXTURES / "platform.json").read_text())
+        shift(block, sample["observed_at_ms"] - block["observed_at_ms"])
+        sample["platform"] = block
     shift(sample, observed_ms - sample["observed_at_ms"])
     sample["session_id"] = session
     sample["seq"] = seq
@@ -91,7 +95,7 @@ def post(sample, *, device="factory-console", credential=None, headers=None, por
         return error.code, parsed, error.headers
 
 
-def run(interval, count, variant, smart_failed=False, slow_at_ms=None):
+def run(interval, count, variant, smart_failed=False, slow_at_ms=None, platform=False):
     session = str(uuid.uuid4())
     credential = token()
     buffer, seq, dropped, backoff = [], 0, 0, 1.0
@@ -99,7 +103,7 @@ def run(interval, count, variant, smart_failed=False, slow_at_ms=None):
     while count is None or seq < count or buffer:
         if (count is None or seq < count) and time.monotonic() >= next_sample:
             seq += 1
-            buffer.append(build(variant, session, seq, int(time.time() * 1000), smart_failed, slow_at_ms))
+            buffer.append(build(variant, session, seq, int(time.time() * 1000), smart_failed, slow_at_ms, platform))
             if len(buffer) > BUFFER:
                 buffer.pop(0)
                 dropped += 1
@@ -140,13 +144,15 @@ def main():
     parser.add_argument("--interval", type=float, default=15.0)
     parser.add_argument("--count", type=int, help="stop after this many samples (default: run until killed)")
     parser.add_argument("--variant", choices=["complete", "unsupported", "partial"], default="complete")
+    parser.add_argument("--platform", action="store_true",
+                        help="add the factory-console platform block (fixtures/devices-ingest/platform.json)")
     parser.add_argument("--smart-failed", action="store_true", help="report SMART failed on every drive")
     parser.add_argument("--slow-age-ms", type=int,
                         help="freeze slow inventory this many ms before start, so it ages past 600000 ms")
     args = parser.parse_args()
     slow_at_ms = None if args.slow_age_ms is None else int(time.time() * 1000) - args.slow_age_ms
     try:
-        run(args.interval, args.count, args.variant, args.smart_failed, slow_at_ms)
+        run(args.interval, args.count, args.variant, args.smart_failed, slow_at_ms, args.platform)
     except KeyboardInterrupt:
         sys.exit(0)
 

@@ -406,6 +406,15 @@ class MaintenanceTest(unittest.TestCase):
                 "nvme_smart_health_information_log": {"unsafe_shutdowns": value}})["unsafe_shutdowns"], value)
         self.assertNotIn("unsafe_shutdowns", module.entry("sda", {}))
 
+    def test_percentage_used_passes_nvme_wear_through_0_to_255(self):
+        module = load_helper()
+        for value in (None, -1, 256, True, 3.5, "3"):
+            self.assertNotIn("percentage_used", module.entry("nvme0n1", {
+                "nvme_smart_health_information_log": {"percentage_used": value}}))
+        for value in (0, 3, 255):
+            self.assertEqual(module.entry("nvme0n1", {
+                "nvme_smart_health_information_log": {"percentage_used": value}})["percentage_used"], value)
+
 
 class KvmTest(unittest.TestCase):
     """kvm-snapshot.py with FACTORY_KVM_COMMAND standing in for SSH to factory-kvm."""

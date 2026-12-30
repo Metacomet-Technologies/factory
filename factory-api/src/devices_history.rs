@@ -38,6 +38,15 @@ pub struct DeviceHistory {
     /// Oldest kvmd sample still held.
     #[serde(default)]
     pub kvm_since_ms: Option<i64>,
+    /// Console platform health (battery, temperatures, throttling, memory pressure,
+    /// OOM kills, failed units, kiosk, SSD wear), live and backfilled samples, in memory
+    /// only like `monitoring`: at most 24 h, empty after a restart. Ranges past 1 h are
+    /// bucketed to about 360 points. Empty for devices that send no platform block.
+    #[serde(default)]
+    pub platform: Vec<crate::platform::PlatformPoint>,
+    /// Oldest platform sample still held.
+    #[serde(default)]
+    pub platform_since_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]

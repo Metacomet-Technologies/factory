@@ -145,6 +145,48 @@ A missing field returns `400 missing_field`.
 Power uses its own observation timestamp for freshness. A fresh sample envelope
 does not make an old power reading current.
 
+### Platform block
+
+`platform` is optional in schema version 1, like `power`: omission or null
+keeps older agents and other devices valid. The factory-console agent sends it
+with every fast sample (about 2 KiB). It carries the readings for
+[the console platform alerts](alerts.md#factory-console-platform-alerts) and
+the kiosk's Laptop health, Kiosk and Laptop history panels. The schema is
+`Platform` in `factory-api/openapi.json`; the example is
+`factory-api/tests/fixtures/devices-ingest/platform.json`.
+
+| Field | Value |
+| --- | --- |
+| `observed_at_ms` | Integer UTC ms, no newer than the sample's |
+| `kernel` | `uname -r`, at most 256 bytes, or null |
+| `battery` | `cycle_count`, `full`, `full_design`, `unit` (`uAh` or `uWh`), `health_percent` (0 to 200, one decimal) from the first `type=Battery` supply |
+| `charge_limit` | `percent` (0 to 100) and `source` path: applesmc `battery_charge_limit`, else `charge_control_end_threshold`; read only |
+| `cpu_package` | Metric in `C`: coretemp `Package id 0` |
+| `chassis_fans` | At most 8 named metrics in `rpm`, applesmc fans only (never amdgpu) |
+| `gpu_temperature` | Metric in `C`: amdgpu `temp1` (edge) |
+| `throttling` | `core_events`, `package_events`: `thermal_throttle` counts since boot, each core and package counted once |
+| `memory_pressure` | `/proc/pressure/memory` `some` and `full` (avg10/60/300 in 0 to 100, `total_us`) |
+| `t2` | At most 16 `components` with `name`, `present`, `detail`: `t2bce_core`, `t2bce_vhci`, `applesmc`, `fans`, `keyboard`, `sensors` |
+| `oom_kills` | `count`: `oom_kill` from `/proc/vmstat` since boot |
+| `units` | At most 64 `failed` units with `name` and `unit_file_state`; transient units are left out |
+| `ssd` | At most 16 entries per SMART snapshot drive: `kernel`, `percentage_used` (0 to 255), `unsafe_shutdowns` |
+| `kiosk` | `browser_running`, `browser_user`, `app_host`, `panel`, `panel_status`, `panel_dpms`, `backlight`, `backlight_percent` (0 to 100), `screen_on` |
+
+Every sub-block has `availability` and `detail` with the usual meanings, and an
+unavailable sub-block carries null readings. The agent reads all of it
+unprivileged inside its existing sandbox: no root helper, capability or
+writable path was added. A reading out of range becomes `error` on that
+sub-block only, and the server refuses a block the agent would have changed
+that way with `400 invalid_metric` at the sub-block path, or a malformed block
+with `400 invalid_field` `platform`.
+
+factory-api keeps the newest block in `/v1/devices/{id}` (`device.platform`)
+and a 24 h in-memory chart series, live and backfilled alike, in
+`/v1/devices/{id}/history` (`platform`, `platform_since_ms`; at most 360
+points). `/v1/devices/{id}` also reports `dashboard_refresh`: the last dashboard
+fetch factory-api served to the device's tailnet address. Alerts read only the
+live block.
+
 ### Units and ranges
 
 Each field has one fixed unit string. A different unit is
@@ -1466,7 +1508,7 @@ while factory-api is down.
 | Setting | Default | Change with |
 | --- | --- | --- |
 | Queue file | `$STATE_DIRECTORY/queue.db` | `--queue PATH` or `FACTORY_DEVICES_QUEUE` |
-| Size cap | 256 MiB (268435456 bytes) | `--queue-max-bytes N` or `FACTORY_DEVICES_QUEUE_MAX_BYTES` |
+| Size cap | 384 MiB (402653184 bytes) | `--queue-max-bytes N` or `FACTORY_DEVICES_QUEUE_MAX_BYTES` |
 | Synced samples kept | 24 h | fixed |
 | Unsynced samples kept | 7 days | fixed |
 | Retention timer | every 5 min and at start | fixed |
@@ -1478,8 +1520,9 @@ only when none is left the oldest synced ones. The file uses 16 KiB pages,
 `auto_vacuum=INCREMENTAL` and WAL with the shared settings
 (`synchronous=NORMAL`, `journal_size_limit` 64 MiB). Each pass ends with
 `PRAGMA incremental_vacuum` and `PRAGMA wal_checkpoint(TRUNCATE)`, so freed
-pages leave the file. A console sample is about 4 to 5 KiB, so 7 days unsent
-plus 24 h synced is about 230 MiB, inside the cap.
+pages leave the file. A console sample is about 7 KiB with its
+[platform block](#platform-block) (about 2 KiB of that), so 7 days unsent plus
+24 h synced is about 330 MiB, inside the cap.
 
 An agent restart keeps the queue: the new process sends its own first sample
 live, then the previous run's unsent samples as backlog with their original

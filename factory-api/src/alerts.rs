@@ -72,6 +72,34 @@ const FILL_SAMPLES: u32 = 3;
 /// PiKVM alerts: it is a satellite, and its being off is the fleet's info notice.
 const KVM_TEMPERATURE: &str = "devices:factory-kvm:kvmd:temperature";
 const KVM_THROTTLING: &str = "devices:factory-kvm:kvmd:throttling";
+/// Console platform alerts (docs/alerts.md, "Console platform"). Each key is
+/// `devices:{device_id}:{suffix}`; satellites only warn. All of them hold while the
+/// device is offline or its live sample is stale, and never read backfilled samples.
+const PLATFORM_ALERTS: [&str; 6] = [
+    "battery:health_drop",
+    "t2:drivers",
+    "cooling:fan_stopped",
+    "kernel:oom",
+    "systemd:failed:",
+    "kiosk:liveness",
+];
+/// Battery health (full ÷ design) at least 5 points under the baseline for 30 min of
+/// live samples opens; 30 min within 3 points clears. The baseline rises with any
+/// higher reading and re-anchors after 30 days without an open alert, so slow aging
+/// never alerts.
+const BATTERY_DROP_POINTS: f64 = 5.0;
+const BATTERY_CLEAR_POINTS: f64 = 3.0;
+const BATTERY_HOLD_MS: i64 = 30 * 60_000;
+const BATTERY_REBASE_MS: i64 = 30 * 24 * 3_600_000;
+/// Three consecutive 15 s samples with a T2 piece missing that was seen before.
+const T2_HOLD_MS: i64 = 30_000;
+/// An applesmc chassis fan at 0 rpm with the CPU package at or above 70 °C in four
+/// consecutive samples opens; four samples with every fan spinning clear.
+const FAN_HOT_C: f64 = 70.0;
+const FAN_HOLD_MS: i64 = 45_000;
+/// Kiosk: browser gone, screen off, or no dashboard fetch for 5 min, for 2 min.
+const KIOSK_REFRESH_MS: i64 = 5 * 60_000;
+const KIOSK_HOLD_MS: i64 = 2 * 60_000;
 pub const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 /// Meter sync runs every 30 s; ten missed cycles is a gap.
 const METER_GAP_MS: i64 = 5 * 60_000;
@@ -334,6 +362,33 @@ struct Stored {
     /// Fans that have reported a nonzero speed, keyed `devices:<fan name>`, with the
     /// first speed seen. Headers that always read 0 rpm never get here.
     fans: BTreeMap<String, f64>,
+    /// Platform alert memory per remote device id.
+    platform: BTreeMap<String, PlatformMarks>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PlatformMarks {
+    battery: Option<BatteryBaseline>,
+    /// T2 components the device has reported present; only these can go missing.
+    t2_seen: BTreeSet<String>,
+    oom: Option<OomMark>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BatteryBaseline {
+    health_percent: f64,
+    cycle_count: Option<i64>,
+    set_at_ms: i64,
+}
+
+/// The kernel OOM kill count of the last live sample. Kills already counted when the
+/// first sample arrived are history and never alert.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct OomMark {
+    boot_id: String,
+    count: i64,
+    last_kill_ms: Option<i64>,
 }
 
 /// How far kernel lines have been read. Lines at or before `after_us` (the first
@@ -423,6 +478,15 @@ pub struct Engine {
     dirty: bool,
 }
 
+/// (device id, suffix) of a console platform alert key.
+fn platform_alert(key: &str) -> Option<(&str, &str)> {
+    let (device, rest) = key.strip_prefix("devices:")?.split_once(':')?;
+    PLATFORM_ALERTS
+        .iter()
+        .any(|suffix| rest.starts_with(suffix))
+        .then_some((device, rest))
+}
+
 fn one_line(text: &str, limit: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.chars().count() <= limit {
@@ -444,6 +508,9 @@ fn duration(ms: i64) -> String {
 }
 fn backoff(attempts: u32) -> i64 {
     (30_000_i64 << attempts.saturating_sub(1).min(10)).min(MAX_BACKOFF_MS)
+}
+fn reading_or_dash<T: std::fmt::Display>(value: Option<T>) -> String {
+    value.map_or_else(|| "—".into(), |v| v.to_string())
 }
 fn reading<T: std::fmt::Display>(value: Option<T>, unit: &str) -> String {
     value.map_or_else(|| "unknown".into(), |v| format!("{v}{unit}"))
@@ -617,6 +684,7 @@ impl Message {
                 }
             }
         } else {
+            let platform_title;
             let (title, details) = match key {
                 "meter:sync" => (
                     "Meter sync gap",
@@ -637,6 +705,20 @@ impl Message {
                     ("systemd unit restart loop", summary)
                 }
                 _ if key.starts_with("devices:fan:") => ("Fan stopped", summary),
+                _ if platform_alert(key).is_some() => {
+                    let (device, rest) = platform_alert(key).unwrap_or_default();
+                    platform_title = match rest {
+                        "battery:health_drop" => format!("Battery health dropped on {device}"),
+                        "t2:drivers" => format!("T2 drivers missing on {device}"),
+                        "cooling:fan_stopped" => {
+                            format!("Chassis fan stopped while hot on {device}")
+                        }
+                        "kernel:oom" => format!("OOM kill on {device}"),
+                        "kiosk:liveness" => format!("Kiosk not live on {device}"),
+                        _ => format!("systemd unit failed on {device}"),
+                    };
+                    (platform_title.as_str(), summary)
+                }
                 KVM_TEMPERATURE => ("factory-kvm over temperature", summary),
                 KVM_THROTTLING => ("factory-kvm throttling", summary),
                 _ if key.starts_with("devices:fs:") && key.ends_with(":filling") => {
@@ -685,9 +767,11 @@ impl Message {
                 key.starts_with("devices:factory-kvm:kvmd:")
                     .then_some(crate::kvm::DEVICE_ID)
             })
+            .or_else(|| platform_alert(key).map(|(device, _)| device))
             .unwrap_or("factory-gpu");
         let (path, page) = if key.starts_with("node:")
             || key.starts_with("devices:factory-kvm:kvmd:")
+            || platform_alert(key).is_some()
             || key.starts_with("gpu:")
             || key.starts_with("kernel:")
             || key.starts_with("systemd:")
@@ -1857,7 +1941,330 @@ impl Engine {
             }
         }
         self.fan_findings(&mut out, prefix, label, input.fans.as_ref());
+        if let Some(id) = prefix
+            .strip_prefix("devices:")
+            .and_then(|rest| rest.strip_suffix(':'))
+            .filter(|id| !id.is_empty())
+        {
+            let live = input.platform.as_ref().filter(|_| !node_offline);
+            self.platform_findings(&mut out, now, id, label, live);
+        }
         out
+    }
+
+    /// The console platform alerts for one remote device (PLATFORM_ALERTS). `input` is
+    /// None while the device is offline or its live sample is stale or lacks the block;
+    /// every alert then holds as it is.
+    fn platform_findings(
+        &mut self,
+        out: &mut Findings,
+        now: i64,
+        id: &str,
+        label: &str,
+        input: Option<&crate::platform::AlertInput>,
+    ) {
+        use crate::devices::Availability::Available;
+        let prefix = format!("devices:{id}:");
+        let stale = crate::devices_ingest::REMOTE_STALE_MS;
+        let at = input.map(|i| i.platform.observed_at_ms);
+        let timed = |engine: &mut Self,
+                     out: &mut Findings,
+                     key: String,
+                     reading: Option<(bool, bool)>,
+                     timing: (i64, i64),
+                     summary: String| {
+            let reading = at.zip(reading).map(|(at, (fire, clear))| (at, fire, clear));
+            if let Some(verdict) = engine.device_timed(
+                &key,
+                now,
+                reading,
+                (timing.0, timing.1, stale),
+                AlertSeverity::Warning,
+                summary,
+            ) {
+                out.insert(key, verdict);
+            }
+        };
+        let mut marks = self.stored.platform.get(id).cloned().unwrap_or_default();
+        let before = format!("{marks:?}");
+
+        // Sharp battery health drop against the stored baseline.
+        let key = format!("{prefix}battery:health_drop");
+        let open = self.alert_open(&key);
+        let battery = input.and_then(|i| {
+            let b = &i.platform.battery;
+            (b.availability == Available)
+                .then_some(b.health_percent)
+                .flatten()
+                .map(|h| (i.platform.observed_at_ms, h, b.cycle_count))
+        });
+        if let Some((at, health, cycles)) = battery {
+            let rebase = match &marks.battery {
+                None => true,
+                Some(base) => {
+                    health > base.health_percent
+                        || (!open
+                            && at - base.set_at_ms >= BATTERY_REBASE_MS
+                            && health > base.health_percent - BATTERY_DROP_POINTS)
+                }
+            };
+            if rebase {
+                marks.battery = Some(BatteryBaseline {
+                    health_percent: health,
+                    cycle_count: cycles,
+                    set_at_ms: at,
+                });
+            }
+        }
+        let (reading, summary) = match (battery, &marks.battery) {
+            (Some((_, health, cycles)), Some(base)) => (
+                Some((
+                    health <= base.health_percent - BATTERY_DROP_POINTS,
+                    health >= base.health_percent - BATTERY_CLEAR_POINTS,
+                )),
+                format!(
+                    "{label}battery health {health:.1}% of design, {:.1} points under its {:.1}% baseline (cycles {} then, {} now); alerts at {BATTERY_DROP_POINTS:.0} points for 30 min",
+                    base.health_percent - health,
+                    base.health_percent,
+                    reading_or_dash(base.cycle_count),
+                    reading_or_dash(cycles),
+                ),
+            ),
+            _ => (None, String::new()),
+        };
+        timed(
+            self,
+            out,
+            key,
+            reading,
+            (BATTERY_HOLD_MS, BATTERY_HOLD_MS),
+            summary,
+        );
+
+        // T2 drivers: a piece seen present on this device is missing now.
+        let t2 = input.filter(|i| i.platform.t2.availability == Available);
+        let mut missing = vec![];
+        if let Some(i) = t2 {
+            for component in &i.platform.t2.components {
+                if component.present {
+                    marks.t2_seen.insert(component.name.clone());
+                }
+            }
+            let components = &i.platform.t2.components;
+            for c in components
+                .iter()
+                .filter(|c| !c.present && marks.t2_seen.contains(&c.name))
+            {
+                missing.push(match &c.detail {
+                    Some(detail) => format!("{} ({detail})", c.name),
+                    None => c.name.clone(),
+                });
+            }
+            for name in &marks.t2_seen {
+                if !components.iter().any(|c| c.name == *name) {
+                    missing.push(format!("{name} (not reported)"));
+                }
+            }
+        }
+        let kernel = t2
+            .and_then(|i| i.platform.kernel.clone())
+            .unwrap_or_else(|| "unknown".into());
+        timed(
+            self,
+            out,
+            format!("{prefix}t2:drivers"),
+            t2.map(|_| (!missing.is_empty(), missing.is_empty())),
+            (T2_HOLD_MS, T2_HOLD_MS),
+            format!(
+                "{label}T2 drivers missing on kernel {kernel}: {}",
+                missing.join(", ")
+            ),
+        );
+
+        // An applesmc chassis fan at 0 rpm while the CPU package is hot.
+        let fans = input.and_then(|i| {
+            let rpm: Vec<(&str, f64)> = i
+                .platform
+                .chassis_fans
+                .iter()
+                .filter_map(|f| Some((f.name.as_str(), f.metric.value?)))
+                .collect();
+            (!rpm.is_empty()).then_some((i.platform.cpu_package.value, rpm))
+        });
+        let (reading, summary) = match &fans {
+            Some((cpu, rpm)) => {
+                let stopped: Vec<&str> = rpm
+                    .iter()
+                    .filter(|(_, rpm)| *rpm <= 0.0)
+                    .map(|(name, _)| *name)
+                    .collect();
+                let hot = cpu.is_some_and(|c| c >= FAN_HOT_C);
+                (
+                    Some((hot && !stopped.is_empty(), stopped.is_empty())),
+                    format!(
+                        "{label}{} at 0 rpm with the CPU package at {} C (at or above {FAN_HOT_C:.0} C for 4 samples); clears when every fan spins",
+                        stopped.join(", "),
+                        cpu.map_or("?".into(), |c| format!("{c:.0}"))
+                    ),
+                )
+            }
+            None => (None, String::new()),
+        };
+        timed(
+            self,
+            out,
+            format!("{prefix}cooling:fan_stopped"),
+            reading,
+            (FAN_HOLD_MS, FAN_HOLD_MS),
+            summary,
+        );
+
+        // Kernel OOM kills since the last live sample of the same boot.
+        let key = format!("{prefix}kernel:oom");
+        let oom = input.and_then(|i| {
+            let o = &i.platform.oom_kills;
+            let count = (o.availability == Available).then_some(o.count).flatten()?;
+            Some((i.boot_id.clone()?, count, i.platform.observed_at_ms))
+        });
+        match oom {
+            Some((boot_id, count, at)) => {
+                let last_kill_ms = match &marks.oom {
+                    // The first reading is a baseline: earlier kills never alert.
+                    None => None,
+                    Some(mark) if mark.boot_id == boot_id && count >= mark.count => {
+                        if count > mark.count {
+                            Some(at)
+                        } else {
+                            mark.last_kill_ms
+                        }
+                    }
+                    Some(mark) if mark.boot_id == boot_id => mark.last_kill_ms,
+                    // A new boot: any count is new kills since that boot.
+                    Some(mark) => {
+                        if count > 0 {
+                            Some(at)
+                        } else {
+                            mark.last_kill_ms
+                        }
+                    }
+                };
+                marks.oom = Some(OomMark {
+                    boot_id,
+                    count,
+                    last_kill_ms,
+                });
+                if last_kill_ms.is_some_and(|t| now.saturating_sub(t) < KERNEL_QUIET_MS) {
+                    out.insert(
+                        key,
+                        Verdict::Fire(
+                            AlertSeverity::Warning,
+                            format!("{label}kernel OOM killer killed a process ({count} OOM kills this boot); clears after 30 min without another"),
+                        ),
+                    );
+                }
+            }
+            None if self.alert_open(&key) => {
+                out.insert(key, Verdict::Hold);
+            }
+            None => {}
+        }
+
+        // Failed systemd units; a unit someone disabled or masked is not expected to run.
+        let units_prefix = format!("{prefix}systemd:failed:");
+        let units = input.filter(|i| i.platform.units.availability == Available);
+        let failed: BTreeSet<String> = units
+            .map(|i| {
+                i.platform
+                    .units
+                    .failed
+                    .iter()
+                    .filter(|u| {
+                        !matches!(u.unit_file_state.as_deref(), Some("disabled" | "masked"))
+                    })
+                    .map(|u| format!("{units_prefix}{}", one_line(&u.name, 160)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if units.is_some() {
+            // A unit that stopped failing before its minute starts that minute again.
+            self.pending_since.retain(|key, _| {
+                !key.starts_with(&units_prefix) || key.ends_with(":clear") || failed.contains(key)
+            });
+        }
+        let open: Vec<String> = self
+            .stored
+            .active
+            .iter()
+            .filter(|o| o.key.starts_with(&units_prefix))
+            .map(|o| o.key.clone())
+            .collect();
+        for key in failed
+            .iter()
+            .chain(open.iter().filter(|k| !failed.contains(*k)))
+        {
+            let unit = key[units_prefix.len()..].to_string();
+            let failing = failed.contains(key);
+            timed(
+                self,
+                out,
+                key.clone(),
+                units.map(|_| (failing, !failing)),
+                (UNIT_FAILED_MS, UNIT_RECOVERED_MS),
+                format!("{label}systemd unit {unit} failed"),
+            );
+        }
+
+        // Kiosk liveness: browser, screen and a recent dashboard fetch.
+        let kiosk = input.filter(|i| i.platform.kiosk.availability == Available);
+        let (reading, summary) = match kiosk {
+            Some(i) => {
+                let k = &i.platform.kiosk;
+                let age = i
+                    .dashboard
+                    .as_ref()
+                    .filter(|d| d.availability == Available)
+                    .map(|d| now.saturating_sub(d.last_refresh_ms.unwrap_or(d.tracking_since_ms)));
+                let stale_fetch = age.map(|age| age >= KIOSK_REFRESH_MS);
+                let mut problems = vec![];
+                if k.browser_running == Some(false) {
+                    problems.push("kiosk browser not running".to_string());
+                }
+                if k.screen_on == Some(false) {
+                    problems.push(format!(
+                        "screen off ({} {}, DPMS {}, backlight {})",
+                        k.panel.as_deref().unwrap_or("panel"),
+                        k.panel_status.as_deref().unwrap_or("unknown"),
+                        k.panel_dpms.as_deref().unwrap_or("unknown"),
+                        k.backlight_percent
+                            .map_or("unknown".into(), |p| format!("{p:.0}%"))
+                    ));
+                }
+                if let (Some(true), Some(age)) = (stale_fetch, age) {
+                    problems.push(format!("no dashboard fetch for {}", duration(age)));
+                }
+                let clear = k.browser_running == Some(true)
+                    && k.screen_on == Some(true)
+                    && stale_fetch == Some(false);
+                (
+                    Some((!problems.is_empty(), clear)),
+                    format!("{label}{}", problems.join("; ")),
+                )
+            }
+            None => (None, String::new()),
+        };
+        timed(
+            self,
+            out,
+            format!("{prefix}kiosk:liveness"),
+            reading,
+            (KIOSK_HOLD_MS, KIOSK_HOLD_MS),
+            summary,
+        );
+
+        if format!("{marks:?}") != before {
+            self.stored.platform.insert(id.into(), marks);
+            self.dirty = true;
+        }
     }
     fn network_findings(&self, now: i64, input: &NetworkAlertInput) -> Findings {
         let mut out = Findings::new();
@@ -2965,6 +3372,7 @@ mod tests {
             name: name.into(),
             satellite: false,
             tailscale_ip: None,
+            tailscale_ips: vec![],
             online,
             last_seen_ms: None,
             os: None,
@@ -6318,6 +6726,7 @@ mod tests {
             name: "factory-kvm".into(),
             satellite: true,
             tailscale_ip: None,
+            tailscale_ips: vec![],
             online: kvm_online,
             last_seen_ms: None,
             os: None,
@@ -6490,5 +6899,448 @@ mod tests {
         run(&mut engine, &mut store, &mut at, &[(cool, true)]).await;
         assert!(open(&engine).is_empty());
         assert_eq!(kvm_posts(&slack), (2, 2));
+    }
+
+    /// A healthy factory-console platform block, as the agent sends it.
+    fn console_platform(at: i64) -> crate::platform::Platform {
+        let metric = |value: f64, unit: &str| json!({"value": value, "unit": unit, "observed_at_ms": at, "availability": "available", "detail": null});
+        let components: Vec<Value> = [
+            "t2bce_core",
+            "t2bce_vhci",
+            "applesmc",
+            "fans",
+            "keyboard",
+            "sensors",
+        ]
+        .iter()
+        .map(|n| json!({"name": n, "present": true, "detail": null}))
+        .collect();
+        serde_json::from_value(json!({
+            "observed_at_ms": at,
+            "kernel": "7.2.9-2-t2-resolute",
+            "battery": {"availability": "available", "cycle_count": 193, "full": 7603000, "full_design": 8790000, "unit": "uAh", "health_percent": 86.5, "detail": null},
+            "charge_limit": {"availability": "available", "percent": 100.0, "source": "/sys/bus/acpi/devices/APP0001:00/battery_charge_limit", "detail": null},
+            "cpu_package": metric(51.0, "C"),
+            "chassis_fans": [
+                {"name": "applesmc fan1", "metric": metric(1834.0, "rpm")},
+                {"name": "applesmc fan2", "metric": metric(1693.0, "rpm")}
+            ],
+            "gpu_temperature": metric(52.0, "C"),
+            "throttling": {"availability": "available", "core_events": 8, "package_events": 7, "detail": null},
+            "memory_pressure": {"availability": "available", "some": {"avg10": 0.0, "avg60": 0.0, "avg300": 0.0, "total_us": 1}, "full": null, "detail": null},
+            "t2": {"availability": "available", "components": components, "detail": null},
+            "oom_kills": {"availability": "available", "count": 2, "detail": null},
+            "units": {"availability": "available", "failed": [], "detail": null},
+            "ssd": [],
+            "kiosk": {"availability": "available", "browser_running": true, "browser_user": "console", "app_host": "factory-gpu.bearded-pompano.ts.net", "panel": "eDP-1", "panel_status": "connected", "panel_dpms": "On", "backlight": "gmux_backlight", "backlight_percent": 8.2, "screen_on": true, "detail": null}
+        }))
+        .unwrap()
+    }
+
+    /// factory-console's live sample at `at` with `edit` applied, online or not, and
+    /// a dashboard last fetched at `fetched` (None: address unknown).
+    fn console_signals(
+        at: i64,
+        online: bool,
+        fetched: Option<i64>,
+        edit: &dyn Fn(&mut crate::platform::Platform),
+    ) -> Signals {
+        let mut platform = console_platform(at);
+        edit(&mut platform);
+        let dashboard = crate::platform::DashboardRefresh {
+            availability: if fetched.is_some() {
+                crate::devices::Availability::Available
+            } else {
+                crate::devices::Availability::Unsupported
+            },
+            last_refresh_ms: fetched,
+            tracking_since_ms: T0 - 3_600_000,
+            detail: None,
+        };
+        let input = crate::devices::DeviceAlertInput {
+            fast_success_ms: Some(at),
+            platform: Some(crate::platform::AlertInput {
+                boot_id: Some("boot-a".into()),
+                dashboard: Some(dashboard),
+                platform,
+            }),
+            ..Default::default()
+        };
+        Signals {
+            devices: Some(Default::default()),
+            remote_devices: vec![("factory-console".into(), input)],
+            ..fleet(at, online, true)
+        }
+    }
+
+    fn platform_open(engine: &Engine) -> Vec<(String, String)> {
+        engine
+            .view()
+            .active
+            .iter()
+            .filter(|a| platform_alert(&a.key).is_some())
+            .map(|a| (a.key.clone(), a.summary.clone()))
+            .collect()
+    }
+
+    /// Live 15 s samples from `from` (inclusive) to `to` (exclusive); returns `to`.
+    fn console_run(
+        engine: &mut Engine,
+        from: i64,
+        to: i64,
+        edit: &dyn Fn(&mut crate::platform::Platform),
+    ) -> i64 {
+        let mut at = from;
+        while at < to {
+            engine.evaluate(at, &console_signals(at, true, Some(at), edit));
+            at += 15_000;
+        }
+        to
+    }
+
+    fn quiet_engine() -> Engine {
+        Engine::load(Config {
+            state_path: None,
+            channel: "C-test".into(),
+            slack_url: "http://127.0.0.1:1/api".into(),
+            token: None,
+            ..Config::default()
+        })
+    }
+
+    #[test]
+    fn battery_health_drop_needs_five_points_for_thirty_minutes_and_clears_within_three() {
+        let mut engine = quiet_engine();
+        let key = "devices:factory-console:battery:health_drop";
+        let health =
+            |h: f64| move |p: &mut crate::platform::Platform| p.battery.health_percent = Some(h);
+        // Baseline 86.5. 4.9 points down for an hour is not sharp enough.
+        let at = console_run(&mut engine, T0, T0 + MIN, &health(86.5));
+        let at = console_run(&mut engine, at, at + 60 * MIN, &health(81.6));
+        assert!(platform_open(&engine).is_empty());
+        // 5.0 points: not at 29 min 45 s, open at 30 min.
+        let start = at;
+        let at = console_run(&mut engine, at, start + 30 * MIN, &health(81.5));
+        assert!(platform_open(&engine).is_empty());
+        let at = console_run(&mut engine, at, at + 15_000, &health(81.5));
+        let open = platform_open(&engine);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].0, key);
+        assert!(
+            open[0]
+                .1
+                .contains("81.5% of design, 5.0 points under its 86.5% baseline"),
+            "{}",
+            open[0].1
+        );
+        // 3.1 points under holds it open however long; 3.0 for 30 min clears it.
+        let at = console_run(&mut engine, at, at + 60 * MIN, &health(83.4));
+        assert_eq!(platform_open(&engine).len(), 1);
+        let start = at;
+        let at = console_run(&mut engine, at, start + 30 * MIN, &health(83.5));
+        assert_eq!(platform_open(&engine).len(), 1);
+        console_run(&mut engine, at, at + 15_000, &health(83.5));
+        assert!(platform_open(&engine).is_empty());
+        assert_eq!(engine.view().recent[0].key, key);
+    }
+
+    #[test]
+    fn battery_baseline_rises_with_better_readings_and_slow_aging_never_alerts() {
+        let mut engine = quiet_engine();
+        let health =
+            |h: f64| move |p: &mut crate::platform::Platform| p.battery.health_percent = Some(h);
+        // A higher reading raises the baseline: 87.0, then 82.0 is 5 points under it.
+        let at = console_run(&mut engine, T0, T0 + MIN, &health(86.5));
+        let at = console_run(&mut engine, at, at + MIN, &health(87.0));
+        console_run(&mut engine, at, at + 31 * MIN, &health(82.0));
+        assert_eq!(platform_open(&engine).len(), 1);
+        let mut engine = quiet_engine();
+        // 4 points a month for three months: each month re-anchors, nothing opens.
+        let mut at = T0;
+        for month in 0..3 {
+            let h = 86.5 - 4.0 * month as f64;
+            engine.evaluate(at, &console_signals(at, true, Some(at), &health(h)));
+            at = console_run(
+                &mut engine,
+                at + 30 * 24 * 60 * MIN,
+                at + 30 * 24 * 60 * MIN + 31 * MIN,
+                &health(h - 4.0),
+            );
+        }
+        assert!(platform_open(&engine).is_empty());
+    }
+
+    #[test]
+    fn t2_drivers_alert_only_for_pieces_seen_before_on_the_third_sample() {
+        let mut engine = quiet_engine();
+        let missing = |names: &'static [&'static str]| {
+            move |p: &mut crate::platform::Platform| {
+                for c in &mut p.t2.components {
+                    if names.contains(&c.name.as_str()) {
+                        c.present = false;
+                        c.detail = Some("module not loaded".into());
+                    }
+                }
+            }
+        };
+        // The keyboard was never detected here: it can never alert.
+        let at = console_run(&mut engine, T0, T0 + 10 * MIN, &missing(&["keyboard"]));
+        assert!(platform_open(&engine).is_empty());
+        // After a kernel update t2bce_vhci and applesmc are gone: two samples hold,
+        // the third opens.
+        let at = console_run(
+            &mut engine,
+            at,
+            at + 30_000,
+            &missing(&["keyboard", "t2bce_vhci", "applesmc"]),
+        );
+        assert!(platform_open(&engine).is_empty());
+        let at = console_run(
+            &mut engine,
+            at,
+            at + 15_000,
+            &missing(&["keyboard", "t2bce_vhci", "applesmc"]),
+        );
+        assert_eq!(
+            platform_open(&engine),
+            [(
+                "devices:factory-console:t2:drivers".to_string(),
+                "factory-console: T2 drivers missing on kernel 7.2.9-2-t2-resolute: t2bce_vhci (module not loaded), applesmc (module not loaded)".to_string()
+            )]
+        );
+        // Back: two good samples hold, the third clears.
+        let at = console_run(&mut engine, at, at + 30_000, &missing(&["keyboard"]));
+        assert_eq!(platform_open(&engine).len(), 1);
+        console_run(&mut engine, at, at + 15_000, &missing(&["keyboard"]));
+        assert!(platform_open(&engine).is_empty());
+    }
+
+    #[test]
+    fn chassis_fan_at_zero_alerts_only_while_hot_and_clears_only_when_it_spins() {
+        let mut engine = quiet_engine();
+        let fan = |rpm: f64, cpu: f64| {
+            move |p: &mut crate::platform::Platform| {
+                p.chassis_fans[1].metric.value = Some(rpm);
+                p.cpu_package.value = Some(cpu);
+            }
+        };
+        // 0 rpm at 69.9 C is not hot; the amdgpu fan is never in this list.
+        let at = console_run(&mut engine, T0, T0 + 10 * MIN, &fan(0.0, 69.9));
+        assert!(platform_open(&engine).is_empty());
+        let at = console_run(&mut engine, at, at + 45_000, &fan(0.0, 70.0));
+        assert!(
+            platform_open(&engine).is_empty(),
+            "three hot samples are not enough"
+        );
+        let at = console_run(&mut engine, at, at + 15_000, &fan(0.0, 70.0));
+        let open = platform_open(&engine);
+        assert_eq!(open[0].0, "devices:factory-console:cooling:fan_stopped");
+        assert!(
+            open[0].1.starts_with(
+                "factory-console: applesmc fan2 at 0 rpm with the CPU package at 70 C"
+            ),
+            "{}",
+            open[0].1
+        );
+        // Cooling down with the fan still stopped is no recovery.
+        let at = console_run(&mut engine, at, at + 10 * MIN, &fan(0.0, 45.0));
+        assert_eq!(platform_open(&engine).len(), 1);
+        let at = console_run(&mut engine, at, at + 45_000, &fan(1200.0, 45.0));
+        assert_eq!(platform_open(&engine).len(), 1);
+        console_run(&mut engine, at, at + 15_000, &fan(1200.0, 45.0));
+        assert!(platform_open(&engine).is_empty());
+    }
+
+    #[test]
+    fn oom_kills_alert_on_new_kills_only_and_clear_after_thirty_quiet_minutes() {
+        let mut engine = quiet_engine();
+        let kills = |n: i64| move |p: &mut crate::platform::Platform| p.oom_kills.count = Some(n);
+        // Kills before the first reading are history.
+        let at = console_run(&mut engine, T0, T0 + 10 * MIN, &kills(2));
+        assert!(platform_open(&engine).is_empty());
+        let kill_at = at;
+        let at = console_run(&mut engine, at, at + 15_000, &kills(3));
+        let open = platform_open(&engine);
+        assert_eq!(open[0].0, "devices:factory-console:kernel:oom");
+        assert!(open[0].1.contains("3 OOM kills this boot"), "{}", open[0].1);
+        let at = console_run(&mut engine, at, kill_at + 30 * MIN, &kills(3));
+        assert_eq!(platform_open(&engine).len(), 1);
+        let at = console_run(&mut engine, at, at + 15_000, &kills(3));
+        assert!(platform_open(&engine).is_empty());
+        // A new boot with a kill already counted is a new kill.
+        let mut signals = console_signals(at, true, Some(at), &kills(1));
+        if let Some(input) = &mut signals.remote_devices[0].1.platform {
+            input.boot_id = Some("boot-b".into());
+        }
+        engine.evaluate(at, &signals);
+        assert_eq!(platform_open(&engine).len(), 1);
+    }
+
+    #[test]
+    fn failed_units_alert_after_a_minute_except_disabled_ones() {
+        let mut engine = quiet_engine();
+        let failed = |units: &'static [(&'static str, &'static str)]| {
+            move |p: &mut crate::platform::Platform| {
+                p.units.failed = units
+                    .iter()
+                    .map(|(name, state)| crate::platform::FailedUnit {
+                        name: (*name).into(),
+                        unit_file_state: Some((*state).into()),
+                    })
+                    .collect();
+            }
+        };
+        let both: &[(&str, &str)] = &[
+            ("amp-runner.service", "disabled"),
+            ("foo.service", "enabled"),
+        ];
+        let at = console_run(&mut engine, T0, T0 + MIN, &failed(both));
+        assert!(platform_open(&engine).is_empty());
+        let at = console_run(&mut engine, at, at + 15_000, &failed(both));
+        assert_eq!(
+            platform_open(&engine),
+            [(
+                "devices:factory-console:systemd:failed:foo.service".to_string(),
+                "factory-console: systemd unit foo.service failed".to_string()
+            )]
+        );
+        let disabled: &[(&str, &str)] = &[("amp-runner.service", "disabled")];
+        let at = console_run(&mut engine, at, at + 2 * MIN, &failed(disabled));
+        assert_eq!(platform_open(&engine).len(), 1);
+        console_run(&mut engine, at, at + 15_000, &failed(disabled));
+        assert!(platform_open(&engine).is_empty());
+    }
+
+    #[test]
+    fn kiosk_liveness_checks_browser_screen_and_dashboard_fetches() {
+        let mut engine = quiet_engine();
+        let browser_gone =
+            |p: &mut crate::platform::Platform| p.kiosk.browser_running = Some(false);
+        let at = console_run(&mut engine, T0, T0 + 2 * MIN, &browser_gone);
+        assert!(platform_open(&engine).is_empty());
+        let at = console_run(&mut engine, at, at + 15_000, &browser_gone);
+        assert_eq!(
+            platform_open(&engine),
+            [(
+                "devices:factory-console:kiosk:liveness".to_string(),
+                "factory-console: kiosk browser not running".to_string()
+            )]
+        );
+        let at = console_run(&mut engine, at, at + 2 * MIN + 15_000, &|_| {});
+        assert!(platform_open(&engine).is_empty());
+        // Browser and screen fine, but the dashboard stopped fetching 5 min ago.
+        let fetched = at - 5 * MIN;
+        let mut t = at;
+        while t <= at + 2 * MIN {
+            engine.evaluate(t, &console_signals(t, true, Some(fetched), &|_| {}));
+            t += 15_000;
+        }
+        let open = platform_open(&engine);
+        assert!(
+            open[0].1.contains("no dashboard fetch for 7 min"),
+            "{open:?}"
+        );
+        // An unknown address proves nothing: the alert holds instead of clearing.
+        for _ in 0..20 {
+            engine.evaluate(t, &console_signals(t, true, None, &|_| {}));
+            t += 15_000;
+        }
+        assert_eq!(platform_open(&engine).len(), 1);
+        // A blank screen with a 4 min 59 s old fetch is still a failure, for the screen.
+        let screen_off = |p: &mut crate::platform::Platform| {
+            p.kiosk.screen_on = Some(false);
+            p.kiosk.panel_dpms = Some("Off".into());
+        };
+        let mut engine = quiet_engine();
+        let mut t = T0;
+        while t <= T0 + 2 * MIN {
+            engine.evaluate(
+                t,
+                &console_signals(t, true, Some(t - 5 * MIN + 1_000), &screen_off),
+            );
+            t += 15_000;
+        }
+        assert_eq!(
+            platform_open(&engine)[0].1,
+            "factory-console: screen off (eDP-1 connected, DPMS Off, backlight 8%)"
+        );
+    }
+
+    #[test]
+    fn offline_or_stale_console_never_fires_and_holds_what_is_open() {
+        let mut engine = quiet_engine();
+        let everything_bad = |p: &mut crate::platform::Platform| {
+            p.battery.health_percent = Some(10.0);
+            p.oom_kills.count = Some(99);
+            p.cpu_package.value = Some(95.0);
+            p.chassis_fans[0].metric.value = Some(0.0);
+            for c in &mut p.t2.components {
+                c.present = false;
+            }
+            p.units.failed = vec![crate::platform::FailedUnit {
+                name: "foo.service".into(),
+                unit_file_state: Some("enabled".into()),
+            }];
+            p.kiosk.browser_running = Some(false);
+        };
+        // Healthy and online first, so every baseline exists.
+        let at = console_run(&mut engine, T0, T0 + MIN, &|_| {});
+        // Offline for two hours with every reading bad: nothing opens.
+        let mut t = at;
+        while t < at + 120 * MIN {
+            engine.evaluate(t, &console_signals(t, false, Some(t), &everything_bad));
+            t += 15_000;
+        }
+        assert!(platform_open(&engine).is_empty());
+        // Online but its sample is stale (no live platform input): nothing opens.
+        let stale = Signals {
+            devices: Some(Default::default()),
+            remote_devices: vec![("factory-console".into(), Default::default())],
+            ..fleet(t, true, true)
+        };
+        engine.evaluate(t + 10 * MIN, &stale);
+        assert!(platform_open(&engine).is_empty());
+        // Live again with a fan stopped while hot: it opens, then going offline holds
+        // it, and only live samples with every fan spinning clear it.
+        let hot = |p: &mut crate::platform::Platform| {
+            p.cpu_package.value = Some(95.0);
+            p.chassis_fans[0].metric.value = Some(0.0);
+        };
+        let t = console_run(&mut engine, t + 11 * MIN, t + 12 * MIN, &hot);
+        assert_eq!(platform_open(&engine).len(), 1);
+        engine.evaluate(
+            t + 30 * MIN,
+            &console_signals(t + 30 * MIN, false, Some(t), &|_| {}),
+        );
+        engine.evaluate(t + 31 * MIN, &stale);
+        assert_eq!(platform_open(&engine).len(), 1);
+    }
+
+    #[test]
+    fn platform_alerts_name_the_console_and_link_its_device_page() {
+        let message = Message::alert(
+            "devices:factory-console:t2:drivers",
+            "factory-console: T2 drivers missing on kernel 7.3.0: applesmc (module not loaded)",
+        );
+        assert_eq!(message.title, "T2 drivers missing on factory-console");
+        let payload = message.payload(
+            &Config::default(),
+            "devices:factory-console:t2:drivers",
+            T0,
+            "warning",
+            None,
+        );
+        let context = payload.to_string();
+        assert!(
+            context.contains("factory-console · devices:factory-console:t2:drivers"),
+            "{context}"
+        );
+        assert!(
+            context.contains("/devices/factory-console|Open devices page"),
+            "{context}"
+        );
+        // The phase-1 console keys keep their messages.
+        assert_eq!(platform_alert("devices:factory-console:telemetry"), None);
+        assert_eq!(platform_alert("devices:fan:applesmc fan1"), None);
     }
 }

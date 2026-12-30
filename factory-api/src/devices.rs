@@ -297,6 +297,10 @@ pub struct HostSnapshot {
     pub maintenance: Maintenance,
     pub collector: CollectorHealth,
     pub health: HealthReport,
+    /// Console platform health from the devices agent (docs/devices.md). Absent for
+    /// factory-gpu, factory-kvm and agents that do not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<crate::platform::Platform>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -318,6 +322,10 @@ pub struct DeviceView {
     /// (docs/devices.md). Null for every other device.
     #[serde(default)]
     pub kvm: Option<crate::kvm::KvmView>,
+    /// When factory-api last saw this device's browser fetch dashboard data. Null
+    /// unless the device reports a kiosk (`device.platform.kiosk`).
+    #[serde(default)]
+    pub dashboard_refresh: Option<crate::platform::DashboardRefresh>,
     /// True for a satellite node (`satellite = true` in the fleet config): optional
     /// to the factory, so its problems only warn and its being off is expected.
     #[serde(default)]
@@ -487,6 +495,9 @@ pub struct DeviceAlertInput {
     pub unsafe_shutdowns: BTreeMap<String, u64>,
     /// factory-gpu only; None when the fan readings are unreadable or stale.
     pub fans: Option<FanSample>,
+    /// A remote device's platform block while its live sample is fresh; None otherwise,
+    /// which holds the platform alerts. Backfilled samples never reach it.
+    pub platform: Option<crate::platform::AlertInput>,
 }
 
 fn rank(status: HealthStatus) -> u8 {
@@ -806,6 +817,7 @@ pub fn unavailable(now: i64) -> DeviceView {
             status: HealthStatus::Unknown,
             reasons: vec![],
         },
+        platform: None,
     };
     let mut view = DeviceView {
         generated_at_ms: now,
@@ -815,6 +827,7 @@ pub fn unavailable(now: i64) -> DeviceView {
         ingest: None,
         monitoring: None,
         kvm: None,
+        dashboard_refresh: None,
         satellite: false,
     };
     view.device.health = assess(&view.device, now);
@@ -1017,6 +1030,16 @@ impl DeviceView {
                 })
                 .collect(),
             fans: self.fan_sample(now),
+            platform: self
+                .device
+                .platform
+                .clone()
+                .filter(|_| sample_fresh && self.ingest.is_some())
+                .map(|platform| crate::platform::AlertInput {
+                    boot_id: self.device.identity.boot_id.clone(),
+                    dashboard: self.dashboard_refresh.clone(),
+                    platform,
+                }),
         }
     }
 
@@ -1111,6 +1134,11 @@ fn read_limited(path: &Path, timeout: Duration) -> Result<Vec<u8>, ProbeError> {
 fn read_text(path: &Path, timeout: Duration) -> Result<String, ProbeError> {
     let bytes = read_limited(path, timeout)?;
     String::from_utf8(bytes).map_err(|_| ProbeError::Malformed)
+}
+
+/// `read_text` for platform.rs. Err(true) means permission denied.
+pub(crate) fn read_text_within(path: &Path, timeout: Duration) -> Result<String, bool> {
+    read_text(path, timeout).map_err(|error| matches!(error, ProbeError::Denied))
 }
 
 fn availability_of(error: &ProbeError) -> Availability {
@@ -2699,6 +2727,7 @@ pub fn sample_timeout(
             status: HealthStatus::Unknown,
             reasons: vec![],
         },
+        platform: None,
     };
     host.health = assess(&host, at);
     if inputs.gpu.is_none() {
@@ -2712,6 +2741,7 @@ pub fn sample_timeout(
         ingest: None,
         monitoring: None,
         kvm: None,
+        dashboard_refresh: None,
         satellite: false,
     }
 }

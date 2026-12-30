@@ -354,6 +354,12 @@ pub fn node(config: &NodeConfig, status: &Value) -> Node {
         tailscale_ip: peer
             .and_then(|p| p["TailscaleIPs"][0].as_str())
             .map(str::to_owned),
+        tailscale_ips: peer
+            .and_then(|p| p["TailscaleIPs"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|ip| ip.as_str().map(str::to_owned))
+            .collect(),
         online: peer.and_then(|p| p["Online"].as_bool()).unwrap_or(false),
         last_seen_ms: peer
             .and_then(|p| p["LastSeen"].as_str())

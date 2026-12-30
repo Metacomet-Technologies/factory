@@ -220,6 +220,39 @@ fleet reporting factory-kvm offline neither opens nor clears either alert:
 open alerts hold, and a missing reading breaks a run, so recovery needs 3 real
 readings. Details are in [devices.md](devices.md#phase-3-factory-kvm).
 
+### factory-console platform alerts
+
+factory-console is a satellite, so these six keys are warnings and its being
+off is only the fleet's `node:factory-console` notice. They read the
+`platform` block of the console's newest live sample
+([devices-ingest.md](devices-ingest.md#platform-block)). Batch-backfilled
+samples never reach them. While the console is offline, its sample is stale
+(45 s), or a reading is not `available`, every open alert holds and nothing
+opens or clears; a gap restarts a pending timer. The engine runs every 30 s,
+so a hold can take up to 30 s longer than written. Slack titles name the
+console, and the link opens `/devices/factory-console`.
+
+| Key | Opens when | Clears when |
+| --- | --- | --- |
+| `devices:factory-console:battery:health_drop` | battery health (full ÷ design capacity) is 5 points or more under the stored baseline for 30 min | health is back within 3 points of the baseline for 30 min |
+| `devices:factory-console:t2:drivers` | a T2 piece seen present before is missing for 30 s (3 samples): `t2bce_core`, `t2bce_vhci` or `applesmc` not live in `/sys/module`, no readable applesmc fan, no Apple keyboard, or no readable coretemp sensor | every piece is present again for 30 s |
+| `devices:factory-console:cooling:fan_stopped` | an applesmc chassis fan reads 0 rpm while the CPU package is 70 °C or more for 45 s (4 samples); the amdgpu fan is never used | every applesmc fan spins for 45 s |
+| `devices:factory-console:kernel:oom` | `oom_kill` in `/proc/vmstat` rises within a boot, or a new boot starts with kills; the first reading ever stored is only a baseline | 30 min pass without another kill |
+| `devices:factory-console:systemd:failed:<unit>` | the unit is `failed` for 1 min; a disabled or masked unit is ignored | 2 min not failed |
+| `devices:factory-console:kiosk:liveness` | for 2 min: the kiosk Chrome is not running, the internal panel is off (disconnected, disabled, DPMS not `On`, or backlight 0 or blanked), or factory-api has seen no dashboard fetch from the console for 5 min | 2 min with the browser running, the screen on and a fetch within 5 min |
+
+The battery baseline starts at the first reading, rises with any higher
+reading, and re-anchors to the current reading after 30 days when no alert is
+open and the reading is within 5 points, so slow aging never alerts. A dashboard
+fetch is any successful `GET /v1/...` or `/version.json` that Tailscale Serve
+forwards from one of the console's tailnet addresses; factory-api records it
+without probing anything. Until factory-api knows the console's address, the
+fetch check is `unsupported` and the alert uses only the browser and screen.
+The battery baseline, the T2 pieces seen present, and the OOM count and boot
+live in the alert state file (`platform` per device), so a factory-api restart
+neither re-alerts old kills nor forgets the baseline. Dashboard fetches are kept
+in memory: after a restart the 5 min starts again from the restart.
+
 ### Unclean shutdown notice (MET-217)
 
 Each drive's first `unsafe_shutdowns` observation records a baseline without

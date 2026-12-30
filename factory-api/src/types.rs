@@ -97,6 +97,10 @@ pub struct Node {
     /// Optional to normal operations (factory-console): offline is not a failure.
     pub satellite: bool,
     pub tailscale_ip: Option<String>,
+    /// Every tailnet address of the node, IPv4 and IPv6. Not served; factory-api
+    /// matches the node's dashboard fetches against them.
+    #[serde(skip)]
+    pub tailscale_ips: Vec<String>,
     pub online: bool,
     pub last_seen_ms: Option<i64>,
     pub os: Option<String>,

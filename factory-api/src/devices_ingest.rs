@@ -272,6 +272,20 @@ impl Reader {
         }))
     }
 
+    /// The optional `platform` block; `platform::validate` holds its rules.
+    fn platform(
+        &self,
+        root: &Map<String, Value>,
+    ) -> Result<Option<crate::platform::Platform>, Rejection> {
+        let Some(value) = root.get("platform").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        object(value, "platform")?;
+        crate::platform::validate(value, self.sample_at)
+            .map(Some)
+            .map_err(|(code, field, message)| bad(code, &field, message))
+    }
+
     fn not_newer(&self, at: i64, path: &str) -> Result<i64, Rejection> {
         if at > self.sample_at {
             let name = join(path, "observed_at_ms");
@@ -934,6 +948,7 @@ fn parse_value(root: &Value, path_id: &str, received_at_ms: i64) -> Result<Sampl
             status: HealthStatus::Unknown,
             reasons: vec![],
         },
+        platform: reader.platform(root)?,
     };
     Ok(Sample {
         device_id,
@@ -1031,6 +1046,9 @@ pub struct DeviceSampleV1 {
     pub cooling: Cooling,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power: Option<Power>,
+    /// Console platform health (docs/devices-ingest.md, "Platform block"). Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<crate::platform::Platform>,
     pub maintenance: SampleMaintenance,
     pub collector: CollectorHealth,
 }
@@ -1123,6 +1141,9 @@ pub struct Remote {
     changes: VecDeque<i64>,
     conflict_until: i64,
     conflict_hosts: Option<(String, String)>,
+    /// Tailnet addresses its accepted live samples came from (Tailscale Serve's
+    /// X-Forwarded-For), newest last; they identify its dashboard browser.
+    addresses: Vec<std::net::IpAddr>,
 }
 
 impl Remote {
@@ -1179,6 +1200,11 @@ pub struct Registry {
     ingest: tokio::sync::Mutex<()>,
     devices: tokio::sync::RwLock<BTreeMap<String, Remote>>,
     rate: std::sync::Mutex<HashMap<String, (f64, i64)>>,
+    /// Platform chart history per device, 24 h in memory.
+    platform: std::sync::Mutex<BTreeMap<String, crate::platform::History>>,
+    /// Last successful dashboard fetch per tailnet address (crate::platform::DashboardRefresh).
+    dashboards: std::sync::Mutex<HashMap<std::net::IpAddr, i64>>,
+    started_ms: i64,
 }
 
 impl Registry {
@@ -1188,7 +1214,94 @@ impl Registry {
             ingest: Default::default(),
             devices: Default::default(),
             rate: Default::default(),
+            platform: Default::default(),
+            dashboards: Default::default(),
+            started_ms: crate::now_ms(),
         }
+    }
+
+    /// A successful dashboard fetch from `address`. Bounded: the oldest address goes
+    /// once 256 are held.
+    pub fn note_dashboard(&self, address: std::net::IpAddr, now: i64) {
+        let mut seen = self.dashboards.lock().expect("dashboards lock");
+        seen.insert(address, now);
+        if seen.len() > 256
+            && let Some(oldest) = seen.iter().min_by_key(|(_, at)| **at).map(|(a, _)| *a)
+        {
+            seen.remove(&oldest);
+        }
+    }
+
+    /// The address an accepted live sample of `device_id` came from.
+    pub async fn note_address(&self, device_id: &str, address: std::net::IpAddr) {
+        let mut devices = self.devices.write().await;
+        let remote = devices.entry(device_id.into()).or_default();
+        if remote.addresses.last() != Some(&address) {
+            remote.addresses.retain(|a| *a != address);
+            remote.addresses.push(address);
+            if remote.addresses.len() > 4 {
+                remote.addresses.remove(0);
+            }
+        }
+    }
+
+    /// When the device's browser last fetched dashboard data. `extra` holds the fleet's
+    /// tailnet addresses for it, which cover a browser on another address family.
+    pub async fn dashboard_refresh(
+        &self,
+        device_id: &str,
+        extra: Vec<std::net::IpAddr>,
+    ) -> crate::platform::DashboardRefresh {
+        let mut addresses = self
+            .devices
+            .read()
+            .await
+            .get(device_id)
+            .map(|r| r.addresses.clone())
+            .unwrap_or_default();
+        addresses.extend(extra);
+        let seen = self.dashboards.lock().expect("dashboards lock");
+        let last = addresses.iter().filter_map(|a| seen.get(a)).max().copied();
+        crate::platform::DashboardRefresh {
+            availability: if addresses.is_empty() {
+                Availability::Unsupported
+            } else {
+                Availability::Available
+            },
+            last_refresh_ms: last,
+            tracking_since_ms: self.started_ms,
+            detail: if addresses.is_empty() {
+                Some("the device's tailnet address is not known yet".into())
+            } else if last.is_none() {
+                Some("no dashboard fetch from this device since factory-api started".into())
+            } else {
+                None
+            },
+        }
+    }
+
+    fn record_platform(&self, host: &HostSnapshot) {
+        if host.platform.is_some() {
+            self.platform
+                .lock()
+                .expect("platform history lock")
+                .entry(host.device_id.clone())
+                .or_default()
+                .record(host);
+        }
+    }
+
+    /// Platform chart points since `since` and the oldest one held.
+    pub fn platform_history(
+        &self,
+        device_id: &str,
+        since: i64,
+        range_ms: i64,
+    ) -> (Vec<crate::platform::PlatformPoint>, Option<i64>) {
+        let held = self.platform.lock().expect("platform history lock");
+        held.get(device_id)
+            .map(|h| (h.points(since, range_ms), h.since_ms()))
+            .unwrap_or_default()
     }
 
     /// Token bucket: 4 per second, burst 8. Err is the Retry-After in seconds.
@@ -1276,24 +1389,65 @@ impl crate::AppState {
         now: i64,
     ) -> Vec<(String, devices::DeviceAlertInput)> {
         let devices = self.remote.devices.read().await;
-        self.remote
+        let views = self
+            .remote
             .tokens
             .devices()
             .into_iter()
             .map(|id| {
-                let input = match devices.get(&id).and_then(|r| r.current.as_ref()) {
-                    Some(view) => view.alert_input(now),
-                    None => unknown(&id, now, Remote::default().ingest_view()).alert_input(now),
-                };
-                (id, input)
+                let view = devices.get(&id).and_then(|r| r.current.clone());
+                (id, view)
             })
-            .collect()
+            .collect::<Vec<_>>();
+        drop(devices);
+        let mut inputs = Vec::new();
+        for (id, view) in views {
+            let input = match view {
+                Some(view) => self.with_dashboard(view).await.alert_input(now),
+                None => unknown(&id, now, Remote::default().ingest_view()).alert_input(now),
+            };
+            inputs.push((id, input));
+        }
+        inputs
+    }
+
+    /// The fleet's tailnet addresses for `device_id`.
+    async fn fleet_addresses(&self, device_id: &str) -> Vec<std::net::IpAddr> {
+        self.fleet
+            .read()
+            .await
+            .nodes
+            .iter()
+            .find(|node| node.name == device_id)
+            .map(|node| {
+                node.tailscale_ips
+                    .iter()
+                    .chain(&node.tailscale_ip)
+                    .filter_map(|ip| ip.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A view that reports a kiosk gets factory-api's record of its dashboard fetches.
+    async fn with_dashboard(&self, mut view: DeviceView) -> DeviceView {
+        if view.device.platform.is_some() {
+            let id = view.device.device_id.clone();
+            let extra = self.fleet_addresses(&id).await;
+            view.dashboard_refresh = Some(self.remote.dashboard_refresh(&id, extra).await);
+        }
+        view
+    }
+
+    pub async fn remote_view(&self, device_id: &str, now: i64) -> DeviceView {
+        let view = self.remote.view(device_id, now).await;
+        self.with_dashboard(view).await
     }
 
     pub async fn remote_views(&self, now: i64) -> Vec<DeviceView> {
         let mut views = Vec::new();
         for id in self.remote.tokens.devices() {
-            views.push(self.remote.view(&id, now).await);
+            views.push(self.remote_view(&id, now).await);
         }
         views
     }
@@ -1365,6 +1519,9 @@ impl crate::AppState {
         host.maintenance.services = services;
         host.health = devices::assess_within(&host, received_at_ms, REMOTE_STALE_MS);
         let synchronized = self.require_clock().is_ok() && sample.clock_synchronized();
+        if synchronized {
+            self.remote.record_platform(&host);
+        }
         let history_written = if synchronized {
             let stored = crate::devices_history::StoredSample::from_host(&host);
             self.db
@@ -1402,6 +1559,7 @@ impl crate::AppState {
                     ingest: Some(remote.ingest_view()),
                     monitoring: None,
                     kvm: None,
+                    dashboard_refresh: None,
                     satellite: false,
                 };
                 remote.current = Some(view.clone());
@@ -1409,7 +1567,7 @@ impl crate::AppState {
             })
         };
         if let Some(view) = &view {
-            let mut frame = view.clone();
+            let mut frame = self.with_dashboard(view.clone()).await;
             frame.satellite = self.is_satellite(&frame.device.device_id);
             self.emit("devices.sample", &frame);
         }
@@ -1466,6 +1624,8 @@ impl crate::AppState {
                     } else if !(server_clock && sample.clock_synchronized()) {
                         result.reason = Some("clock_unsynchronized".into());
                     } else {
+                        // Charts only: backfill never reaches current state or alerts.
+                        self.remote.record_platform(&sample.host);
                         slots.push(index);
                         rows.push(devices_history::StoredSample::from_host(&sample.host));
                     }
@@ -1505,7 +1665,90 @@ mod tests {
     pub const COMPLETE: &str = include_str!("../tests/fixtures/devices-ingest/complete.json");
     pub const PARTIAL: &str = include_str!("../tests/fixtures/devices-ingest/partial.json");
     pub const UNSUPPORTED: &str = include_str!("../tests/fixtures/devices-ingest/unsupported.json");
+    const PLATFORM: &str = include_str!("../tests/fixtures/devices-ingest/platform.json");
     const AT: i64 = 1_792_238_415_180;
+
+    #[test]
+    fn optional_platform_is_preserved_and_held_to_its_contract() {
+        let with = |change: &dyn Fn(&mut Value)| {
+            edit(COMPLETE, |v| {
+                v["platform"] = serde_json::from_str(PLATFORM).unwrap();
+                change(&mut v["platform"]);
+            })
+        };
+        let sample = parse(&with(&|_| {}), "factory-console", AT).unwrap();
+        let platform = sample.host.platform.unwrap();
+        assert_eq!(
+            serde_json::to_value(&platform).unwrap(),
+            serde_json::from_str::<Value>(PLATFORM).unwrap()
+        );
+        assert!(
+            parse(COMPLETE.as_bytes(), "factory-console", AT)
+                .unwrap()
+                .host
+                .platform
+                .is_none()
+        );
+        // Each case is a value conform would change, rejected at its own path.
+        for (change, code, field) in [
+            (
+                (|p: &mut Value| p["battery"]["health_percent"] = 200.5.into()) as fn(&mut Value),
+                "invalid_metric",
+                "platform.battery",
+            ),
+            (
+                |p| p["charge_limit"]["percent"] = 101.into(),
+                "invalid_metric",
+                "platform.charge_limit",
+            ),
+            (
+                |p| p["kiosk"]["availability"] = "error".into(),
+                "invalid_metric",
+                "platform.kiosk.app_host",
+            ),
+            (
+                |p| p["chassis_fans"][1]["metric"]["unit"] = "C".into(),
+                "invalid_metric",
+                "platform.chassis_fans[1].metric.unit",
+            ),
+            (
+                |p| p["observed_at_ms"] = (AT + 1_000).into(),
+                "invalid_metric",
+                "platform.observed_at_ms",
+            ),
+            (
+                |p| p["ssd"][0]["percentage_used"] = 256.into(),
+                "invalid_metric",
+                "platform.ssd[0]",
+            ),
+            (
+                |p| p["oom_kills"]["count"] = 1.5.into(),
+                "invalid_field",
+                "platform",
+            ),
+            (
+                |p| {
+                    p.as_object_mut().unwrap().remove("kiosk");
+                },
+                "invalid_field",
+                "platform",
+            ),
+        ] {
+            let error = parse(&with(&change), "factory-console", AT).unwrap_err();
+            assert_eq!(
+                (error.code, error.field.as_deref()),
+                (code, Some(field)),
+                "{}",
+                error.message
+            );
+        }
+        // Inclusive limits: 255 % used and a 200 % battery are inside the contract.
+        let edge = with(&|p| {
+            p["ssd"][0]["percentage_used"] = 255.into();
+            p["battery"]["health_percent"] = 200.into();
+        });
+        assert!(parse(&edge, "factory-console", AT).is_ok());
+    }
 
     fn edit(fixture: &str, change: impl FnOnce(&mut Value)) -> Vec<u8> {
         let mut value: Value = serde_json::from_str(fixture).unwrap();
@@ -1597,6 +1840,7 @@ mod tests {
             ),
             monitoring: None,
             kvm: None,
+            dashboard_refresh: None,
             satellite: false,
         };
         assert!(view.alert_input(at).power.is_some());
@@ -1653,6 +1897,7 @@ mod tests {
                     ingest: None,
                     monitoring: None,
                     kvm: None,
+                    dashboard_refresh: None,
                     satellite: false,
                 },
                 AT + 15_000 + REMOTE_STALE_MS + 1,

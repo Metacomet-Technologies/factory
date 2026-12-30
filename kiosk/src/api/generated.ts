@@ -508,12 +508,41 @@ export interface components {
       seq?: number | null;
       session_id?: string | null;
     };
+    /**
+     * @description The first `type=Battery` power supply. `full` and `full_design` are µAh
+     *     (`charge_*`) or µWh (`energy_*`); `unit` says which.
+     */
+    BatteryHealth: {
+      availability: components["schemas"]["Availability"];
+      /** Format: int64 */
+      cycle_count?: number | null;
+      detail?: string | null;
+      /** Format: int64 */
+      full?: number | null;
+      /** Format: int64 */
+      full_design?: number | null;
+      /**
+       * Format: double
+       * @description `full / full_design × 100`, 0 to 200.
+       */
+      health_percent?: number | null;
+      /** @description `uAh` or `uWh`. */
+      unit?: string | null;
+    };
     Burst: {
       /** Format: int32 */
       received: number;
       rtt?: components["schemas"]["Rtt"] | null;
       /** Format: int32 */
       sent: number;
+    };
+    /** @description The firmware charge ceiling, read only. `source` names the attribute. */
+    ChargeLimit: {
+      availability: components["schemas"]["Availability"];
+      detail?: string | null;
+      /** Format: double */
+      percent?: number | null;
+      source?: string | null;
     };
     ClearedAlert: {
       /** Format: int64 */
@@ -559,6 +588,23 @@ export interface components {
       temperature: components["schemas"]["Metric"];
       utilization: components["schemas"]["Metric"];
     };
+    /**
+     * @description factory-api's own record of the dashboard a device shows: when its browser last
+     *     fetched dashboard data (any successful `GET /v1/…` or `/version.json` from one of
+     *     the device's tailnet addresses, as Tailscale Serve reports them). Server-owned.
+     */
+    DashboardRefresh: {
+      /** @description `unsupported` until the device's address is known. */
+      availability: components["schemas"]["Availability"];
+      detail?: string | null;
+      /** Format: int64 */
+      last_refresh_ms?: number | null;
+      /**
+       * Format: int64
+       * @description factory-api start: no refresh before it is known.
+       */
+      tracking_since_ms: number;
+    };
     DeviceHistory: {
       device_id: string;
       /** Format: int64 */
@@ -585,6 +631,18 @@ export interface components {
        * @description Oldest host monitoring collection still held.
        */
       monitoring_since_ms?: number | null;
+      /**
+       * @description Console platform health (battery, temperatures, throttling, memory pressure,
+       *     OOM kills, failed units, kiosk, SSD wear), live and backfilled samples, in memory
+       *     only like `monitoring`: at most 24 h, empty after a restart. Ranges past 1 h are
+       *     bucketed to about 360 points. Empty for devices that send no platform block.
+       */
+      platform?: components["schemas"]["PlatformPoint"][];
+      /**
+       * Format: int64
+       * @description Oldest platform sample still held.
+       */
+      platform_since_ms?: number | null;
       points: components["schemas"]["DevicePoint"][];
       range: string;
     };
@@ -652,6 +710,7 @@ export interface components {
        * @description Device wall clock (Unix ms) when the fast sample was taken.
        */
       observed_at_ms: number;
+      platform?: components["schemas"]["Platform"] | null;
       power?: components["schemas"]["Power"] | null;
       /**
        * Format: int64
@@ -683,6 +742,7 @@ export interface components {
       satellite?: boolean;
     };
     DeviceView: {
+      dashboard_refresh?: components["schemas"]["DashboardRefresh"] | null;
       device: components["schemas"]["HostSnapshot"];
       /** Format: int64 */
       generated_at_ms: number;
@@ -719,6 +779,18 @@ export interface components {
     ErrorDetail: {
       code: string;
       message: string;
+    };
+    FailedUnit: {
+      name: string;
+      /** @description systemd `UnitFileState`, such as `enabled`, `static` or `disabled`. */
+      unit_file_state?: string | null;
+    };
+    /** @description `systemctl list-units --state=failed`, without transient `systemd-run` units. */
+    FailedUnits: {
+      availability: components["schemas"]["Availability"];
+      detail?: string | null;
+      /** @description At most 64. */
+      failed: components["schemas"]["FailedUnit"][];
     };
     Family: {
       family: string;
@@ -991,6 +1063,7 @@ export interface components {
       network: components["schemas"]["Network"];
       /** Format: int64 */
       observed_at_ms: number;
+      platform?: components["schemas"]["Platform"] | null;
       power?: components["schemas"]["Power"] | null;
     };
     IngestResult: {
@@ -1056,6 +1129,26 @@ export interface components {
       count: number;
       /** @description systemd unit, else syslog identifier, else command. */
       name: string;
+    };
+    /** @description The kiosk browser (`--kiosk` Chrome or Chromium) and the internal panel. */
+    KioskState: {
+      /** @description Host of the browser's `--app=` URL. */
+      app_host?: string | null;
+      availability: components["schemas"]["Availability"];
+      backlight?: string | null;
+      /** Format: double */
+      backlight_percent?: number | null;
+      browser_running?: boolean | null;
+      browser_user?: string | null;
+      detail?: string | null;
+      /** @description Internal panel connector, such as `eDP-1`. */
+      panel?: string | null;
+      /** @description DRM `dpms`, such as `On`. */
+      panel_dpms?: string | null;
+      /** @description DRM `status`, such as `connected`. */
+      panel_status?: string | null;
+      /** @description Panel connected, enabled, DPMS On, backlight above 0 and not blanked. */
+      screen_on?: boolean | null;
     };
     /** @enum {string} */
     KvmAvailability:
@@ -1552,6 +1645,80 @@ export interface components {
       /** Format: int64 */
       observed_at_ms: number;
     };
+    /** @description Kernel OOM-killer kills since boot (`oom_kill` in `/proc/vmstat`). */
+    OomKills: {
+      availability: components["schemas"]["Availability"];
+      /** Format: int64 */
+      count?: number | null;
+      detail?: string | null;
+    };
+    Platform: {
+      battery: components["schemas"]["BatteryHealth"];
+      charge_limit: components["schemas"]["ChargeLimit"];
+      /** @description applesmc chassis fans, read every fast sample; never the amdgpu fan. At most 8. */
+      chassis_fans: components["schemas"]["NamedMetric"][];
+      /**
+       * @description coretemp `Package id 0`, read every fast sample (`cpu.temperature` is the slow
+       *     sample's).
+       */
+      cpu_package: components["schemas"]["Metric"];
+      /** @description Discrete GPU (amdgpu) edge temperature. */
+      gpu_temperature: components["schemas"]["Metric"];
+      /** @description Running kernel release (`/proc/sys/kernel/osrelease`). */
+      kernel?: string | null;
+      kiosk: components["schemas"]["KioskState"];
+      /** @description `/proc/pressure/memory`. */
+      memory_pressure: components["schemas"]["PressureResource"];
+      /**
+       * Format: int64
+       * @description Device wall clock when the block was read; not newer than the sample.
+       */
+      observed_at_ms: number;
+      oom_kills: components["schemas"]["OomKills"];
+      /** @description NVMe wear from the SMART snapshot, beside the drive's SMART fields. At most 16. */
+      ssd: components["schemas"]["SsdWear"][];
+      t2: components["schemas"]["T2Drivers"];
+      throttling: components["schemas"]["Throttling"];
+      units: components["schemas"]["FailedUnits"];
+    };
+    /**
+     * @description One sample, or a bucket of them for ranges past 1 h. Event counts are the
+     *     increase since the previous sample of the same boot; null across a reboot.
+     */
+    PlatformPoint: {
+      /** Format: int64 */
+      battery_cycle_count?: number | null;
+      /** Format: double */
+      battery_health_percent?: number | null;
+      /** @description A bucket is false if any sample in it was false. */
+      browser_running?: boolean | null;
+      /** Format: double */
+      charge_limit_percent?: number | null;
+      /** Format: int64 */
+      core_throttle_events?: number | null;
+      /** Format: double */
+      cpu_package_c?: number | null;
+      /**
+       * Format: int64
+       * @description Failed units in the sample; a bucket reports its most.
+       */
+      failed_units?: number | null;
+      /** Format: double */
+      gpu_temp_c?: number | null;
+      /** Format: double */
+      memory_full_avg10?: number | null;
+      /** Format: double */
+      memory_some_avg10?: number | null;
+      /** Format: int64 */
+      oom_kills?: number | null;
+      /** Format: int64 */
+      package_throttle_events?: number | null;
+      screen_on?: boolean | null;
+      /** Format: double */
+      ssd_percentage_used?: number | null;
+      /** Format: int64 */
+      ts_ms: number;
+    };
     Power: {
       adapter_online?: boolean | null;
       availability: components["schemas"]["Availability"];
@@ -1788,6 +1955,19 @@ export interface components {
       /** Format: double */
       usd: number;
     };
+    SsdWear: {
+      /** @description `unsupported` when the drive's SMART is not passed through. */
+      availability: components["schemas"]["Availability"];
+      detail?: string | null;
+      kernel: string;
+      /**
+       * Format: double
+       * @description NVMe `percentage_used`, 0 to 255; null when the drive does not report it.
+       */
+      percentage_used?: number | null;
+      /** Format: int64 */
+      unsafe_shutdowns?: number | null;
+    };
     StreamEvent: {
       data: unknown;
       /** Format: int64 */
@@ -1811,6 +1991,30 @@ export interface components {
       failed: string[];
       /** @description Services with at least one automatic restart in the last 15 min. */
       restarting: components["schemas"]["RestartingUnit"][];
+    };
+    T2Component: {
+      detail?: string | null;
+      /** @description `t2bce_core`, `t2bce_vhci`, `applesmc`, `fans`, `keyboard` or `sensors`. */
+      name: string;
+      present: boolean;
+    };
+    T2Drivers: {
+      availability: components["schemas"]["Availability"];
+      /** @description At most 16. */
+      components: components["schemas"]["T2Component"][];
+      detail?: string | null;
+    };
+    /**
+     * @description Cumulative thermal throttle events since boot, summed per physical core and per
+     *     package (`/sys/devices/system/cpu/cpu*\/thermal_throttle`).
+     */
+    Throttling: {
+      availability: components["schemas"]["Availability"];
+      /** Format: int64 */
+      core_events?: number | null;
+      detail?: string | null;
+      /** Format: int64 */
+      package_events?: number | null;
     };
     Totals: {
       /** Format: int64 */

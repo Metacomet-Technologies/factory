@@ -22,6 +22,7 @@ import { ResourceState } from "./sections";
 import { GpuDetailsPanels } from "./gpu-details";
 import { HostMonitoringPanels } from "./host-monitoring";
 import { KvmPanels } from "./kvm";
+import { PlatformPanels } from "./platform";
 import { RangeToggle } from "./ui/range-toggle";
 import { Stat, StatGrid } from "./ui/stat";
 import { StatusChip, type Tone } from "./ui/status-chip";
@@ -340,6 +341,20 @@ export default function DevicesPage({
           {kvm && (
             <KvmPanels
               kvm={kvm}
+              history={history}
+              historyLoading={historyLoading}
+              historyError={historyError}
+              range={range}
+              setRange={setRange}
+              now={now}
+            />
+          )}
+
+          {remote && view && host.platform && (
+            <PlatformPanels
+              platform={host.platform}
+              dashboard={view.dashboard_refresh}
+              live={current}
               history={history}
               historyLoading={historyLoading}
               historyError={historyError}
