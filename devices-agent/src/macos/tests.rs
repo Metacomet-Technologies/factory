@@ -230,6 +230,22 @@ fn time_machine_and_runner_report_unsupported_when_absent() {
             .unwrap()
             .contains("(system, loaded, not running)")
     );
+    // factory-mac today: only the supervisor daemon, LaunchAgents empty. With the
+    // listener down the runner is still found, just offline.
+    fs::remove_file(agents.join(format!("{old}.plist"))).unwrap();
+    let running = |_: &str, _: &str| JobState::Running;
+    let up = runner(AT, &paths, running, ps());
+    assert_eq!(
+        (up.availability, up.label.as_deref(), up.detail.as_deref()),
+        (Availability::Available, Some(SUPERVISOR), None)
+    );
+    let listener_down = out("/sbin/launchd\n/usr/bin/python3\n", 0);
+    let down = runner(AT, &paths, running, listener_down);
+    assert_eq!(
+        (down.availability, down.label.as_deref()),
+        (Availability::Available, Some(SUPERVISOR))
+    );
+    assert_eq!((down.online, down.busy), (Some(false), Some(false)));
 }
 
 #[test]

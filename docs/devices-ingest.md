@@ -208,7 +208,7 @@ example is `factory-api/tests/fixtures/devices-ingest/macos.json`.
 | `crashes` | `last_24h` and at most 8 `recent` (`process`, `at_ms`) `.ips`/`.crash` reports, system and CI user |
 | `updates` | `pending`, `restart_required`, at most 8 `titles` from `softwareupdate -l --no-scan` (macOS's cached scan) |
 | `time_machine` | `running`, `last_backup_ms`; `unsupported` when no destination is configured |
-| `runner` | `label` of the runner's launchd job (the one running, else loaded, else installed: `tech.metacomet.factory-mac-runner`, `actions.runner.*` daemons, the CI user's `actions.runner.*` agents), `online` (`Runner.Listener` running), `busy` (`Runner.Worker` running), and in `detail` the other installed runner jobs; `unsupported` without a runner |
+| `runner` | `label` of the runner's launchd job (the one running, else loaded, else installed: `tech.metacomet.factory-mac-runner`, `actions.runner.*` daemons, the CI user's `actions.runner.*` agents), `online` (`Runner.Listener` running), `busy` (`Runner.Worker` running), and in `detail` the other installed runner jobs; with a runner job installed but its listener down it is `available` with `online` false; `unsupported` only without any runner job |
 | `derived_data` | `bytes` in the CI user's `~/Library/Developer/Xcode/DerivedData` |
 | `simulators` | `count` of the CI user's simulator devices |
 
@@ -1622,8 +1622,9 @@ section 1 upload rules and the section 4 queue. It runs as root because
   `--ci-user agent` names the user whose DerivedData, simulators, crash
   reports and GUI launchd domain are read. Runner jobs are found from their
   plists: factory-mac's supervisor daemon
-  `/Library/LaunchDaemons/tech.metacomet.factory-mac-runner.plist` (it runs
-  `/Users/agent/factory-mac-runner/bin/Runner.Listener` as `agent`), GitHub's
+  `/Library/LaunchDaemons/tech.metacomet.factory-mac-runner.plist`
+  (`/usr/bin/python3 /usr/local/lib/factory-mac-runner/factory-mac-runner-supervisor`,
+  which runs `/Users/agent/factory-mac-runner/bin/Runner.Listener` as `agent`), GitHub's
   `actions.runner.*` daemons, and the CI user's older `actions.runner.*`
   LaunchAgent. `launchctl print` (read only) tells which one launchd runs. No
   runner is ever loaded, unloaded, restarted or signalled. FileVault is not
