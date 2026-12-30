@@ -58,7 +58,6 @@ function serve(owns: (path: string) => boolean, answer: () => Promise<Response>)
     "/v1/fleet": data.fleet,
     "/v1/gpu": data.gpu,
     "/v1/ups": { generated_at_ms: Date.now(), current: null, warnings: [] },
-    "/v1/agents": data.agents,
     "/v1/devices": { generated_at_ms: Date.now(), devices: [] },
     "/v1/devices/factory-gpu": siteFixtures().deviceView,
   };

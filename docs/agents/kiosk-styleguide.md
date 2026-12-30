@@ -157,8 +157,8 @@ nothing on the page moves or resizes.
 - Numbers tween through `Stat` (`useAnimatedNumber`, 600 ms) and use
   `tabular-nums`, so a changing digit never changes width.
 - Anything whose content changes size gets a fixed or reserved box: chart
-  heights are fixed in `index.css`, and the request log has one height at
-  every width and scrolls. Status and warning content that comes and goes is
+  heights are fixed in `index.css`, and the request log has a fixed height
+  below 1280 px and fills its grid-sized panel above, and scrolls. Status and warning content that comes and goes is
   always rendered in its reserved slot, never conditionally: the Verdict chip
   list (one row, two on phones; extra chips scroll inside it), each Fleet
   service's detail box (`ServiceDetail`: a fixed one line inline at ≥ 1280 px,
@@ -277,8 +277,8 @@ stacks; numbers get `tabular-nums` from `body`.
   Pro 14" 1512×982, 27" 2560×1440, kiosk 1728×1117.
 - Breakpoints: below 640 px one column. 640–1023 px (landscape phone, iPad
   portrait) two columns: Fleet, GPU (stats beside the chart) and Local LLM
-  full width, UPS and Network side by side, Frontier CLIs and Live requests
-  side by side at their own heights. 1024–1279 px (iPad landscape) puts UPS,
+  full width, UPS and Network side by side, Live requests full width at the
+  bottom. 1024–1279 px (iPad landscape) puts UPS,
   Local LLM and Network in one row. ≥ 1280 px is the kiosk grid; ≥ 1920 px
   keeps it at full width with taller charts. Overview cards narrower than
   560 px (container query on `.panel-link`) pair their readings two across.
@@ -291,12 +291,15 @@ stacks; numbers get `tabular-nums` from `body`.
   `factory` title and an icon for `Topology` (both names stay for screen
   readers), only the current crumb shows and a long one ends in an
   ellipsis.
-- Overview (`/`): `.dashboard-grid`. At ≥1280 px it is three columns plus a
-  1.38fr sidebar, rows `auto auto auto 1fr`: Fleet, GPU, then UPS / Local LLM
-  / Network on one row (the spec draws two columns there; three keeps the
-  overview from scrolling at the kiosk size), with Frontier CLIs and Live
-  requests in the sidebar. Sections with a details page render as `<a
-  className="panel-link">` wrapping a compact `Panel`.
+- Overview (`/`): `.dashboard-grid`. At ≥1280 px it is four equal columns,
+  rows `auto auto auto 1fr`: Fleet, GPU, then UPS / Local LLM / Network on one
+  row (the spec draws two columns there; three keeps the overview from
+  scrolling at the kiosk size), with Live requests alone in the fourth column
+  (the sidebar), top to bottom. Its request log fills the panel, so the main
+  columns set the height. The sidebar is one column wide, not the spec's
+  wider share, so four fleet nodes fit on one row from 1512 px. Sections with
+  a details page render as `<a className="panel-link">` wrapping a compact
+  `Panel`.
 - Details pages (`/ups`, `/llm`, `/network`, `/devices/<id>`): `PageHeader`
   then stacked Panels; the document scrolls there.
 - Navigation: plain `<a href="/…">`; `App.tsx` intercepts same-origin clicks.
@@ -324,9 +327,7 @@ stacks; numbers get `tabular-nums` from `body`.
   samples. Each refresh calls `pulse()` once.
 - A revision bump refetches in place: `useApi` keeps the last response (or
   error) on screen, with `refreshing: true`, until the new one lands. Only a new
-  path or query (a range change) starts from the skeleton. Pushed SSE data
-  that is newer than a held GET (the `agents.usage` snapshot) wins while
-  `refreshing` is true.
+  path or query (a range change) starts from the skeleton.
 - Relative times and countdowns read `now` from App's shared one-second
   `<Clock>`; wrap only the subtree that shows them, never the whole page tree.
 - The stream reconnects on `error`, after 45 s of silence, and on

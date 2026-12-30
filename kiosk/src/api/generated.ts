@@ -1,36 +1,4 @@
 export interface paths {
-  "/v1/agents": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    get: operations["agents"];
-    put?: never;
-    post?: never;
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v1/agents/refresh": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    get?: never;
-    put?: never;
-    post: operations["refresh_agents"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
   "/v1/alerts": {
     parameters: {
       query?: never;
@@ -458,63 +426,6 @@ export interface components {
       opened_at_ms: number;
       severity: components["schemas"]["AlertSeverity"];
       summary: string;
-    };
-    AgentBalance: {
-      /** @description Decimal strings preserve provider precision; amount equals remaining. */
-      amount: string;
-      /** @description Optional pool label; workspace USD has no inferred total. */
-      label?: string | null;
-      remaining: string;
-      total?: string | null;
-      unit: string;
-    };
-    AgentSpendItem: {
-      /** @description USD decimal string with the same precision rules as balance amounts. */
-      amount: string;
-      /** @description Unique within the tool: 1–64 characters from [a-z0-9._ -]. */
-      label: string;
-    };
-    AgentTool: {
-      balance?: components["schemas"]["AgentBalance"] | null;
-      /** @description Amp has independent USD and normalized orb-hour pools. Never sum units. */
-      balances: components["schemas"]["AgentBalance"][];
-      /** @description Cursor cycle spend details in USD; empty for every other tool. */
-      breakdown?: components["schemas"]["AgentSpendItem"][];
-      cli_version?: string | null;
-      note?: string | null;
-      /** Format: int64 */
-      observed_at_ms?: number | null;
-      plan?: string | null;
-      reason?: string | null;
-      /** Format: int64 */
-      reset_credits_available?: number | null;
-      source?: string | null;
-      status: string;
-      tool: string;
-      windows: components["schemas"]["AgentWindow"][];
-    };
-    AgentWindow: {
-      name: string;
-      /** Format: int64 */
-      resets_at_ms?: number | null;
-      /** Format: double */
-      used_percent: number;
-      /** Format: int64 */
-      window_minutes?: number | null;
-    };
-    Agents: {
-      tools: components["schemas"]["AgentTool"][];
-    };
-    AgentsRefresh: {
-      /** Format: int64 */
-      next_allowed_at_ms: number;
-      /** @description Always "accepted"; completion arrives through agents.usage SSE. */
-      status: string;
-    };
-    AgentsRefreshCooldown: {
-      error: components["schemas"]["ErrorDetail"];
-      /** Format: int64 */
-      next_allowed_at_ms: number;
     };
     /** @enum {string} */
     AlertSeverity: "critical" | "warning" | "info";
@@ -1422,7 +1333,7 @@ export interface components {
       ts_ms: number;
       /**
        * @description Named SSE event: gpu.sample, ups.sample, ups.event, network.sample, network.speedtest,
-       *     llm.request, fleet.change, pricing.changed, agents.usage, or devices.sample. ups.sample
+       *     llm.request, fleet.change, pricing.changed, or devices.sample. ups.sample
        *     data is UpsCurrent or null on failure. devices.sample data is a device view, or null when
        *     the collector fails. History is not in the event.
        *     ups.event data is UpsEvent, sent once when an event opens and once when it closes.
@@ -1574,93 +1485,6 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
-  agents: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    requestBody?: never;
-    responses: {
-      /** @description OK */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["Agents"];
-        };
-      };
-    };
-  };
-  refresh_agents: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    requestBody?: never;
-    responses: {
-      /** @description Accepted */
-      202: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["AgentsRefresh"];
-        };
-      };
-      /** @description Invalid request */
-      400: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["ApiError"];
-        };
-      };
-      /** @description Forbidden */
-      403: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["ApiError"];
-        };
-      };
-      /** @description Request too large */
-      413: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["ApiError"];
-        };
-      };
-      /** @description Too many requests */
-      429: {
-        headers: {
-          /** @description Seconds until next refresh, rounded up */
-          "Retry-After"?: number;
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["AgentsRefreshCooldown"];
-        };
-      };
-      /** @description Internal error */
-      500: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["ApiError"];
-        };
-      };
-    };
-  };
   alerts: {
     parameters: {
       query?: never;

@@ -25,7 +25,7 @@ Use `ambient`: `"both"` on the kiosk (default), `"sweep"` on laptops, `"none"` i
 
 ## Voice and copy
 
-- Lowercase for system names (`factory`, `factory-gpu`, `meter-http`). Sentence case for titles ("Local LLM", "Frontier CLIs").
+- Lowercase for system names (`factory`, `factory-gpu`, `meter-http`). Sentence case for titles ("Local LLM", "Live requests").
 - Say what is true and what happens next: "Unable to load this section", "HTTP 503. Retrying on the next refresh."
 - The verdict leads: "3 need attention" or "All systems nominal", then the issues, then "14 other checks OK".
 - Null is an em dash (`—`), never zero. Join facts with ` · `. Units take a space ("9.1 GiB", "62 °C"). Percent on meters ("14% used").

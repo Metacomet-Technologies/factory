@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { agentFixtures, fixtures } from "./fixtures.ts";
+import { fixtures } from "./fixtures.ts";
 import { networkFixtures, siteFixtures, type NetworkMode } from "./site-fixtures.ts";
 import type {
   DeviceRange,
@@ -12,13 +12,6 @@ import type {
 
 const port = Number(process.env.MOCK_PORT ?? 4179);
 const outage = process.env.MOCK_OUTAGE === "1";
-const agentStatus = process.env.MOCK_AGENTS_STATUS ?? (outage ? "unknown" : "ok");
-if (!["ok", "stale", "unknown", "not_tracked"].includes(agentStatus))
-  throw new Error("Invalid MOCK_AGENTS_STATUS");
-// A refresh, like the API's, stamps every tracked tool with a new observation and pushes it on
-// /v1/stream; the next one is allowed 3 minutes later.
-let refreshedAt: number | null = null;
-let nextRefreshAt = 0;
 const streams = new Set<(event: StreamEvent) => void>();
 // Families whose pending reference model was confirmed through POST /v1/pricing/confirm/.
 const confirmed = new Set<string>();
@@ -30,42 +23,11 @@ function pricingView(pricing: ReturnType<typeof fixtures>["pricing"]) {
     }
   return pricing;
 }
-const agents = () => {
-  const data = agentFixtures(agentStatus as Parameters<typeof agentFixtures>[0]);
-  if (refreshedAt !== null && agentStatus === "ok")
-    for (const tool of data.tools) tool.observed_at_ms = refreshedAt;
-  return data;
-};
 const networkMode = (process.env.MOCK_NETWORK ?? "healthy") as NetworkMode;
 if (!["healthy", "degraded", "down"].includes(networkMode)) throw new Error("Invalid MOCK_NETWORK");
 createServer((request, response) => {
   const url = new URL(request.url ?? "/", "http://localhost");
   response.setHeader("Access-Control-Allow-Origin", "*");
-  if (request.method === "POST" && url.pathname === "/v1/agents/refresh") {
-    const now = Date.now();
-    const json = { "Content-Type": "application/json" };
-    if (now < nextRefreshAt) {
-      response
-        .writeHead(429, { ...json, "Retry-After": String(Math.ceil((nextRefreshAt - now) / 1000)) })
-        .end(
-          JSON.stringify({
-            error: { code: "cooldown", message: "usage refresh is cooling down" },
-            next_allowed_at_ms: nextRefreshAt,
-          }),
-        );
-      return;
-    }
-    nextRefreshAt = now + 180_000;
-    setTimeout(() => {
-      refreshedAt = Date.now();
-      const event: StreamEvent = { type: "agents.usage", ts_ms: refreshedAt, data: agents() };
-      for (const send of streams) send(event);
-    }, 1500);
-    response
-      .writeHead(202, json)
-      .end(JSON.stringify({ status: "accepted", next_allowed_at_ms: nextRefreshAt }));
-    return;
-  }
   const confirm = url.pathname.match(/^\/v1\/pricing\/confirm\/([^/]+)$/);
   if (request.method === "POST" && confirm) {
     const family = decodeURIComponent(confirm[1] ?? "");
@@ -122,10 +84,6 @@ createServer((request, response) => {
           },
         });
     }, 5000);
-    const usage = setInterval(
-      () => send({ type: "agents.usage", ts_ms: Date.now(), data: agents() }),
-      15000,
-    );
     const site = setInterval(() => {
       const live = siteFixtures(outage);
       send({ type: "ups.sample", ts_ms: Date.now(), data: live.ups.current ?? null });
@@ -142,7 +100,6 @@ createServer((request, response) => {
       streams.delete(send);
       clearInterval(gpu);
       clearInterval(llm);
-      clearInterval(usage);
       clearInterval(site);
       clearInterval(keepalive);
     });
@@ -185,7 +142,6 @@ createServer((request, response) => {
     "/v1/llm/usage": data.usage,
     "/v1/gpu": data.gpu,
     "/v1/pricing": pricingView(data.pricing),
-    "/v1/agents": agents(),
     "/v1/ups": site.ups,
     "/v1/ups/history": site.upsHistory,
     "/v1/ups/events": site.upsEvents,

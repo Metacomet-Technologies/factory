@@ -69,8 +69,8 @@ Both repository configs remove the old full-argv runner and plugin regexes.
 Both allowlist the exact `/home/agent/.opencode/bin/opencode serve --service`
 command, which interactive opencode leaves running after logout. GPU retains
 `op daemon`, the idle 1Password background process. Both configs allowlist two
-idle Codex daemon processes: the `app-server --managed-daemon` helper started
-by usage collection and its `app-server daemon pid-update-loop` helper. Their
+idle Codex daemon processes: the `app-server --managed-daemon` helper and its
+`app-server daemon pid-update-loop` helper. Their
 versioned release paths are matched as patterns; `codex exec` and other Codex
 app-server forms remain work.
 Inspection shells and `ps` processes remain work, not idle.
@@ -176,8 +176,8 @@ It uses `DefaultDependencies=no` to avoid a cycle with the target enabling it,
 and retains explicit shutdown ordering. It observes rather than repairs
 services. GPU configuration includes meter, Ollama, Amp and operational NUT
 units (not optional/inactive enumerators), plus `factory-api.service` and the
-`factory-usage` and `factory-backup` timers. Console configuration includes
-`amp-runner.service`, `gdm.service` and `factory-backup.timer`.
+`factory-backup` timer. Console configuration includes `gdm.service` and
+`factory-backup.timer`; the console runs no Amp runner.
 If the marker disappears after boot, it clears pending and skip state without
 overwriting the preceding reboot decision. If it remains, pending age survives.
 Time-sync ordering is not itself proof of synchronization; the boolean records

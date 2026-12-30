@@ -418,15 +418,9 @@
   gap: 16px;
 }
 .dashboard-grid > *,
-.sidebar > *,
 .panel-body,
 [data-slot="card-content"] {
   min-width: 0;
-}
-.sidebar {
-  display: grid;
-  align-content: start;
-  gap: 16px;
 }
 
 /* ---- Panel (the card template) ----------------------------------------- */
@@ -634,6 +628,12 @@
 }
 .tile[data-tone="warn"] {
   border-color: color-mix(in oklab, var(--warn) 45%, var(--border));
+}
+/* The tile already tints its ground, so a neutral chip on it ("Off · satellite") keeps only its
+   outline: with its own muted fill too, the muted text fell to 4.4:1 over the dawn scene on
+   phones. */
+.tile .chip[data-tone="neutral"] {
+  background: transparent;
 }
 .node-separator {
   margin: 2px 0;
@@ -1101,85 +1101,23 @@
   gap: 4px;
 }
 
-/* ---- Agents (frontier CLIs) --------------------------------------------- */
-.agent-refresh {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  font-size: 12px;
-  text-align: right;
-}
-.agent-refresh [role="status"] {
-  max-width: 140px;
-  line-height: 16px;
-}
-.agent-refresh button {
-  flex-shrink: 0;
-}
-.agent-list,
+/* ---- Live requests ------------------------------------------------------ */
 .ticker {
   display: grid;
 }
-.agent-list li,
 .ticker li {
   padding: 12px 0;
   border-bottom: 1px solid var(--border);
 }
-.agent-list li:first-child,
 .ticker li:first-child {
   padding-top: 0;
 }
-.agent-list li:last-child,
 .ticker li:last-child {
   border-bottom: 0;
   padding-bottom: 0;
 }
-.agent-list h3,
 .ticker h3 {
   font-size: 13px;
-}
-.agent-list p {
-  margin-top: 4px;
-}
-.agent-heading {
-  row-gap: 0;
-}
-.agent-heading > p {
-  flex-basis: 100%;
-  margin-top: 2px;
-}
-.agent-list .agent-status {
-  font-size: 12px;
-  line-height: 1.6;
-}
-.agent-values {
-  margin-top: 6px;
-  font-size: 12px;
-}
-.agent-stale {
-  color: var(--muted-foreground);
-}
-.agent-window {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 2px 8px;
-  margin-top: 6px;
-}
-.agent-window > .meter {
-  grid-row: 2;
-}
-.agent-window > span:nth-child(3) {
-  grid-column: 2;
-  grid-row: 1;
-}
-.agent-window > span:last-child {
-  grid-column: 2;
-  grid-row: 2;
-}
-.agent-balances {
-  overflow-wrap: anywhere;
 }
 /* Only rows that arrived after mount slide in, so a reconnect never replays the list. */
 .ticker li.fk-new {
@@ -1829,11 +1767,8 @@
   .usage {
     grid-column: 1 / -1;
   }
-  /* Frontier CLIs and Live requests side by side, each at its own height. */
-  .sidebar {
+  .requests {
     grid-column: 1 / -1;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    align-items: start;
   }
   .node-grid {
     grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
@@ -1947,21 +1882,20 @@
   }
   /* Rows hug their content; the spare height falls to the last row, so the ridgeline stays
      open below the panels (docs/design/kiosk-v2/1-patterns.md). The spec's two-column
-     rows 3 become three (UPS, Local LLM, Network) so the Network panel does not add a row;
-     the sidebar keeps the spec's 0.92 / 2.92 share of the width. */
+     rows 3 become three (UPS, Local LLM, Network) so the Network panel does not add a row.
+     Live requests owns the fourth column top to bottom, one column wide, so four fleet
+     nodes fit on one row from 1512 px. */
   .dashboard-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.38fr);
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     grid-template-rows: auto auto auto 1fr;
     gap: 12px;
   }
-  .sidebar {
+  /* Size containment: the panel stretches over rows 1–4 but adds no height of its own, so
+     the main columns alone set the overview's height. */
+  .requests {
     grid-column: 4;
     grid-row: 1 / -1;
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto 1fr;
-    align-content: start;
-    align-items: stretch;
-    gap: 12px;
+    contain: size;
   }
   .fleet {
     grid-column: 1 / 4;
@@ -2076,50 +2010,12 @@
   .model-table td {
     padding-block: 4px;
   }
-  .agent-list li {
-    padding-block: 3px;
-  }
-  .agent-list .agent-status {
-    line-height: 1.4;
-  }
-  /* Six tools must fit beside the main column: empty windows and balance share one line. */
-  .agent-values {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0 12px;
-  }
-  .agent-values > .agent-window {
-    flex-basis: 100%;
-  }
-  .agent-list .agent-heading > p {
-    flex-basis: auto;
-    margin-top: 0;
-  }
-  .agent-list p,
-  .agent-values,
-  .agent-window {
-    margin-top: 2px;
-  }
-  .agent-window {
-    grid-template-columns: 76px minmax(20px, 1fr) 66px 96px;
-    gap: 8px;
-  }
-  .agent-window > span {
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .agent-window > .meter,
-  .agent-window > span:nth-child(3),
-  .agent-window > span:last-child {
-    grid-column: auto;
-    grid-row: auto;
-  }
-  .agent-window > span:last-child {
-    text-align: right;
-  }
-  [role="log"] {
-    height: 40px;
+  /* The panel's height comes from the main grid, so the log fills it and still never
+     resizes with its rows. */
+  .requests [role="log"] {
+    flex: 1 1 0;
+    height: auto;
+    min-height: 0;
   }
 }
 @media (max-width: 639px) {

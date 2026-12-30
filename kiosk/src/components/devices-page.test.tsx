@@ -368,7 +368,6 @@ describe("remote devices", () => {
             "/v1/gpu": data.gpu,
             "/v1/ups": { generated_at_ms: 1, current: null, warnings: [] },
             "/v1/pricing": data.pricing,
-            "/v1/agents": data.agents,
             "/v1/devices": { generated_at_ms: 1, devices: [] },
             "/v1/devices/factory-console": served,
             "/v1/devices/factory-console/history": {
@@ -509,7 +508,6 @@ describe("remote devices", () => {
           "/v1/gpu": data.gpu,
           "/v1/ups": { generated_at_ms: 1, current: null, warnings: [] },
           "/v1/pricing": data.pricing,
-          "/v1/agents": data.agents,
           "/v1/devices": {
             generated_at_ms: 1,
             devices: [
@@ -720,7 +718,6 @@ describe("devices page", () => {
           "/v1/gpu": data.gpu,
           "/v1/ups": { generated_at_ms: 1, current: null, warnings: [] },
           "/v1/pricing": data.pricing,
-          "/v1/agents": data.agents,
           "/v1/devices": {
             generated_at_ms: 1,
             devices: [
@@ -739,7 +736,7 @@ describe("devices page", () => {
       }),
     );
     render(<App />);
-    // Only nodes with a device page are links; factory-console and factory-edge stay plain tiles.
+    // Only nodes with a device page are links; the satellites stay plain tiles.
     const fleet = await screen.findByRole("region", { name: "Fleet" });
     expect(await within(fleet).findAllByRole("link")).toHaveLength(1);
     fireEvent.click(within(fleet).getByRole("link", { name: /factory-gpu/ }));

@@ -11,11 +11,13 @@ Keep each installer's printed snapshot path for rollback.
    bootstrap instructions. Confirm that the `agent` role created
    `/home/agent/.config/agent/env` with `NO_COLOR=1`. Do not print the full
    environment. Dotfiles owns shell config, the Atuin client, and shared tools.
-2. On each node, run `sudo bash deploy/install-agent-env.sh`.
+   Steps 2 to 5 configure the Amp runner, which runs on factory-gpu only;
+   factory-console has none, so skip them there.
+2. On factory-gpu, run `sudo bash deploy/install-agent-env.sh`.
    The installer saves the previous drop-in, runs `daemon-reload`, and prints
    (but does not run) the ordered follow-up commands. It does not restart
    anything.
-3. At an approved maintenance point, restart each runner explicitly:
+3. At an approved maintenance point, restart the runner explicitly:
    `sudo systemctl restart amp-runner.service`. This can interrupt agent work.
 4. Verify the restarted service's MainPID environment contains exactly
    `NO_COLOR=1`, then remove the retired hotfix:
@@ -29,7 +31,7 @@ Keep each installer's printed snapshot path for rollback.
    The unit now loads only `/home/agent/.config/agent/env`. To roll back, use
    the snapshot path printed by the installer with `rollback-agent-env.sh`; it
    restores the previous drop-in.
-5. On each node, run `sudo bash deploy/install-environment-cleanup.sh`.
+5. On factory-gpu, run `sudo bash deploy/install-environment-cleanup.sh`.
    It refuses unless the live `amp-runner` MainPID contains exactly
    `NO_COLOR=1`. It removes only `PAGER`, `GIT_PAGER`, `SYSTEMD_PAGER`, and
    `NO_COLOR` assignments from `/etc/environment`. Comments, other variables,

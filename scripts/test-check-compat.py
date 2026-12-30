@@ -28,6 +28,34 @@ class CompatibilityTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compat.contract(old, bad)
 
+    def test_retired_paths_drop_only_their_own_schemas(self):
+        ref = lambda name: {"$ref": "#/components/schemas/" + name}
+        reply = lambda name: {"get": {"responses": {"200": {"content": {"application/json": {"schema": ref(name)}}}}}}
+        old = {"paths": {"/v1/old": reply("Old"), "/v1/kept": reply("Kept")},
+               "components": {"schemas": {"Old": {"properties": {"item": ref("OldItem"), "error": ref("Shared")}},
+                                          "OldItem": {"type": "object"}, "Shared": {"type": "object"},
+                                          "Kept": {"properties": {"error": ref("Shared")}}, "Event": {"type": "object"}}}}
+        new = copy.deepcopy(old)
+        del new["paths"]["/v1/old"]
+        for name in ("Old", "OldItem"):
+            del new["components"]["schemas"][name]
+        retired = compat.retire(old, ("/v1/old",))
+        compat.contract(retired, new)
+        self.assertEqual(set(retired["components"]["schemas"]), {"Shared", "Kept", "Event"})
+        self.assertIn("/v1/old", old["paths"])
+        for mutate in (
+            lambda d: d["paths"].pop("/v1/kept"),
+            lambda d: d["components"]["schemas"].pop("Shared"),
+            lambda d: d["components"]["schemas"].pop("Event"),
+        ):
+            bad = copy.deepcopy(new)
+            mutate(bad)
+            with self.assertRaises(ValueError):
+                compat.contract(retired, bad)
+        with self.assertRaises(ValueError):
+            compat.contract(compat.retire(old, ()), new)
+        self.assertEqual(compat.RETIRED_PATHS, {"factory-api/openapi.json": ("/v1/agents", "/v1/agents/refresh")})
+
     def test_only_additive_sql_passes(self):
         for sql in ("CREATE TABLE fresh (id INTEGER);", "ALTER TABLE jobs ADD COLUMN note TEXT;",
                     "ALTER TABLE jobs ADD COLUMN count INTEGER NOT NULL DEFAULT 0;"):

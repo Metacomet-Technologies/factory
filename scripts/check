@@ -6,7 +6,7 @@
 #
 #   scripts/check                 groups touched by the change
 #   scripts/check --all           every group
-#   scripts/check --all rust      named groups only (rust kiosk journeys devices usage shell deploy env client)
+#   scripts/check --all rust      named groups only (rust kiosk journeys devices shell deploy env client)
 #   scripts/check --fast          static checks only (format, lint, types); the pre-push hook
 #   scripts/check --list          print the groups the change touches and exit
 set -euo pipefail
@@ -23,7 +23,7 @@ while (($#)); do
         --list) list=1 ;;
         --fast) fast=1 ;;
         -h|--help) usage ;;
-        rust|kiosk|journeys|devices|usage|shell|deploy|env|client|compat|units) groups+=("$1") ;;
+        rust|kiosk|journeys|devices|shell|deploy|env|client|compat|units) groups+=("$1") ;;
         *) usage ;;
     esac
     shift
@@ -40,7 +40,6 @@ if ((${#groups[@]} == 0)); then
     touched "$rust_paths" && groups+=(rust)
     touched '^(kiosk/|factory-api/openapi\.json$)' && groups+=(kiosk)
     touched '^(kiosk/|\.cursor/skills/verify-kiosk/)' && groups+=(journeys devices)
-    touched '^scripts/usage/' && groups+=(usage)
     touched '\.sh$|^scripts/(check|sandbox|factory-ctl)$|^\.githooks/|^client/factory\.(zsh|env)$' && groups+=(shell)
     touched '^deploy/' && groups+=(deploy)
     touched '^scripts/env/' && groups+=(env)
@@ -128,9 +127,6 @@ for group in "${groups[@]}"; do
             # themes, against the production build served with the mock API.
             ((fast)) && continue
             kiosk_ui --preview preview_checks ;;
-        usage)
-            ((fast)) && continue
-            step node --test scripts/usage ;;
         shell)
             mapfile -t scripts < <(files 'deploy/*.sh' 'scripts/*.sh' scripts/check scripts/sandbox scripts/factory-ctl 'scripts/sandbox-shims/*' .githooks/pre-push | grep -v '\.py$')
             for script in "${scripts[@]}"; do bash -n "$script"; done

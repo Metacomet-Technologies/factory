@@ -320,58 +320,7 @@ const driveGpu = () =>
       page.getByRole("region", { name: "GPU", exact: true }).getByText("Utilization").first().waitFor(),
   });
 
-async function driveFrontier() {
-  const dir = `${evidenceDir}/frontier-refresh`;
-  mkdirSync(dir, { recursive: true });
-  const { browser, page } = await openPage("/");
-  try {
-    const card = page.getByRole("region", { name: "Frontier CLIs" });
-    const rows = ["Amp", "Cursor", "Claude Code", "ChatGPT", "Kimi", "OpenCode"];
-    for (const row of rows) await card.getByRole("listitem", { name: row, exact: true }).waitFor();
-    const button = card.getByRole("button", { name: "Refresh usage" });
-    // The cooldown ends 3 minutes after the newest observation; wait it out like a user would.
-    const cooldownStart = Date.now();
-    await page.waitForFunction(
-      () => !document.querySelector('button[aria-label="Refresh usage"]')?.disabled,
-      null,
-      { timeout: 200_000, polling: 1000 },
-    );
-    const waited = Math.round((Date.now() - cooldownStart) / 1000);
-    const post = page.waitForResponse(
-      (r) => r.request().method() === "POST" && r.url().endsWith("/v1/agents/refresh"),
-    );
-    await button.click();
-    const response = await post;
-    if (response.status() !== 202) throw new Error(`POST /v1/agents/refresh answered ${response.status()}`);
-    await card.getByText("Refreshing…").waitFor({ timeout: 5000 });
-    const disabled = await button.isDisabled();
-    if (!disabled) throw new Error("refresh button stayed enabled while refreshing");
-    const updated = card.getByText(/^Updated (just now|\d+ min ago)/);
-    await updated.waitFor({ timeout: 90_000 });
-    if (await card.getByText("Refreshing…").count()) throw new Error("Refreshing… did not clear");
-    for (const row of rows) await card.getByRole("listitem", { name: row, exact: true }).waitFor();
-    const status = (await updated.innerText()).split("\n")[0].trim();
-    await card.scrollIntoViewIfNeeded();
-    await delay(1000);
-    await card.screenshot({ path: `${dir}/after.png` });
-    writeFileSync(
-      `${dir}/result.txt`,
-      [
-        `feature: frontier-refresh`,
-        `cooldown waited: ${waited} s`,
-        `POST /v1/agents/refresh: ${response.status()}`,
-        `while waiting: Refreshing…, button disabled`,
-        `after agents.usage: ${status}`,
-        `rows: ${rows.join(", ")}`,
-      ].join("\n") + "\n",
-    );
-    console.log(`proved frontier refresh (202, then "${status}"); evidence ${dir}`);
-  } finally {
-    await browser.close();
-  }
-}
-
-const journeys = { theme: () => driveTheme(), usage: driveUsage, gpu: driveGpu, frontier: driveFrontier };
+const journeys = { theme: () => driveTheme(), usage: driveUsage, gpu: driveGpu };
 
 try {
   if (command === "launch") await launch();

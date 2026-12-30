@@ -154,7 +154,7 @@ try {
   expect(dimensions.gridBottom).toBeLessThanOrEqual(dimensions.footerTop);
   reports.push({ sandboxDashboard: dimensions });
   await screenshot("1728-light-dashboard-fit.png");
-  // Stress the layout with the existing three-node/model/quota fixtures as well.
+  // Stress the layout with the existing four-node/model fixtures as well.
   const fixture = fixtures();
   await page.route("**/v1/*", async (route) => {
     const pathname = new URL(route.request().url()).pathname;
@@ -162,14 +162,13 @@ try {
       "/v1/fleet": fixture.fleet,
       "/v1/llm/usage": fixture.usage,
       "/v1/pricing": fixture.pricing,
-      "/v1/agents": fixture.agents,
       "/v1/gpu": fixture.gpu,
     };
     if (pathname in data) await route.fulfill({ json: data[pathname] });
     else await route.continue();
   });
   await page.reload();
-  await expect(page.getByText("factory-edge", { exact: true })).toBeVisible();
+  await expect(page.getByText("factory-kvm", { exact: true })).toBeVisible();
   await expect(page.getByRole("log")).toContainText("factory-", { timeout: 45_000 });
   const stress = await page.evaluate(() => ({
     width: document.documentElement.scrollWidth,

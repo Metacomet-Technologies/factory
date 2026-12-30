@@ -21,7 +21,6 @@ export type DeviceList = components["schemas"]["DeviceList"];
 export type DeviceHistory = components["schemas"]["DeviceHistory"];
 export type Metric = components["schemas"]["Metric"];
 export type Pricing = components["schemas"]["Pricing"];
-export type Agents = components["schemas"]["Agents"];
 export type LlmRequest = components["schemas"]["LlmRequest"];
 export type NetworkLayer = components["schemas"]["Layer"];
 export type NetworkReason = components["schemas"]["NetworkReason"];
@@ -44,7 +43,6 @@ export type StreamEvent = Omit<components["schemas"]["StreamEvent"], "type" | "d
     | { type: "llm.request"; data: LlmRequest }
     | { type: "fleet.change"; data: components["schemas"]["FleetChange"] }
     | { type: "pricing.changed"; data: components["schemas"]["PricingChanged"] }
-    | { type: "agents.usage"; data: Agents }
     | { type: "devices.sample"; data: DeviceView | null }
     | { type: "network.sample"; data: NetworkSample[] }
     | { type: "network.speedtest"; data: NetworkSpeedTest }

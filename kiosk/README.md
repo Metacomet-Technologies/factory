@@ -119,7 +119,7 @@ The check drives the real fake-upsd through OL → OB DISCHRG → OL, saves the
 rate through the form, verifies browser navigation/back, all history requests,
 outage markers, chart-label contrast in both themes, null-state warnings and
 recovery, and layout bounds at 1728×1117 and 390px. It also stresses the desktop
-with existing three-node/model/quota fixtures. Screenshots and numeric reports
+with the existing four-node/model fixtures. Screenshots and numeric reports
 go to `.amp/in/artifacts/`. It leaves the synthetic rate/date set and returns
 fake-upsd to OL. The fake's constant 144 W load cannot supply a 70–110 W health
 trend, and its short history cannot supply year-long GPU energy coverage; those
@@ -182,59 +182,6 @@ fixtures. Screenshots and `network-check.json` go to `.amp/in/artifacts/`.
 `NETWORK_CHECK_ARTIFACTS` and `NETWORK_CHECK_PREFIX` change the directory and
 the file prefix. The run takes about 15 minutes. Its RTTs are shim fixtures and
 its rates are loopback measurements, not link speeds.
-
-## Manual usage refresh (MET-139)
-
-The Frontier CLIs header has a keyboard-accessible refresh button on all layouts,
-including `/?kiosk`. It posts without a body to `/v1/agents/refresh`; this requests
-quota reads, not inference or account changes. “Refreshing…” ends on the next
-`agents.usage` event; after 90 seconds without one it says “Refresh didn't complete”.
-The completion timer remains active after HTTP 202; page visibility/restoration
-also checks its deadline, so a suspended page fails on wake rather than waiting
-for another interval tick. JavaScript cannot run while the browser suspends it.
-The named event's full `data.tools` snapshot renders immediately while the
-normal GET refetch is pending or failed; labels and independent balances remain
-intact. If reconnect misses the event, a fetched `observed_at_ms` newer than
-the attempt start also completes refresh. An unchanged snapshot does not.
-Regression tests replay `src/agents-usage.sse`, captured from the real
-sandbox API with synthetic quotas matching the reported fields (not phone data).
-The visible, polite live status shows “Updated just now”, then “Updated N min ago”.
-Accepted and cooldown responses disable the button until the server's deadline.
-Once no longer refreshing, “Next refresh in m:ss” counts down beside the button,
-including alongside an update or failure message. Native title “Next refresh in
-N s” remains available but is never the only cooldown signal. A 5xx also shows
-“Refresh didn't complete”; retry is enabled once any known cooldown expires.
-The last 202/429 deadline survives reloads in sessionStorage. Without one, the
-newest tool `observed_at_ms` plus 180 seconds supplies the initial estimate;
-this adds no fetch. Other clients and timer runs can extend the server cooldown;
-a 429 supplies the authoritative deadline. Labeled balances show
-`<label>: <amount>` (for example `workspace metacomet: $0`); unlabeled pools retain
-their existing formatting. MET-141 requires only a kiosk build/static install;
-the MET-139 API and usage path unit are already deployed.
-
-## Frontier CLIs (MET-126)
-
-The existing card now shows Amp, Cursor, Claude Code, ChatGPT, Kimi and OpenCode
-from `/v1/agents`. Cursor is plan only. OpenCode's row is local session cost,
-labeled `session cost`, and is not remaining account quota. It polls on load/every 60 seconds and refetches on `agents.usage`
-and SSE reconnect, using the same snapshot invalidation pattern as Fleet/pricing.
-Amp's USD and orb-hour pools remain separate; Codex credits are never USD.
-Stale values use muted text/bars (not reduced opacity, preserving AA contrast);
-unknown values show the reason without quota numbers. Nulls show `—`.
-Every non-ok row also shows its reason and, when available, CLI version in
-the existing warning color, including stale rows. Observation age remains
-visible separately; an old reading never hides the collection failure.
-Reset labels have exact UTC native titles; a one-second clock keeps relative
-resets and minute ages current between snapshots. Rows are
-keyboard focusable.
-
-Normal mock fixtures include all six windows. Set `MOCK_AGENTS_STATUS` to
-`ok`, `stale`, `unknown` or `not_tracked` with `vp run mock-dev` to inspect each
-state. Desktop quota rows are inline; the existing ticker viewport is shortened
-from 210px to 140px and bottom padding from 60px to 56px to fit 1728×1117.
-No cards move; phone cards still stack and scroll. No dependencies or deploy
-artifacts are added. Regenerate/check API types with `OPENAPI_URL=file:///.../factory-api/openapi.json`;
-the committed types match it.
 
 ## Running versions (MET-107 phase 1)
 
@@ -368,8 +315,8 @@ is used. Keyboard focus, a skip link, semantic sections,
 polite ticker announcements and reduced-motion styles are included.
 
 Phone widths below 640px use stacked cards and per-model cards. 640–1279px uses
-a two-column grid. Desktop uses Fleet/GPU above Local LLM and a tool/ticker
-side column. The ticker has a keyboard-scrollable bounded viewport. The current
+a two-column grid. Desktop uses Fleet/GPU above UPS, Local LLM and Network, with
+the Live requests ticker as the side column. The ticker has a keyboard-scrollable bounded viewport. The current
 mock fixture fits the 1728×1117 kiosk in both themes (MET-87 verification).
 Arbitrarily large real fleets/model lists may still require page scrolling.
 
@@ -417,8 +364,10 @@ kiosk deploy from the same commit, so the placeholder updates with the dashboard
 Normal fixtures distinguish local models from reference families: Claude Sonnet
 uses `anthropic/claude-sonnet-5.5`; ChatGPT mid-tier uses `openai/gpt-6.1-sol`.
 The pending Sonnet 5.6 model is synthetic fixture data, not a provider claim.
-Frontier tools are exactly `amp`, `cursor`, `claude-code`, `codex`, `kimi` and `opencode`.
-Fixtures also include an offline node, a failing service, pending pricing,
+The fleet mirrors production: factory-gpu plus three satellites without
+services (factory-console and factory-kvm online, factory-mac off); the outage
+fixtures take factory-gpu offline. Fixtures also include a failing service
+(factory-gpu's `backup-timer`), pending pricing,
 estimated pre-history spend and null prompt tps. Local models are `factory-assist`,
 `factory-code` and `factory-assist-max`; `/api/ps` may report `:latest` suffixes.
 GPU fixtures represent the supplied RTX 3060: 12,288 MiB, one loaded model,
@@ -459,7 +408,7 @@ MET-86 with current fixtures, including the Phase 3b GPU and local-model updates
 - [1728 light](screenshots/1728-light.png): the same desktop composition in light.
 - [1024 dark](screenshots/1024-dark.png): exact 1024×768 viewport showing the
   two-column layout. [Full page](screenshots/1024-dark-full.png) also shows the
-  full-width model table and tool/ticker row.
+  full-width model table and ticker row.
 - [390 dark](screenshots/390-dark.png) and [390 light](screenshots/390-light.png):
   exact 390×844 viewport captures with a compact sticky header and stacked
   cards. [Dark full page](screenshots/390-dark-full.png) and
@@ -520,7 +469,7 @@ calculations.
 
 ## Contract gaps resolved against the deployed API
 
-GET health, fleet, usage, GPU, pricing, agents and OpenAPI were captured from
+GET health, fleet, usage, GPU, pricing and OpenAPI were captured from
 `:8080`. A direct 60-second `curl -N` capture is committed in
 [live-stream.txt](screenshots/live-stream.txt), preserving exact `event:` / `data:`
 lines and blank-line separators. Source and existing Rust contract tests settle

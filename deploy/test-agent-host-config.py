@@ -93,9 +93,12 @@ exit 97''')
     def snapshot(self, component):
         return next((self.root / f"var/backups/factory-{component}").glob("install.*"))
 
-    def test_agent_dropin_install_rerun_and_rollback_on_both_nodes(self):
+    def test_agent_dropin_install_rerun_and_rollback_on_the_runner_node(self):
         target = self.root / "etc/systemd/system/amp-runner.service.d/agent-env.conf"
-        for host in ("factory-gpu", "factory-console"):
+        result = self.run_script("install-agent-env.sh", TEST_HOST="factory-console")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(target.exists(), "the console has no Amp runner to configure")
+        for host in ("factory-gpu",):
             self.success("install-agent-env.sh", TEST_HOST=host)
             self.assertEqual(target.read_bytes(), (HERE / "amp-runner-agent-env.conf").read_bytes())
             initial = self.snapshot("agent-env")
@@ -234,7 +237,10 @@ printf '{"git_sha":"%s","git_dirty":false}' "$(cat /var/expected-sha)"''')
             self.assertIn("live amp-runner environment", result.stderr)
             self.assertEqual(path.read_bytes(), original)
             self.assertFalse((self.root / "var/backups/factory-environment").exists())
-        for host in ("factory-gpu", "factory-console"):
+        result = self.run_script("install-environment-cleanup.sh", TEST_HOST="factory-console")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(path.read_bytes(), original)
+        for host in ("factory-gpu",):
             self.success("install-environment-cleanup.sh", TEST_HOST=host)
             self.assertEqual(path.read_bytes(), b'# preserve comment\nPATH="/usr/bin:/bin"\nOTHER_NO_COLOR=keep\nLAST=value')
             initial = self.snapshot("environment")

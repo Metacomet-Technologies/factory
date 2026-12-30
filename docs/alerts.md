@@ -91,7 +91,6 @@ test in `#factory-alerts`. Payload tests do not prove Slack's rendered layout.
 | `pricing:<family>:<model>` | `pricing.changed`: a new reference model is pending | info | pricing DB |
 | `backup:status` | status is unavailable/unreadable, a backup or off-site push failed, a pending marker is stuck for 2 h, local success is older than 26 h, or the off-site recovery point is older than 26 h | warning | `/var/lib/factory-backup-status/status.json` |
 | `clock:ntp` | `timedatectl show -p NTPSynchronized --value` is `no` | warning | timedatectl |
-| `usage:stale` | a collected tool's `observed_at_ms` is older than 45 min (3 collector intervals) | warning | `/var/lib/factory-usage/usage.json` |
 | `network:lan_down` | the open network event is `Down { lan }` and started 2 min or more ago; clears when that event closes or changes | critical | `net_events` (network collector, 30 s) |
 | `network:wan_down` | the same for `Down { wan }`, an ISP outage | critical | `net_events` |
 | `network:dns_down` | the same for `Down { dns }` | critical | `net_events` |

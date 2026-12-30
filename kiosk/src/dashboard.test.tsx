@@ -1,7 +1,7 @@
 import { render, screen, within, fireEvent, waitFor, act } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vite-plus/test";
 import App from "./App";
-import { agentFixtures, fixtures } from "../mock/fixtures";
+import { fixtures } from "../mock/fixtures";
 import { networkFixtures } from "../mock/site-fixtures";
 import { streamReducer, initialLiveState, parseEvent, STREAM_SILENCE_MS } from "./api/stream";
 import type { StreamEvent, UpsCurrent } from "./api/types";
@@ -10,14 +10,12 @@ import UpsPage from "./components/ups-page";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { count, ms, usd, number, seen } from "./lib/format";
 import { upsChartData } from "./lib/ups";
-import { AgentsSection, FleetSection, TickerSection } from "./components/sections";
+import { FleetSection, TickerSection } from "./components/sections";
 import { VersionFooter } from "./components/version-footer";
 const openLlmDetails = async () => {
   fireEvent.click(screen.getByRole("link", { name: "Local LLM usage, pricing and model details" }));
   return screen.findByRole("heading", { name: "Local LLM · Usage & spend" });
 };
-// Captured from the real sandbox API; synthetic quotas include the reported label and percentages.
-import capturedUsage from "./agents-usage.sse?raw";
 
 class MockSource extends EventTarget {
   static latest: MockSource;
@@ -64,7 +62,6 @@ function api(outage = false, failing = "", empty = false) {
       data.usage.models = [];
       data.usage.spend_avoided = [];
       data.gpu.history = [];
-      data.agents.tools = [];
       data.pricing.families = [];
     }
     const network = networkFixtures("healthy", outage);
@@ -112,7 +109,6 @@ function api(outage = false, failing = "", empty = false) {
       },
       "/v1/settings/ups": { electricity_rate_micro_usd_per_kwh: null, battery_installed_ms: null },
       "/v1/pricing": data.pricing,
-      "/v1/agents": data.agents,
     };
     return Promise.resolve(
       new Response(JSON.stringify(routes[url.pathname]), {
@@ -680,7 +676,7 @@ describe("dashboard contract", () => {
       "Unit failed to start because the configured upstream endpoint was unavailable after repeated connection attempts; inspect the service journal for the original connection error.";
     const fleet = (detail: string | null, gpuFailing: boolean) => {
       const data = fixtures().fleet;
-      const backup = data.nodes[1]!.services[0]!;
+      const backup = data.nodes[0]!.services.find((service) => service.name === "backup-timer")!;
       Object.assign(backup, detail === null ? { ok: true, detail } : { ok: false, detail });
       if (gpuFailing) Object.assign(data.nodes[0]!.services[0]!, { ok: false, detail: long });
       return { data, error: null, loading: false };
@@ -692,7 +688,7 @@ describe("dashboard contract", () => {
       <FleetSection resource={fleet(long, true)} devices={devices} icon={null} />,
     );
     const region = within(screen.getByRole("region", { name: "Fleet" }));
-    const backup = region.getByRole("group", { name: "backup failure detail" });
+    const backup = region.getByRole("group", { name: "backup-timer failure detail" });
     expect(backup).toHaveTextContent(long);
     expect(backup).toHaveAttribute("tabindex", "0");
     const meter = region.getByRole("group", { name: "meter-http failure detail" });
@@ -708,7 +704,7 @@ describe("dashboard contract", () => {
     rerender(
       <FleetSection resource={fleet("Unit is inactive", false)} devices={devices} icon={null} />,
     );
-    expect(region.getByRole("group", { name: "backup failure detail" })).toHaveTextContent(
+    expect(region.getByRole("group", { name: "backup-timer failure detail" })).toHaveTextContent(
       "Unit is inactive",
     );
     expect(region.getAllByRole("listitem")).toHaveLength(rows);
@@ -803,10 +799,16 @@ describe("dashboard contract", () => {
     expect(screen.getByRole("contentinfo", { name: "Running versions" })).toHaveTextContent(
       "meter a1b2c3d",
     );
-    expect(
-      within(screen.getByRole("region", { name: "Fleet" })).getByText("Offline"),
-    ).toBeInTheDocument();
-    expect(screen.getByText("Failing · —")).toBeInTheDocument();
+    const fleet = within(screen.getByRole("region", { name: "Fleet" }));
+    expect(fleet.getByText("3 / 4 online")).toBeInTheDocument();
+    expect(fleet.getByText("Failing · —")).toBeInTheDocument();
+    // Satellites have no services: online or off, the tile names its tailscale-only check.
+    const tiles = fleet.getAllByRole("article");
+    const tile = (name: string) => tiles.find((node) => within(node).queryByText(name))!;
+    expect(tile("factory-kvm")).toHaveTextContent("Online");
+    expect(tile("factory-mac")).toHaveTextContent("Off · satellite");
+    for (const name of ["factory-console", "factory-mac", "factory-kvm"])
+      expect(tile(name)).toHaveTextContent("Tailscale reachability only.");
     const usageCard = within(screen.getByRole("region", { name: "Local LLM" }));
     expect(usageCard.getByText("Pricing update pending")).toBeInTheDocument();
     expect(usageCard.getByText("+ $1.12 est.")).toBeInTheDocument();
@@ -836,12 +838,6 @@ describe("dashboard contract", () => {
     expect(within(screen.getByRole("table")).getByText("— / 56.8")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("link", { name: "factory" }));
     await screen.findByRole("heading", { name: "Your local compute. In focus." });
-    const tools = within(screen.getByRole("region", { name: "Frontier CLIs" }));
-    expect(
-      tools.getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent),
-    ).toEqual(["Amp", "Cursor", "Claude Code", "ChatGPT", "Kimi", "OpenCode"]);
-    expect(tools.getByText("session cost: $1.25")).toBeInTheDocument();
-    expect(tools.queryByText(/not tracked:/)).not.toBeInTheDocument();
     const event: StreamEvent = {
       type: "llm.request",
       ts_ms: 1000,
@@ -986,7 +982,7 @@ describe("dashboard contract", () => {
           MockSource.latest.dispatchEvent(
             new MessageEvent(type, { data: JSON.stringify({ type, ts_ms: Date.now(), data }) }),
           );
-        event("fleet.change", { node: "factory-console", service: "backup", ok });
+        event("fleet.change", { node: "factory-gpu", service: "backup-timer", ok });
         event("pricing.changed", { family: "Claude Sonnet", pending_model_id: null });
       });
     recovered = true;
@@ -1021,7 +1017,6 @@ describe("dashboard contract", () => {
     render(<App />);
     await screen.findByText("Unable to load this section");
     expect(screen.getByText(/HTTP 503/)).toBeInTheDocument();
-    expect(screen.getByText("No frontier tools configured.")).toBeInTheDocument();
     expect(screen.getByText("No GPU history available.")).toBeInTheDocument();
     await openLlmDetails();
     expect(screen.getByText("No model requests in this range.")).toBeInTheDocument();
@@ -1092,16 +1087,14 @@ describe("dashboard contract", () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(screen.getByText("$3.41")).toBeInTheDocument();
-    // Change usage and agent capacity; the other contracts stay unchanged.
+    // Change usage; the other contracts stay unchanged.
     const data = fixtures();
-    data.agents.tools[0]!.balances[0]!.remaining = "123.45";
     vi.stubGlobal("fetch", (path: string) => {
       const routes: Record<string, unknown> = {
         "/v1/health": data.health,
         "/v1/fleet": data.fleet,
         "/v1/gpu": data.gpu,
         "/v1/pricing": data.pricing,
-        "/v1/agents": data.agents,
         "/v1/llm/usage": {
           ...data.usage,
           spend_avoided: [
@@ -1121,12 +1114,10 @@ describe("dashboard contract", () => {
       await vi.advanceTimersByTimeAsync(59_999);
     });
     expect(screen.getByText("$3.41")).toBeInTheDocument();
-    expect(screen.getByText(/\$171.27 of \$200/)).toBeInTheDocument();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1);
     });
     expect(screen.getByText("$17.89")).toBeInTheDocument();
-    expect(screen.getByText(/\$123.45 of \$200/)).toBeInTheDocument();
   });
   it("slides in only the ticker rows that arrive after mount", () => {
     const request = (ts_ms: number, model: string) =>
@@ -1152,441 +1143,6 @@ describe("dashboard contract", () => {
     expect(screen.getByRole("heading", { name: "older-a" }).closest("li")).not.toHaveClass(
       "fk-new",
     );
-  });
-});
-describe("frontier capacity", () => {
-  it("labels workspace balances without changing unlabeled pools", () => {
-    const data = agentFixtures();
-    data.tools[0]!.balances.push({
-      label: "workspace metacomet",
-      unit: "usd",
-      amount: "0",
-      remaining: "0",
-      total: null,
-    });
-    render(<AgentsSection resource={{ data, error: null, loading: false }} icon={null} />);
-    expect(
-      screen.getByText("$171.27 of $200 · 998.1 of 1,000 orb hours · workspace metacomet: $0"),
-    ).toBeInTheDocument();
-  });
-  it("waits for a usage event, not a stale reconnect snapshot, and honors the cooldown", async () => {
-    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
-    const fetch = api();
-    render(<App />);
-    await screen.findByText("62,500 Codex credits");
-    await act(async () => vi.advanceTimersByTime(60_000));
-    const now = Date.now();
-    fetch.mockImplementationOnce(() =>
-      Promise.resolve(
-        new Response(
-          JSON.stringify({
-            status: "accepted",
-            next_allowed_at_ms: now + 180_000,
-          }),
-          { status: 202 },
-        ),
-      ),
-    );
-    const button = screen.getByRole("button", { name: "Refresh usage" });
-    button.focus();
-    expect(button).toHaveFocus();
-    expect(button.tagName).toBe("BUTTON");
-    await act(async () => fireEvent.click(button));
-    expect(button).toBeDisabled();
-    expect(button).toHaveAttribute("title", "Next refresh in 180 s");
-    expect(screen.getByText("Refreshing…")).toBeInTheDocument();
-    await act(async () => {
-      MockSource.latest.onopen?.();
-      MockSource.latest.onopen?.();
-    });
-    expect(screen.getByText("Refreshing…")).toBeInTheDocument();
-    await act(async () =>
-      MockSource.latest.dispatchEvent(
-        new MessageEvent("agents.usage", {
-          data: JSON.stringify({ type: "agents.usage", ts_ms: now, data: agentFixtures() }),
-        }),
-      ),
-    );
-    expect(screen.getByText("Updated just now")).toBeInTheDocument();
-    expect(screen.getByText("Next refresh in 3:00")).toBeInTheDocument();
-    await act(async () => {
-      vi.advanceTimersByTime(179_000);
-    });
-    expect(screen.getByText("Updated 2 min ago")).toBeInTheDocument();
-    expect(screen.getByText("Next refresh in 0:01")).toBeInTheDocument();
-    expect(button).toBeDisabled();
-    expect(button).toHaveAttribute("title", "Next refresh in 1 s");
-    await act(async () => {
-      vi.advanceTimersByTime(1000);
-    });
-    expect(button).toBeEnabled();
-  });
-  it.each([202, 429, 500])("handles refresh HTTP %s and a missing completion", async (status) => {
-    vi.useFakeTimers();
-    const fetch = vi.fn(() =>
-      Promise.resolve(
-        new Response(
-          JSON.stringify({
-            next_allowed_at_ms: Date.now() + 180_000,
-          }),
-          { status },
-        ),
-      ),
-    );
-    vi.stubGlobal("fetch", fetch);
-    const data = agentFixtures();
-    for (const tool of data.tools) tool.observed_at_ms = null;
-    render(<AgentsSection resource={{ data, error: null, loading: false }} icon={null} />);
-    const button = screen.getByRole("button", { name: "Refresh usage" });
-    expect(button).toBeEnabled();
-    await act(async () => {
-      fireEvent.click(button);
-      fireEvent.click(button);
-    });
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect(fetch).toHaveBeenCalledWith(
-      "/v1/agents/refresh",
-      expect.objectContaining({ method: "POST" }),
-    );
-    if (status === 500) {
-      expect(screen.getByText("Refresh didn't complete")).toBeInTheDocument();
-      expect(button).toBeEnabled();
-    } else {
-      expect(button).toBeDisabled();
-      expect(button).toHaveAttribute("title", "Next refresh in 180 s");
-      if (status === 202) {
-        await act(async () => {
-          vi.advanceTimersByTime(89_000);
-        });
-        expect(screen.getByText("Refreshing…")).toBeInTheDocument();
-        await act(async () => {
-          vi.advanceTimersByTime(1000);
-        });
-        expect(screen.getByText("Refresh didn't complete")).toBeInTheDocument();
-        expect(screen.getByText("Next refresh in 1:30")).toBeVisible();
-        expect(button).toBeDisabled();
-      } else {
-        expect(screen.queryByText("Refreshing…")).not.toBeInTheDocument();
-        expect(screen.getByText("Next refresh in 3:00")).toBeVisible();
-        expect(screen.getByRole("status")).toHaveAttribute("aria-live", "polite");
-        await act(async () => vi.advanceTimersByTime(1000));
-        expect(screen.getByText("Next refresh in 2:59")).toBeVisible();
-      }
-      await act(async () => vi.advanceTimersByTime(status === 202 ? 90_000 : 179_000));
-      expect(screen.queryByText(/Next refresh in/)).not.toBeInTheDocument();
-      expect(button).toBeEnabled();
-    }
-  });
-  it("derives the initial cooldown from the newest snapshot observation without fetching", async () => {
-    vi.useFakeTimers();
-    const fetch = vi.fn();
-    vi.stubGlobal("fetch", fetch);
-    const data = agentFixtures();
-    for (const tool of data.tools) tool.observed_at_ms = Date.now() - 179_000;
-    data.tools.find((tool) => tool.tool === "codex")!.observed_at_ms = Date.now() - 117_000;
-    data.tools.find((tool) => tool.tool === "kimi")!.observed_at_ms = null;
-    const { rerender } = render(
-      <AgentsSection resource={{ data: null, error: null, loading: true }} icon={null} />,
-    );
-    rerender(<AgentsSection resource={{ data, error: null, loading: false }} icon={null} />);
-    const button = screen.getByRole("button", { name: "Refresh usage" });
-    expect(screen.getByText("Next refresh in 1:03")).toBeVisible();
-    expect(button).toBeDisabled();
-    // Snapshot invalidation must not temporarily clear a known cooldown.
-    rerender(<AgentsSection resource={{ data: null, error: null, loading: true }} icon={null} />);
-    await act(async () => vi.advanceTimersByTime(62_000));
-    expect(screen.getByText("Next refresh in 0:01")).toBeVisible();
-    expect(button).toBeDisabled();
-    await act(async () => vi.advanceTimersByTime(1000));
-    expect(button).toBeEnabled();
-    expect(fetch).not.toHaveBeenCalled();
-  });
-  it.each([202, 429])("retains the HTTP %s deadline across a session reload", async (status) => {
-    vi.useFakeTimers();
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(() =>
-        Promise.resolve(
-          new Response(JSON.stringify({ next_allowed_at_ms: Date.now() + 180_000 }), { status }),
-        ),
-      ),
-    );
-    const data = agentFixtures();
-    for (const tool of data.tools) tool.observed_at_ms = null;
-    const { unmount } = render(
-      <AgentsSection resource={{ data, error: null, loading: false }} icon={null} />,
-    );
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh usage" })));
-    unmount();
-    await act(async () => vi.advanceTimersByTime(61_000));
-    data.tools[0]!.observed_at_ms = Date.now();
-    render(<AgentsSection resource={{ data, error: null, loading: false }} icon={null} />);
-    expect(screen.getByText("Next refresh in 1:59")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Refresh usage" })).toBeDisabled();
-    expect(screen.queryByText("Refreshing…")).not.toBeInTheDocument();
-  });
-  it("applies a captured named usage event even while its snapshot GET is stuck", async () => {
-    vi.useFakeTimers();
-    const fetch = api();
-    render(<App />);
-    await act(async () => {});
-    await act(async () => vi.advanceTimersByTime(60_000));
-    fetch.mockImplementationOnce(() =>
-      Promise.resolve(
-        new Response(JSON.stringify({ next_allowed_at_ms: Date.now() + 180_000 }), { status: 202 }),
-      ),
-    );
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh usage" })));
-    expect(screen.getByText("Refreshing…")).toBeVisible();
-    fetch.mockImplementation(() => new Promise<Response>(() => {}));
-    const [name, payload] = capturedUsage.trim().split("\n");
-    await act(async () =>
-      MockSource.latest.dispatchEvent(
-        new MessageEvent(name!.slice("event: ".length), { data: payload!.slice("data: ".length) }),
-      ),
-    );
-    expect(screen.getByText(/workspace metacomet: \$0/)).toBeVisible();
-    const card = within(screen.getByRole("region", { name: "Frontier CLIs" }));
-    expect(card.getAllByRole("progressbar").map((bar) => bar.getAttribute("value"))).toEqual([
-      "15",
-      "0",
-      "7",
-      "18",
-      "0",
-      "6",
-    ]);
-    expect(card.getByText("Updated just now")).toBeVisible();
-    await act(async () => vi.advanceTimersByTime(90_000));
-    expect(card.queryByText("Refresh didn't complete")).not.toBeInTheDocument();
-    expect(card.getByText("Updated 1 min ago")).toBeVisible();
-  });
-  it("completes from a newer reconnect snapshot without replaying the missed event", async () => {
-    vi.useFakeTimers();
-    const fetch = api();
-    const defaults = fetch.getMockImplementation()!;
-    render(<App />);
-    await act(async () => MockSource.latest.onopen?.());
-    await act(async () => vi.advanceTimersByTime(60_000));
-    fetch.mockImplementationOnce(() =>
-      Promise.resolve(
-        new Response(JSON.stringify({ next_allowed_at_ms: Date.now() + 180_000 }), { status: 202 }),
-      ),
-    );
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh usage" })));
-    await act(async () => vi.advanceTimersByTime(22_000));
-    await act(async () => {
-      MockSource.latest.onerror?.();
-      MockSource.latest.onopen?.();
-    });
-    expect(screen.getByText("Refreshing…")).toBeVisible();
-    const captured = parseEvent(JSON.parse(capturedUsage.trim().split("\n")[1]!.slice(6)));
-    if (captured?.type !== "agents.usage") throw new Error("Invalid captured usage event");
-    for (const tool of captured.data.tools)
-      if (tool.observed_at_ms !== null) tool.observed_at_ms = Date.now();
-    fetch.mockImplementation((path) =>
-      path === "/v1/agents"
-        ? Promise.resolve(new Response(JSON.stringify(captured.data)))
-        : defaults(path),
-    );
-    await act(async () => {
-      MockSource.latest.onerror?.();
-      MockSource.latest.onopen?.();
-    });
-    expect(screen.getByText("Updated just now")).toBeVisible();
-    expect(screen.getByText(/workspace metacomet: \$0/)).toBeVisible();
-    expect(screen.getByRole("button", { name: "Refresh usage" })).toBeDisabled();
-    await act(async () => vi.advanceTimersByTime(90_000));
-    expect(screen.queryByText("Refresh didn't complete")).not.toBeInTheDocument();
-  });
-  it.each(["timer", "visibilitychange", "pageshow"])(
-    "ends an accepted refresh without interval ticks on %s",
-    async (trigger) => {
-      vi.useFakeTimers();
-      vi.stubGlobal("setInterval", () => 0);
-      const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
-      try {
-        vi.stubGlobal(
-          "fetch",
-          vi.fn(() =>
-            Promise.resolve(
-              new Response(JSON.stringify({ next_allowed_at_ms: Date.now() + 180_000 }), {
-                status: 202,
-              }),
-            ),
-          ),
-        );
-        const captured = parseEvent(JSON.parse(capturedUsage.trim().split("\n")[1]!.slice(6)));
-        if (captured?.type !== "agents.usage") throw new Error("Invalid captured usage event");
-        vi.setSystemTime(captured.ts_ms + 180_000);
-        render(
-          <AgentsSection
-            resource={{ data: captured.data, error: null, loading: false }}
-            icon={null}
-          />,
-        );
-        await act(async () =>
-          fireEvent.click(screen.getByRole("button", { name: "Refresh usage" })),
-        );
-        await act(async () => {
-          if (trigger !== "timer") document.dispatchEvent(new Event("visibilitychange"));
-        });
-        await act(async () => vi.advanceTimersByTime(89_999));
-        expect(screen.getByText("Refreshing…")).toBeVisible();
-        await act(async () => {
-          if (trigger === "timer") vi.advanceTimersByTime(1);
-          else {
-            vi.setSystemTime(Date.now() + 1);
-            visibility.mockReturnValue("visible");
-            (trigger === "pageshow" ? window : document).dispatchEvent(new Event(trigger));
-          }
-        });
-        expect(screen.queryByText("Refreshing…")).not.toBeInTheDocument();
-        expect(screen.getByText("Refresh didn't complete")).toBeVisible();
-        if (trigger !== "timer") {
-          await act(async () => {
-            vi.setSystemTime(Date.now() + 90_000);
-            document.dispatchEvent(new Event("visibilitychange"));
-          });
-          expect(screen.getByRole("button", { name: "Refresh usage" })).toBeEnabled();
-          expect(screen.queryByText(/Next refresh in/)).not.toBeInTheDocument();
-        }
-      } finally {
-        visibility.mockRestore();
-      }
-    },
-  );
-  it("shows independent balances, every window, UTC resets and observation age", () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-10-13T00:00:00Z"));
-    const data = agentFixtures();
-    render(<AgentsSection resource={{ data, error: null, loading: false }} icon={null} />);
-    expect(screen.getByText("$171.27 of $200 · 998.1 of 1,000 orb hours")).toBeInTheDocument();
-    expect(screen.getByText("62,500 Codex credits")).toBeInTheDocument();
-    expect(screen.getByText("$12.5 of $50")).toBeInTheDocument();
-    expect(screen.getByText("session cost: $1.25")).toBeInTheDocument();
-    expect(screen.queryByText(/\$62,500/)).not.toBeInTheDocument();
-    expect(screen.getByText("Plan: Gigawatt")).toBeInTheDocument();
-    expect(screen.getAllByText("Plan: pro")).toHaveLength(2);
-    expect(screen.getAllByText("Plan: —")).toHaveLength(3);
-    expect(screen.getAllByText("Balance: —")).toHaveLength(2);
-    expect(screen.getByText("observed 7 min ago")).toBeInTheDocument();
-    expect(screen.getAllByRole("progressbar").map((bar) => bar.getAttribute("value"))).toEqual([
-      "14",
-      "0",
-      "13",
-      "12",
-      "0",
-      "17",
-      "20",
-      "8",
-      "35",
-    ]);
-    expect(screen.getByText("resets in 1.6 h")).toHaveAttribute(
-      "title",
-      "2026-10-13T01:35:00.000Z",
-    );
-    expect(screen.getByRole("listitem", { name: "Amp" })).toHaveAttribute("tabindex", "0");
-    act(() => {
-      vi.advanceTimersByTime(60_000);
-    });
-    expect(screen.getByText("observed 8 min ago")).toBeInTheDocument();
-  });
-  it("renders null and omitted fields as unknown without inventing zero", () => {
-    const data = agentFixtures();
-    const amp = data.tools[0]!;
-    amp.plan = null;
-    amp.observed_at_ms = null;
-    amp.windows[0]!.resets_at_ms = null;
-    delete amp.windows[1]!.resets_at_ms;
-    amp.balances = [];
-    amp.balance = null;
-    data.tools.find((tool) => tool.tool === "codex")!.balances = [];
-    // Exercise the primary balance fallback independently of additive balances[].
-    render(<AgentsSection resource={{ data, error: null, loading: false }} icon={null} />);
-    const row = within(screen.getByRole("listitem", { name: "Amp" }));
-    expect(row.getByText("Plan: —")).toBeInTheDocument();
-    expect(row.getByText("observed —")).toBeInTheDocument();
-    expect(row.getAllByText("resets in —")).toHaveLength(2);
-    expect(row.getByText("Balance: —")).toBeInTheDocument();
-    expect(screen.getByText("62,500 Codex credits")).toBeInTheDocument();
-  });
-  it.each(["stale", "unknown", "not_tracked"] as const)(
-    "renders %s without implying live capacity",
-    (status) => {
-      const data = agentFixtures(status);
-      // Unknown must suppress even supplied old values, not merely rely on empty fixtures.
-      if (status === "unknown")
-        data.tools[0] = { ...agentFixtures().tools[0]!, status, reason: "format changed" };
-      if (status === "stale") data.tools[0]!.reason = "format changed";
-      data.tools[0]!.cli_version = "0.0.1791864325-g52e626";
-      const chatgpt = data.tools.find((tool) => tool.tool === "codex")!;
-      chatgpt.cli_version = null;
-      if (status !== "not_tracked") chatgpt.reason = "timeout";
-      render(<AgentsSection resource={{ data, error: null, loading: false }} icon={null} />);
-      expect(screen.queryByText(/not tracked:/)).not.toBeInTheDocument();
-      if (status !== "not_tracked") {
-        expect(screen.getByText("format changed (amp 0.0.1791864325-g52e626)")).toHaveClass(
-          "status-warn",
-        );
-        expect(
-          within(screen.getByRole("listitem", { name: "ChatGPT" })).getByText("timeout"),
-        ).toHaveClass("status-warn");
-      }
-      if (status === "stale") {
-        expect(screen.getAllByText("stale · observed 51 min ago")).toHaveLength(6);
-        expect(screen.getByText(/\$171.27 of \$200/)).toBeInTheDocument();
-        expect(screen.getAllByRole("progressbar")).toHaveLength(9);
-      } else {
-        expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
-        expect(screen.queryByText(/\$171.27/)).not.toBeInTheDocument();
-        expect(screen.getAllByText(status === "unknown" ? "unknown" : "not tracked")).toHaveLength(
-          6,
-        );
-      }
-    },
-  );
-  it("updates on agents.usage and recovers missed snapshots on reconnect", async () => {
-    api();
-    render(<App />);
-    await screen.findByText("62,500 Codex credits");
-    act(() => MockSource.latest.onopen?.());
-    api(true);
-    await act(() =>
-      MockSource.latest.dispatchEvent(
-        new MessageEvent("agents.usage", {
-          data: JSON.stringify({
-            type: "agents.usage",
-            ts_ms: Date.now(),
-            data: agentFixtures("unknown"),
-          }),
-        }),
-      ),
-    );
-    expect(await screen.findAllByText(/usage source unavailable/)).toHaveLength(6);
-    expect(screen.getByText("$3.41")).toBeInTheDocument();
-    api();
-    act(() => MockSource.latest.onerror?.());
-    act(() => MockSource.latest.onopen?.());
-    await screen.findByText("62,500 Codex credits");
-    expect(screen.queryByText(/usage source unavailable/)).not.toBeInTheDocument();
-  });
-  it("isolates agents HTTP errors and recovers on the next usage event", async () => {
-    api(false, "/v1/agents");
-    render(<App />);
-    await screen.findByText("$3.41");
-    const card = within(screen.getByRole("region", { name: "Frontier CLIs" }));
-    expect(card.getByRole("alert")).toHaveTextContent("HTTP 503");
-    expect(screen.getByRole("region", { name: "Fleet" })).toHaveTextContent("factory-gpu");
-    api();
-    await act(() =>
-      MockSource.latest.dispatchEvent(
-        new MessageEvent("agents.usage", {
-          data: JSON.stringify({ type: "agents.usage", ts_ms: Date.now(), data: agentFixtures() }),
-        }),
-      ),
-    );
-    await screen.findByText("62,500 Codex credits");
-    expect(card.queryByRole("alert")).not.toBeInTheDocument();
   });
 });
 it("reduces all SSE types, bounds the ticker and rejects malformed frames", () => {
@@ -1632,11 +1188,4 @@ it("reduces all SSE types, bounds the ticker and rejects malformed frames", () =
   expect(parseEvent({ type: "llm.request", ts_ms: 1, data: { model: "bad" } })).toBeNull();
   expect(parseEvent({ type: "gpu.sample", ts_ms: 1, data: null })).not.toBeNull();
   expect(parseEvent({ type: "invented", ts_ms: 1, data: {} })).toBeNull();
-  expect(
-    parseEvent({
-      type: "agents.usage",
-      ts_ms: 1,
-      data: { tools: [{ tool: "amp", windows: null }] },
-    }),
-  ).toBeNull();
 });

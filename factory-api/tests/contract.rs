@@ -350,7 +350,6 @@ async fn v1_contract_sync_ranges_events_and_outage() -> Result<()> {
         format!("{}/missing", state.meter_url),
     ];
     state.static_dir = temp.path().join("kiosk");
-    state.usage_snapshot = temp.path().join("usage.json");
     let (url, api_task) = serve(router(state.clone())).await;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
@@ -571,24 +570,17 @@ async fn v1_contract_sync_ranges_events_and_outage() -> Result<()> {
         ],
     );
     assert_eq!(sonnet["rates"]["input_per_mtok"], 3.0);
-    let agents = fetch(&client, &format!("{url}/v1/agents")).await;
-    keys(&agents, &["tools"]);
-    assert_eq!(
-        agents["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| (&tool["tool"], &tool["status"]))
-            .collect::<Vec<_>>(),
-        vec![
-            (&json!("amp"), &json!("unknown")),
-            (&json!("cursor"), &json!("unknown")),
-            (&json!("claude-code"), &json!("unknown")),
-            (&json!("codex"), &json!("unknown")),
-            (&json!("kimi"), &json!("unknown")),
-            (&json!("opencode"), &json!("unknown"))
-        ]
-    );
+    // Frontier usage tracking is retired: its paths are unknown API endpoints.
+    for (method, path) in [
+        (reqwest::Method::GET, "/v1/agents"),
+        (reqwest::Method::POST, "/v1/agents/refresh"),
+    ] {
+        let response = client
+            .request(method, format!("{url}{path}"))
+            .send()
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
+    }
     let alerts = fetch(&client, &format!("{url}/v1/alerts")).await;
     assert_eq!(alerts, json!({"active": [], "recent": []}));
     let openapi = fetch(&client, &format!("{url}/openapi.json")).await;
@@ -603,7 +595,6 @@ async fn v1_contract_sync_ranges_events_and_outage() -> Result<()> {
         "/v1/pricing",
         "/v1/pricing/refresh",
         "/v1/pricing/confirm/{family}",
-        "/v1/agents",
         "/v1/alerts",
         "/v1/stream",
     ] {
@@ -886,6 +877,34 @@ fn tailscale_units_and_local_only_config() -> Result<()> {
     assert_eq!(node.last_seen_ms, Some(1_791_695_440_123));
     assert_eq!(node.tailscale_ip.as_deref(), Some("100.1.2.3"));
     assert!(node.online);
+    // Satellites are passive: no probe can hold a collect while one is off.
+    assert_eq!(
+        config
+            .nodes
+            .iter()
+            .map(|n| (n.name.as_str(), n.satellite, n.services.len()))
+            .collect::<Vec<_>>(),
+        [
+            ("factory-gpu", false, 8),
+            ("factory-console", true, 0),
+            ("factory-mac", true, 0),
+            ("factory-kvm", true, 0),
+        ]
+    );
+    // A Mac mini's HostName is not its tailnet name; its MagicDNS name matches.
+    let status = json!({"Self":{"HostName":"factory-gpu"},"Peer":{
+        "a":{"HostName":"Devons-Mac-mini","DNSName":"factory-mac.bearded-pompano.ts.net.","TailscaleIPs":["100.9.9.9"],"Online":true},
+        "b":{"HostName":"pikvm","DNSName":"factory-kvm.bearded-pompano.ts.net.","TailscaleIPs":["100.8.8.8"],"Online":false}}});
+    let mac = fleet::node(&config.nodes[2], &status);
+    assert_eq!(
+        (mac.online, mac.tailscale_ip.as_deref()),
+        (true, Some("100.9.9.9"))
+    );
+    let kvm = fleet::node(&config.nodes[3], &status);
+    assert_eq!(
+        (kvm.online, kvm.tailscale_ip.as_deref()),
+        (false, Some("100.8.8.8"))
+    );
     assert!(fleet::Config::parse("[[nodes]]\nname='factory-console'\nservices=[{name='remote',kind='systemd',target='amp-runner'}]").is_err());
     assert!(fleet::Config::parse("[[nodes]]\nname='factory-gpu'\nservices=[{name='local',kind='systemd',target='amp-runner'}]").is_ok());
     Ok(())
@@ -1382,7 +1401,6 @@ async fn measured_endpoint_budgets_and_all_connection_settings() -> Result<()> {
             ("/v1/pricing", PRICING),
             ("/v1/health", NO_DATABASE),
             ("/v1/fleet", NO_DATABASE),
-            ("/v1/agents", NO_DATABASE),
             ("/v1/alerts", NO_DATABASE),
             ("/v1/gpu", NO_DATABASE),
             ("/v1/devices", NO_DATABASE),

@@ -25,7 +25,7 @@ const fleet = {
       ],
     },
     {
-      name: "factory-console",
+      name: "factory-edge",
       online: false,
       tailscale_ip: null,
       os: null,
@@ -40,7 +40,6 @@ const base: VerdictInput = {
   gpu: loaded({}),
   usage: loaded({}),
   pricing: loaded(pricing),
-  agents: loading,
   devices: loaded({ devices: [{ device_id: "factory-gpu", health: "warning", href: "" }] }),
   network: loaded({}),
   networkBadge: { label: "Degraded · WAN loss", tone: "warn" },
@@ -54,7 +53,7 @@ describe("verdict", () => {
     const result = verdict(base);
     expect(result.issues).toEqual([
       { tone: "fail", label: "backup failing on factory-gpu" },
-      { tone: "fail", label: "factory-console offline" },
+      { tone: "fail", label: "factory-edge offline" },
       { tone: "warn", label: "factory-gpu host warning" },
       { tone: "warn", label: "1 pricing family pending" },
       { tone: "warn", label: "Network degraded · WAN loss" },
@@ -72,25 +71,27 @@ describe("verdict", () => {
     ]);
     expect(result.okCount).toBe(5);
   });
-  it("keeps an offline satellite and its stale host out of the verdict", () => {
-    const nodes = fleet.nodes.map((node) =>
-      node.name === "factory-console" ? { ...node, satellite: true } : node,
-    );
+  it("keeps offline satellites and their stale hosts out of the verdict", () => {
+    const satellites = ["factory-console", "factory-mac", "factory-kvm"].map((name) => ({
+      ...fleet.nodes[1]!,
+      name,
+      satellite: true,
+    }));
     const result = verdict({
       ...base,
-      fleet: loaded<Fleet>({ ...fleet, nodes }),
+      fleet: loaded<Fleet>({ ...fleet, nodes: [fleet.nodes[0]!, ...satellites] }),
       devices: loaded({
         devices: [{ device_id: "factory-console", health: "critical", href: "" }],
       }),
     });
-    expect(result.issues.map((issue) => issue.label)).not.toContain("factory-console offline");
-    expect(result.issues.map((issue) => issue.label)).not.toContain(
-      "factory-console host critical",
-    );
+    const labels = result.issues.map((issue) => issue.label);
+    for (const { name } of satellites) expect(labels).not.toContain(`${name} offline`);
+    expect(labels).not.toContain("factory-console host critical");
   });
   it("downgrades an online satellite's failures to warnings", () => {
     const console = {
       ...fleet.nodes[1]!,
+      name: "factory-console",
       satellite: true,
       online: true,
       services: [{ name: "rdp", kind: "rdp", target: "", ok: false, latency_ms: null }],

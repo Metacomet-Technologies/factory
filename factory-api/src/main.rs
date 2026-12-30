@@ -46,18 +46,6 @@ struct Args {
     services_config: Option<PathBuf>,
     #[arg(
         long,
-        env = "FACTORY_API_USAGE_SNAPSHOT",
-        default_value = "/var/lib/factory-usage/usage.json"
-    )]
-    usage_snapshot: PathBuf,
-    #[arg(
-        long,
-        env = "FACTORY_API_USAGE_TRIGGER",
-        default_value = "/var/lib/factory-usage-trigger/request"
-    )]
-    usage_trigger: PathBuf,
-    #[arg(
-        long,
         env = "FACTORY_API_STATIC_DIR",
         default_value = "/var/lib/factory-api/kiosk"
     )]
@@ -230,8 +218,6 @@ async fn main() -> anyhow::Result<()> {
     state.static_dir = args.static_dir;
     state.ups_addr = args.ups_addr;
     state.ups_name = args.ups_name;
-    state.usage_snapshot = args.usage_snapshot;
-    state.usage_trigger = args.usage_trigger;
     state.pricing_sources = [args.openrouter_feed_url, args.litellm_feed_url];
     state.disable_pricing_collector = args.disable_pricing_collector;
     state.backup_status = args.backup_status;

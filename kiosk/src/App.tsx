@@ -7,28 +7,12 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import {
-  Activity,
-  Cpu,
-  Moon,
-  Mountain,
-  Server,
-  Sun,
-  Terminal,
-  Info,
-  Waypoints,
-} from "lucide-react";
+import { Activity, Cpu, Moon, Mountain, Server, Sun, Info, Waypoints } from "lucide-react";
 import { useApi } from "./api/client";
 import { useStream } from "./api/stream";
 import { useBuildUpdate } from "./api/build-update";
 import type { UsageRange, GpuRange, DeviceRange } from "./api/types";
-import {
-  FleetSection,
-  GpuSection,
-  UsageSection,
-  AgentsSection,
-  TickerSection,
-} from "./components/sections";
+import { FleetSection, GpuSection, UsageSection, TickerSection } from "./components/sections";
 import { Button } from "./components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
 import { LiveIndicator } from "./components/ui/live-indicator";
@@ -199,7 +183,6 @@ export default function App() {
     enabled: path === "/",
   });
   const pricing = useApi("/v1/pricing", "", live.pricingRevision + live.snapshotRevision);
-  const agents = useApi("/v1/agents", "", live.agentsRevision + live.snapshotRevision);
   const deviceRevision = live.devicesRevision + live.snapshotRevision;
   const devices = useApi("/v1/devices", "", deviceRevision);
   // Remote devices use the templated OpenAPI paths; factory-gpu keeps its literal ones.
@@ -239,7 +222,6 @@ export default function App() {
     live.snapshotRevision +
     live.fleetRevision +
     live.pricingRevision +
-    live.agentsRevision +
     live.devicesRevision +
     live.networkRevision +
     live.upsEventRevision;
@@ -257,7 +239,6 @@ export default function App() {
       gpu,
       usage,
       pricing,
-      agents,
       devices,
       network,
       networkBadge: networkBadge(freshStatus(network.data, now)),
@@ -449,20 +430,7 @@ export default function App() {
               icon={<Activity />}
               index={4}
             />
-            <aside className="sidebar" aria-label="Frontier tools and live requests">
-              <AgentsSection
-                // The named event carries the full snapshot, so it wins until its refetch lands.
-                resource={
-                  live.agents && (!agents.data || agents.refreshing)
-                    ? { data: live.agents, loading: false, error: null }
-                    : agents
-                }
-                icon={<Terminal />}
-                revision={live.agentsRevision}
-                index={5}
-              />
-              <TickerSection requests={live.requests} connected={live.connected} index={6} />
-            </aside>
+            <TickerSection requests={live.requests} connected={live.connected} index={5} />
           </div>
         </main>
       )}

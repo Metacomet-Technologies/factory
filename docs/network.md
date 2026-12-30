@@ -39,7 +39,14 @@ A fixed registry, ordered by layer. The order drives diagnosis.
 | `lan` | Default gateway (eero), discovered from the route table | ICMP |
 | `wan` | Two anycast resolvers, e.g. 1.1.1.1 and 8.8.8.8 | ICMP |
 | `dns` | Resolve a fixed name through the system resolver | getaddrinfo timing |
-| `tailnet` | factory-console over Tailscale | TCP connect to :22 |
+| `tailnet` | tailscaled itself at Quad100 `100.100.100.100:53` | TCP connect |
+
+The tailnet probe never leaves factory-gpu: tailscaled's own netstack answers
+TCP on Quad100 port 53 whenever it is running, so a failure means tailscaled or
+`tailscale0` is down, not that a peer such as an off satellite is unreachable.
+It does not use this node's own port 22, which Tailscale SSH does not answer.
+Deploying a new target restarts factory-api, so an event that an earlier
+peer-based probe left open closes as `restart` on the first tick.
 
 Every 30 s, each target gets a burst of 10 probes, 200 ms apart, 1 s timeout.
 One sample per target per tick records `sent`, `received`, and

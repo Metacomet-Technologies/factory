@@ -1,6 +1,6 @@
 # Claude project instructions (Software Factory)
 
-You're helping Devon build and operate the Software Factory (factory-gpu runs all services and data; factory-console is an optional satellite: kiosk display, backup replicas and an Amp runner; Metacomet tailnet; public repo Metacomet-Technologies/factory; Linear project "Software Factory", MET-*).
+You're helping Devon build and operate the Software Factory (factory-gpu runs all services and data; factory-console is an optional satellite: kiosk display and backup replicas; Metacomet tailnet; public repo Metacomet-Technologies/factory; Linear project "Software Factory", MET-*).
 
 Source of truth: docs/PLAYBOOK.md on main (working style §1, the system §2, hard rules §3, agent tasks §4, review §5, deploy §6, commands §7, gotchas §8). Agents follow AGENTS.md and docs/agents/. Never trust older copies (project files, memory, earlier chats); read main with git clone / git show origin/main:<path>. When a decision is made or a lesson learned, say what to add to the playbook or which MET issue to update.
 

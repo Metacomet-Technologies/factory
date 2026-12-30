@@ -49,11 +49,9 @@ const RETENTION_SKIP_MS: i64 = 24 * 3_600_000;
 const BACKUP_RUN_MS: i64 = 2 * 3_600_000;
 /// The auto-deploy timer checks main every 2 minutes.
 const DEPLOY_STALE_MS: i64 = 15 * 60_000;
-/// Three 15-minute usage collector intervals.
-const USAGE_STALE_MS: i64 = crate::usage::STALE_MS;
 const MAX_BACKOFF_MS: i64 = 15 * 60_000;
 const MAX_RECOVERY_ATTEMPTS: u32 = 12;
-const SOURCES: [&str; 13] = [
+const SOURCES: [&str; 12] = [
     "node",
     "service",
     "gpu",
@@ -62,7 +60,6 @@ const SOURCES: [&str; 13] = [
     "backup",
     "deploy",
     "clock",
-    "usage",
     "ups",
     "devices",
     "network",
@@ -213,8 +210,6 @@ pub struct Signals {
     pub backup: Option<Vec<BackupEntry>>,
     pub deploy: Option<DeployStatus>,
     pub clock_synchronized: Option<bool>,
-    /// Collected tools and their last good reading.
-    pub usage: Option<Vec<(String, Option<i64>)>>,
     pub ups: Option<UpsRead>,
     pub ups_events: Vec<crate::ups_history::UpsEvent>,
     /// None means the device collector cannot be evaluated. Open device alerts stay open.
@@ -502,12 +497,6 @@ impl Message {
                 "clock:ntp" => (
                     "factory-gpu clock not NTP-synchronized",
                     summary.split_once("; ").map_or(summary, |(_, s)| s),
-                ),
-                "usage:stale" => (
-                    "Usage snapshot stale",
-                    summary
-                        .strip_prefix("usage snapshot stale: ")
-                        .unwrap_or(summary),
                 ),
                 "network:speedtest_failing" => (
                     "Network speed test failing",
@@ -1680,27 +1669,6 @@ impl Engine {
                     );
                 }
             }
-            "usage" => {
-                let stale: Vec<_> = signals
-                    .usage
-                    .as_ref()?
-                    .iter()
-                    .filter(|(_, at)| at.is_some_and(|at| now - at > USAGE_STALE_MS))
-                    .map(|(tool, _)| tool.as_str())
-                    .collect();
-                if !stale.is_empty() {
-                    out.insert(
-                        "usage:stale".into(),
-                        Verdict::Fire(
-                            AlertSeverity::Warning,
-                            format!(
-                                "usage snapshot stale: no good {} reading for over 45 min",
-                                stale.join(", ")
-                            ),
-                        ),
-                    );
-                }
-            }
             _ => unreachable!("unknown alert source"),
         }
         Some(out)
@@ -1985,7 +1953,6 @@ async fn read_capped(path: &Path) -> Option<Vec<u8>> {
 
 impl AppState {
     pub async fn alert_signals(&self) -> Signals {
-        let now = now_ms();
         let fleet = self.fleet.read().await.clone();
         let backup = async { parse_backup(&read_capped(&self.backup_status).await?) };
         let deploy = async { parse_deploy(&read_capped(&self.deploy_status).await?) };
@@ -2023,15 +1990,8 @@ impl AppState {
             let health: serde_json::Value = self.get("/meter/health").await.ok()?;
             serde_json::from_value(health["maintenance"]["retention"].clone()).ok()
         };
-        let (backup, deploy, clock_synchronized, pricing_pending, usage, network, meter_retention) = tokio::join!(
-            backup,
-            deploy,
-            clock,
-            pricing,
-            crate::usage::observations(&self.usage_snapshot, now),
-            network,
-            meter_retention
-        );
+        let (backup, deploy, clock_synchronized, pricing_pending, network, meter_retention) =
+            tokio::join!(backup, deploy, clock, pricing, network, meter_retention);
         let ups = Some(self.ups_latest.read().await.clone());
         let gpu = *self.gpu_latest.lock().expect("GPU sample lock");
         Signals {
@@ -2055,7 +2015,6 @@ impl AppState {
             ),
             deploy,
             clock_synchronized,
-            usage,
             ups,
             ups_events: vec![],
             network,
@@ -2893,11 +2852,17 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
         *slack.block_from.lock().unwrap() = None;
     }
-    /// Two independent alerts: clock:ntp, and usage:stale unless `last_good` is given.
-    fn clock_and_usage(synchronized: bool, last_good: Option<i64>) -> Signals {
+    /// Two independent alerts: clock:ntp, and retention:api unless `pruned` is set.
+    fn clock_and_retention(synchronized: bool, pruned: bool) -> Signals {
+        let retention = crate::types::RequestRetention {
+            status: if pruned { "ok" } else { "skipped" }.into(),
+            detail: Some("rollup unverified".into()),
+            skipped_since_ms: (!pruned).then_some(T0 - 30 * 3_600_000),
+            ..Default::default()
+        };
         Signals {
             clock_synchronized: Some(synchronized),
-            usage: Some(vec![("amp".into(), Some(last_good.unwrap_or(0)))]),
+            retention: vec![("api", Some(retention))],
             ..Default::default()
         }
     }
@@ -2916,7 +2881,7 @@ mod tests {
         let path = directory.path().join("alerts.json");
         // Two alerts open together: Slack acknowledges the first, the second hangs.
         *slack.block_from.lock().unwrap() = Some(2);
-        let firing = clock_and_usage(false, None);
+        let firing = clock_and_retention(false, false);
         let engine = Engine::load(config(&url, Some(path.clone()), true));
         interrupted_tick(&slack, engine, T0, firing.clone()).await;
         assert_eq!(slack.posts.lock().unwrap().len(), 1);
@@ -2933,27 +2898,22 @@ mod tests {
             stored,
             [
                 ("clock:ntp", Some(posts_ts(1).as_str())),
-                ("usage:stale", None)
+                ("retention:api", None)
             ]
         );
         restarted.tick(T0 + MIN, &firing).await;
         restarted.tick(T0 + 2 * MIN, &firing).await;
         assert_eq!(texts_containing(&slack, "clock not NTP-synchronized"), 1);
-        assert_eq!(texts_containing(&slack, "Usage snapshot stale"), 1);
+        assert_eq!(texts_containing(&slack, "Factory alert"), 1);
         restarted
-            .tick(T0 + 3 * MIN, &clock_and_usage(true, Some(T0 + 3 * MIN)))
+            .tick(T0 + 3 * MIN, &clock_and_retention(true, true))
             .await;
         let posts = slack.posts.lock().unwrap().clone();
         assert_eq!(posts.len(), 6, "{posts:?}");
         assert_eq!(posts[2]["thread_ts"], posts_ts(1));
         assert!(posts[2]["text"].as_str().unwrap().contains("clock not NTP"));
         assert_eq!(posts[3]["thread_ts"], posts_ts(2));
-        assert!(
-            posts[3]["text"]
-                .as_str()
-                .unwrap()
-                .contains("Usage snapshot stale")
-        );
+        assert!(posts[3]["text"].as_str().unwrap().contains("Factory alert"));
     }
 
     #[tokio::test]
@@ -2962,11 +2922,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("alerts.json");
         let mut engine = Engine::load(config(&url, Some(path.clone()), true));
-        engine.tick(T0, &clock_and_usage(false, None)).await;
+        engine.tick(T0, &clock_and_retention(false, false)).await;
         assert_eq!(slack.posts.lock().unwrap().len(), 2);
         // Both clear: the first recovery is acknowledged, the second hangs.
         *slack.block_from.lock().unwrap() = Some(4);
-        let cleared = clock_and_usage(true, Some(T0 + MIN));
+        let cleared = clock_and_retention(true, true);
         interrupted_tick(&slack, engine, T0 + MIN, cleared.clone()).await;
         assert_eq!(slack.posts.lock().unwrap().len(), 3);
 
@@ -3139,17 +3099,6 @@ mod tests {
                 &[("Details", "pricing refreshes and data writes paused")],
             ),
             (
-                "usage:stale",
-                "warning",
-                "usage snapshot stale: no good amp, claude-code reading for over 45 min",
-                "Usage snapshot stale",
-                "/|Open dashboard",
-                &[(
-                    "Details",
-                    "no good amp, claude-code reading for over 45 min",
-                )],
-            ),
-            (
                 "network:lan_down",
                 "critical",
                 "network lan down for 2 min: gateway unreachable; peak loss 100%, peak RTT 10.2 ms, peak jitter 3.4 ms",
@@ -3308,7 +3257,6 @@ mod tests {
                     error: None,
                 }]),
                 clock_synchronized: Some(true),
-                usage: Some(vec![]),
                 ups: ups(now, "OL", 99.0, 1200, "Done and passed").ups,
                 network: Some(NetworkAlertInput::default()),
                 ..fleet(now, true, true)
@@ -3366,10 +3314,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(&url, Some(dir.path().join("alerts.json")), true);
         let mut engine = Engine::load(cfg.clone());
-        engine.tick(T0, &clock_and_usage(false, None)).await;
+        engine.tick(T0, &clock_and_retention(false, false)).await;
         // Two openings, two replies, then the first update succeeds and the next hangs.
         *slack.block_from.lock().unwrap() = Some(6);
-        let healthy = clock_and_usage(true, Some(T0 + MIN));
+        let healthy = clock_and_retention(true, true);
         interrupted_tick(&slack, engine, T0 + MIN, healthy.clone()).await;
         let mut engine = Engine::load(cfg);
         engine.tick(T0 + 2 * MIN, &healthy).await;
@@ -3459,7 +3407,7 @@ mod tests {
         let cfg = config(&url, Some(dir.path().join("alerts.json")), true);
         let mut engine = Engine::load(cfg.clone());
         *slack.make_unwritable.lock().unwrap() = Some(dir.path().to_owned());
-        let firing = clock_and_usage(false, None);
+        let firing = clock_and_retention(false, false);
         engine.tick(T0, &firing).await;
         engine.tick(T0 + MIN, &firing).await;
         assert_eq!(slack.received.load(Ordering::SeqCst), 1);
@@ -3477,9 +3425,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(&url, Some(dir.path().join("alerts.json")), true);
         let mut engine = Engine::load(cfg.clone());
-        engine.tick(T0, &clock_and_usage(false, None)).await;
+        engine.tick(T0, &clock_and_retention(false, false)).await;
         *slack.fail_updates.lock().unwrap() = 100;
-        let healthy = clock_and_usage(true, Some(T0 + MIN));
+        let healthy = clock_and_retention(true, true);
         engine.tick(T0 + MIN, &healthy).await;
         assert_eq!(slack.posts.lock().unwrap().len(), 4); // both replies succeeded
         assert_eq!(slack.received.load(Ordering::SeqCst), 6);
@@ -3649,34 +3597,14 @@ mod tests {
             );
         }
 
-        // Usage snapshot staleness.
         engine.evaluate(
             T0,
             &Signals {
-                usage: Some(vec![
-                    ("amp".into(), Some(T0 - 45 * MIN)),
-                    ("codex".into(), None),
-                ]),
-                ..Default::default()
-            },
-        );
-        assert!(!keys(&engine).iter().any(|(k, _)| k.starts_with("usage")));
-        engine.evaluate(
-            T0,
-            &Signals {
-                usage: Some(vec![
-                    ("amp".into(), Some(T0 - 45 * MIN - 1)),
-                    ("claude-code".into(), Some(T0 - 3 * h)),
-                ]),
                 meter_synced_at_ms: Some(T0 - 6 * MIN),
                 ..Default::default()
             },
         );
         let found = keys(&engine);
-        assert!(found.contains(&(
-            "usage:stale".into(),
-            "usage snapshot stale: no good amp, claude-code reading for over 45 min".into()
-        )));
         assert!(found.contains(&(
             "meter:sync".into(),
             "meter sync gap: no successful sync for 6 min".into()
@@ -4073,7 +4001,6 @@ mod tests {
         .await
         .unwrap();
         state.backup_status = dir.path().join("backup.json");
-        state.usage_snapshot = dir.path().join("usage.json");
         let healthy = json!({
             "meter": {"last_success_ms": T0},
             "r2": {"last_success_ms": T0, "recovery_point_ms": T0}
@@ -4277,7 +4204,6 @@ mod tests {
         .await
         .unwrap();
         state.backup_status = dir.path().join("backup.json");
-        state.usage_snapshot = dir.path().join("usage.json");
         state.remote = Arc::new(crate::devices_ingest::Registry::new(
             crate::device_auth::Tokens::new(dir.path().join("device-tokens")),
         ));

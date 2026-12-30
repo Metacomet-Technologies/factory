@@ -11,12 +11,18 @@ services = [
   { name = "backup-timer", kind = "systemd", target = "factory-backup.timer" },
   { name = "rdp", kind = "rdp", target = "factory-gpu:3389", interval_s = 300 },
 ]
+# Satellites are optional: the factory runs normally while they are off. They
+# have no active probes, so an off satellite never slows /v1/fleet; online comes
+# from tailscale status alone.
 [[nodes]]
 name = "factory-console"
-# Satellite: optional; the factory runs normally while it is off.
 satellite = true
-services = [
-  { name = "rdp", kind = "rdp", target = "factory-console:3389", interval_s = 300 },
-  # Reachability only: no remote systemd/Chrome/replica freshness claim.
-  { name = "backup-replica-ssh", kind = "tcp", target = "factory-console:22" },
-]
+services = []
+[[nodes]]
+name = "factory-mac"
+satellite = true
+services = []
+[[nodes]]
+name = "factory-kvm"
+satellite = true
+services = []

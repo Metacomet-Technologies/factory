@@ -76,8 +76,8 @@ factory-status() {
     echo "== $h"
     ssh -o ConnectTimeout=5 "${FACTORY_SSH_USER:-$USER}@$h" 'bash -s' -- "$FACTORY_GPU" "$FACTORY_TS_DOMAIN" <<'R'
 ok="\033[32m✓\033[0m"; bad="\033[31m✗\033[0m"
-units="tailscaled amp-runner gnome-remote-desktop ufw factory-backup.timer"
-[ "$(hostname)" = "$1" ] && units="$units ollama meter factory-api" || units="$units gdm"
+units="tailscaled gnome-remote-desktop ufw factory-backup.timer"
+[ "$(hostname)" = "$1" ] && units="$units amp-runner ollama meter factory-api" || units="$units gdm"
 for u in $units; do systemctl is-active -q "$u" && echo -e "  $ok $u" || echo -e "  $bad $u ($(systemctl is-active "$u"))"; done
 f=$(systemctl --failed --no-legend --plain | awk '{print $1}' | paste -sd' '); [ -z "$f" ] && echo -e "  $ok no failed units" || echo -e "  $bad failed: $f"
 if [ "$(hostname)" = "$1" ]; then

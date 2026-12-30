@@ -1,7 +1,7 @@
 import { useEffect, useReducer, useState } from "react";
 import { apiUrl } from "./client";
 import { DEVICE_ID } from "../lib/devices";
-import type { Agents, DeviceView, GpuSample, UpsCurrent, StreamEvent } from "./types";
+import type { DeviceView, GpuSample, UpsCurrent, StreamEvent } from "./types";
 
 export interface LiveState {
   gpu: GpuSample | null | undefined;
@@ -10,11 +10,9 @@ export interface LiveState {
   upsSamples: UpsCurrent[];
   upsWarningRevision: number;
   upsEventRevision: number;
-  agents: Agents | null;
   requests: Extract<StreamEvent, { type: "llm.request" }>[];
   fleetRevision: number;
   pricingRevision: number;
-  agentsRevision: number;
   devices: DeviceView | null | undefined;
   devicesAt: number;
   devicesRevision: number;
@@ -29,11 +27,9 @@ export const initialLiveState: LiveState = {
   upsSamples: [],
   upsWarningRevision: 0,
   upsEventRevision: 0,
-  agents: null,
   requests: [],
   fleetRevision: 0,
   pricingRevision: 0,
-  agentsRevision: 0,
   devices: undefined,
   devicesAt: 0,
   devicesRevision: 0,
@@ -68,8 +64,6 @@ export function streamReducer(state: LiveState, event: StreamEvent): LiveState {
       return { ...state, fleetRevision: state.fleetRevision + 1 };
     case "pricing.changed":
       return { ...state, pricingRevision: state.pricingRevision + 1 };
-    case "agents.usage":
-      return { ...state, agents: event.data, agentsRevision: state.agentsRevision + 1 };
     case "devices.sample":
       // Null keeps its phase-1 meaning (the factory-gpu collector failed); remote devices never send it.
       if (event.data && event.data.device.device_id !== "factory-gpu")
@@ -251,45 +245,6 @@ export function parseEvent(value: unknown): StreamEvent | null {
       )
         return value as StreamEvent;
       break;
-    case "agents.usage":
-      if (
-        Array.isArray(fields.tools) &&
-        fields.tools.every((tool: unknown) => {
-          if (!tool || typeof tool !== "object") return false;
-          const t = tool as Record<string, unknown>;
-          const balance = (value: unknown) => {
-            if (!value || typeof value !== "object") return false;
-            const b = value as Record<string, unknown>;
-            return (
-              ["unit", "amount", "remaining"].every((key) => typeof b[key] === "string") &&
-              ["label", "total"].every((key) => b[key] == null || typeof b[key] === "string")
-            );
-          };
-          return (
-            ["tool", "status"].every((key) => typeof t[key] === "string") &&
-            ["source", "cli_version", "plan", "reason"].every(
-              (key) => t[key] == null || typeof t[key] === "string",
-            ) &&
-            (t.observed_at_ms == null || Number.isSafeInteger(t.observed_at_ms)) &&
-            (t.balance == null || balance(t.balance)) &&
-            Array.isArray(t.balances) &&
-            t.balances.every(balance) &&
-            Array.isArray(t.windows) &&
-            t.windows.every((window: unknown) => {
-              if (!window || typeof window !== "object") return false;
-              const w = window as Record<string, unknown>;
-              return (
-                typeof w.name === "string" &&
-                typeof w.used_percent === "number" &&
-                Number.isFinite(w.used_percent) &&
-                (w.resets_at_ms == null || Number.isSafeInteger(w.resets_at_ms))
-              );
-            })
-          );
-        })
-      )
-        return value as StreamEvent;
-      break;
   }
   return null;
 }
@@ -303,7 +258,6 @@ const EVENT_TYPES = [
   "llm.request",
   "fleet.change",
   "pricing.changed",
-  "agents.usage",
   "devices.sample",
   "network.sample",
   "network.speedtest",

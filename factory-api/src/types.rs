@@ -194,69 +194,9 @@ pub struct Pricing {
     pub warnings: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct AgentTool {
-    pub tool: String,
-    pub status: String,
-    pub note: Option<String>,
-    pub reason: Option<String>,
-    pub observed_at_ms: Option<i64>,
-    pub source: Option<String>,
-    pub cli_version: Option<String>,
-    pub plan: Option<String>,
-    pub windows: Vec<AgentWindow>,
-    /// Primary balance; the first item in balances, not an additional pool.
-    pub balance: Option<AgentBalance>,
-    /// Amp has independent USD and normalized orb-hour pools. Never sum units.
-    pub balances: Vec<AgentBalance>,
-    /// Cursor cycle spend details in USD; empty for every other tool.
-    #[serde(default)]
-    pub breakdown: Vec<AgentSpendItem>,
-    pub reset_credits_available: Option<u64>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct AgentSpendItem {
-    /// Unique within the tool: 1–64 characters from [a-z0-9._ -].
-    pub label: String,
-    /// USD decimal string with the same precision rules as balance amounts.
-    pub amount: String,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct AgentWindow {
-    pub name: String,
-    pub used_percent: f64,
-    pub resets_at_ms: Option<i64>,
-    pub window_minutes: Option<u64>,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct AgentBalance {
-    /// Decimal strings preserve provider precision; amount equals remaining.
-    pub amount: String,
-    pub unit: String,
-    pub remaining: String,
-    pub total: Option<String>,
-    /// Optional pool label; workspace USD has no inferred total.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct Agents {
-    pub tools: Vec<AgentTool>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct AgentsRefresh {
-    /// Always "accepted"; completion arrives through agents.usage SSE.
-    pub status: String,
-    pub next_allowed_at_ms: i64,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct AgentsRefreshCooldown {
-    pub error: ErrorDetail,
-    pub next_allowed_at_ms: i64,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct StreamEvent {
     /// Named SSE event: gpu.sample, ups.sample, ups.event, network.sample, network.speedtest,
-    /// llm.request, fleet.change, pricing.changed, agents.usage, or devices.sample. ups.sample
+    /// llm.request, fleet.change, pricing.changed, or devices.sample. ups.sample
     /// data is UpsCurrent or null on failure. devices.sample data is a device view, or null when
     /// the collector fails. History is not in the event.
     /// ups.event data is UpsEvent, sent once when an event opens and once when it closes.

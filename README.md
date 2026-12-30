@@ -4,7 +4,8 @@ The factory runs local AI for Metacomet on two Ubuntu nodes on the Metacomet
 tailnet. factory-gpu runs Ollama behind **meter** (a metering proxy),
 **factory-api** (aggregation API, alerts and the kiosk's static files),
 **ups-control**, backups and an Amp runner. factory-console is an optional
-satellite: the kiosk display, backup replicas and a second runner. The
+satellite: the kiosk display and backup replicas. The dashboard also shows the
+factory-mac (Mac mini) and factory-kvm satellites as online or off. The
 operating manual is [docs/PLAYBOOK.md](docs/PLAYBOOK.md); agent rules are in
 [AGENTS.md](AGENTS.md).
 
@@ -19,7 +20,6 @@ operating manual is [docs/PLAYBOOK.md](docs/PLAYBOOK.md); agent rules are in
 | `shared/`, `factory-db/` | API contract types; SQLite pool, PRAGMAs and migrations ([data model](docs/data-model.md)) |
 | `ups-control/`, `devices-agent/` | UPS control service ([docs](docs/ups.md)); device telemetry agent ([docs](docs/devices.md)) |
 | `sandbox/`, `scripts/sandbox` | Isolated synthetic stack for live checks ([docs](docs/sandbox.md)) |
-| `scripts/usage/` | Agent usage collector ([README](scripts/usage/README.md)) |
 | `scripts/env/` | Toolchain contract and setup ([docs](docs/environments.md)) |
 | `deploy/` | Installers, rollbacks, units, `factory-deploy` and the auto-deployer |
 | `client/` | Devon's Mac helpers (`gpu-ssh`, `factory-status`, ...) |

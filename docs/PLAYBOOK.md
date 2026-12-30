@@ -18,7 +18,7 @@ The working agreement and hard-won lessons for building and operating the factor
 | Node | Hardware / location | Runs |
 |---|---|---|
 | factory-gpu | Ryzen 7 3700X, 32 GB, RTX 3060 12 GB, 1.8 TB at `/srv/factory`, Ubuntu 26.04. **Wired (1 Gb/s) to the main eero**, on the **CyberPower CP1000PFCLCDa UPS** (battery outlets; USB to the PC) | Ollama (127.0.0.1:11435), **meter** proxy (:11434), **factory-api** (127.0.0.1:8080, behind Tailscale Serve) with the requests/pricing DBs and kiosk static files, NUT (UPS monitor, localhost), **factory-ups-control** (127.0.0.1:8090, Serve `/control`, dedicated user and audit DB) and monthly self-test timer, Amp runner |
-| factory-console | 2019 16" MBP (T2 kernel), 16 GB, Ubuntu 26.04. Wi-Fi via the office eero satellite | Chrome kiosk (`console` user, auto-login) on the factory-gpu dashboard URL, [MET-74](https://linear.app/metacomet/issue/MET-74/backups-for-meter-factory-api-and-pricing-sqlite-dbs) replicas, Amp runner |
+| factory-console | 2019 16" MBP (T2 kernel), 16 GB, Ubuntu 26.04. Wi-Fi via the office eero satellite | Chrome kiosk (`console` user, auto-login) on the factory-gpu dashboard URL, [MET-74](https://linear.app/metacomet/issue/MET-74/backups-for-meter-factory-api-and-pricing-sqlite-dbs) replicas |
 
 - **Tailnet:** Metacomet (`bearded-pompano.ts.net`). Both nodes are `tag:factory`. Dashboard: `https://factory-gpu.bearded-pompano.ts.net` (Tailscale Serve → 127.0.0.1:8080; no alias). ufw allows only `tailscale0`.
 - **Access policy:** admins (`group:factory-admins`) reach everything on the factory; factory → factory only on tcp 22/443/3389/11434 (8080 dropped after [MET-114](https://linear.app/metacomet/issue/MET-114/consolidate-services-onto-factory-gpu-factory-console-becomes-display); the API is loopback-only behind Serve); **factory nodes can't reach personal devices**; SSH maps each person to their own account (`DGarbs51@github` → `dgarbs51`, `agent`; `metacometdave@github` → `david`, `agent`); `tag:factory` → `tag:factory` as `factory-backup` (backups) and `agent` (Amp runners). All factory SSH rules are `accept` (no re-auth prompts). The policy has `tests` + `sshTests`.
@@ -127,7 +127,6 @@ ssh -n -o ConnectTimeout=10 dgarbs51@factory-gpu 'sudo -n systemd-run --unit=fac
 - Repo Actions options greyed out means the org setting is off; enable it at org → Settings → Actions first (the default token stays read-only).
 - When a Linear **Decided** section changes a rule, update `AGENTS.md`/docs in the next commit. Agents follow the repo file, not Linear.
 - Resolved (MET-120, 2026-10-13): Amp's **New Worktree** pre-thread `origin` fetch previously failed ("could not read Username") because credentials existed only inside threads; `agent` now has a persistent `gh` login and Git credential helper on both nodes.
-- Amp CLI auto-updates can change `amp usage` text; verify parsers against the current CLI version, not a remembered output format.
 
 **Networking / Tailscale**
 - Plain `tailscale ping` **ignores the access policy**; test blocks with `tailscale ping --icmp` or a real TCP connection.
@@ -172,7 +171,7 @@ ssh -n -o ConnectTimeout=10 dgarbs51@factory-gpu 'sudo -n systemd-run --unit=fac
 - iOS Safari doesn't run timers in background tabs; check on `visibilitychange`.
 - **1Password CLI:** with app integration, `op whoami` can say "not signed in" while `op vault list` works; `op account add` refuses unless `OP_BIOMETRIC_UNLOCK_ENABLED=false`; app-integrated `op` only works inside the desktop session.
 - Omarchy (Hyprland 0.56) moved to Lua config and dispatch.
-- `agent`'s `node` is the Vite+ shim, which picks a Node version per directory and fails with "Permission denied" when run from a directory `agent` can't read (such as an admin's home). Run anything that invokes it as `agent` from a readable directory: e.g. `cd /tmp && sudo bash /home/agent/work/factory/deploy/install-usage.sh`.
+- `agent`'s `node` is the Vite+ shim, which picks a Node version per directory and fails with "Permission denied" when run from a directory `agent` can't read (such as an admin's home). Run anything that invokes it as `agent` from a readable directory, e.g. `cd /tmp` first.
 
 ## 9. Where things are tracked
 

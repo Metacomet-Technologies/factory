@@ -157,7 +157,7 @@ async fn dispatch(State(mut state): State<AppState>, request: Request<Body>) -> 
     let confirm = path
         .strip_prefix("/v1/pricing/confirm/")
         .filter(|family| !family.is_empty() && !family.contains('/'));
-    let post = matches!(path, "/v1/pricing/refresh" | "/v1/agents/refresh") || confirm.is_some();
+    let post = path == "/v1/pricing/refresh" || confirm.is_some();
     if !matches!(
         path,
         "/v1/health"
@@ -175,8 +175,6 @@ async fn dispatch(State(mut state): State<AppState>, request: Request<Body>) -> 
             | "/v1/network/events"
             | "/v1/pricing"
             | "/v1/pricing/refresh"
-            | "/v1/agents"
-            | "/v1/agents/refresh"
             | "/v1/alerts"
             | "/v1/stream"
             | "/openapi.json"
@@ -215,8 +213,6 @@ async fn dispatch(State(mut state): State<AppState>, request: Request<Body>) -> 
     match path {
         "/v1/health" => health(&state).await.into_response(),
         "/v1/fleet" => fleet(&state).await.into_response(),
-        "/v1/agents" => agents(&state).await.into_response(),
-        "/v1/agents/refresh" => refresh_agents(&state, request).await,
         "/v1/alerts" => alerts(&state).await.into_response(),
         "/v1/ups" => ups(&state).await.into_response(),
         "/v1/ups/history" => ups_history(&state, request).await,
@@ -924,85 +920,10 @@ async fn network_events(state: &AppState, request: Request<Body>) -> Response {
         Err(e) => response::<()>(Err(e)),
     }
 }
-#[utoipa::path(get, path="/v1/agents", responses((status=200, description="OK", body=Agents)))]
-async fn agents(state: &AppState) -> Json<Agents> {
-    Json(crate::usage::read(&state.usage_snapshot).await)
-}
 /// Active alerts and the last 20 cleared ones, as posted to Slack `#factory-alerts`.
 #[utoipa::path(get, path="/v1/alerts", responses((status=200, description="OK", body=Alerts)))]
 async fn alerts(state: &AppState) -> Json<Alerts> {
     Json(state.alerts.view().await)
-}
-#[utoipa::path(post, path="/v1/agents/refresh", responses(
-    (status=202, description="Accepted", body=AgentsRefresh),
-    (status=429, description="Too many requests", body=AgentsRefreshCooldown, headers(("Retry-After"=u64, description="Seconds until next refresh, rounded up"))),
-    (status=400, description="Invalid request", body=ApiError), (status=403, description="Forbidden", body=ApiError),
-    (status=413, description="Request too large", body=ApiError), (status=500, description="Internal error", body=ApiError)
-))]
-async fn refresh_agents(state: &AppState, request: Request<Body>) -> Response {
-    // Block cross-site browser submissions without adding privileges or auth.
-    if request
-        .headers()
-        .get("sec-fetch-site")
-        .is_some_and(|v| v == "cross-site")
-    {
-        return error(
-            StatusCode::FORBIDDEN,
-            "cross_site",
-            "cross-site refresh refused",
-        );
-    }
-    match axum::body::to_bytes(request.into_body(), 1024).await {
-        Ok(body) if body.is_empty() => (),
-        Ok(_) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "unexpected_body",
-                "refresh takes no body",
-            );
-        }
-        Err(_) => {
-            return error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "body_too_large",
-                "body exceeds 1024 bytes",
-            );
-        }
-    }
-    match state.refresh_usage().await {
-        Ok((true, next_allowed_at_ms)) => (
-            StatusCode::ACCEPTED,
-            Json(AgentsRefresh {
-                status: "accepted".into(),
-                next_allowed_at_ms,
-            }),
-        )
-            .into_response(),
-        Ok((false, next_allowed_at_ms)) => {
-            let mut response = (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(AgentsRefreshCooldown {
-                    error: ErrorDetail {
-                        code: "cooldown".into(),
-                        message: "usage refresh is cooling down".into(),
-                    },
-                    next_allowed_at_ms,
-                }),
-            )
-                .into_response();
-            let seconds =
-                (next_allowed_at_ms.saturating_sub(now_ms()).max(1) as u64).div_ceil(1000);
-            response
-                .headers_mut()
-                .insert("retry-after", seconds.to_string().parse().unwrap());
-            response
-        }
-        Err(_) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "trigger_write_failed",
-            "could not request usage refresh",
-        ),
-    }
 }
 #[utoipa::path(get, path="/v1/stream", responses((status=200, description="OK", content_type="text/event-stream", body=StreamEvent)))]
 fn stream(
@@ -1071,8 +992,6 @@ async fn confirm_selection(state: &AppState, family: String) -> Response {
     paths(
         health,
         fleet,
-        agents,
-        refresh_agents,
         alerts,
         stream,
         usage,
@@ -1115,7 +1034,6 @@ async fn confirm_selection(state: &AppState, family: String) -> Response {
         NetworkSpeedTest,
         Sample,
         Pricing,
-        Agents,
         Alerts,
         StreamEvent,
         LlmRequest,

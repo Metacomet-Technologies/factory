@@ -19,7 +19,10 @@ const TIMEOUT: Duration = Duration::from_secs(1);
 const PING_DEADLINE: Duration = Duration::from_secs(5);
 pub const DEFAULT_WAN_TARGETS: &str = "1.1.1.1,8.8.8.8";
 pub const DEFAULT_DNS_NAME: &str = "cloudflare.com";
-pub const DEFAULT_TAILNET_TARGET: &str = "factory-console:22";
+/// Quad100, served by tailscaled itself: TCP 53 never leaves this host, so a
+/// failure means tailscaled or its interface is down, never that a peer is off.
+/// (Tailscale SSH does not answer this node's own port-22 connections.)
+pub const DEFAULT_TAILNET_TARGET: &str = "100.100.100.100:53";
 pub const DEFAULT_ROUTE_TABLE: &str = "/proc/net/route";
 
 /// Declaration order is registry order; diagnosis blames the first down layer, else the first failing one.
@@ -659,21 +662,21 @@ rtt min/avg/max/mdev = 0.315/0.402/0.988/0.201 ms, pipe 2
         assert_eq!(Layer::parse("wifi"), None);
         let one = |s: &str| -> Vec<IpAddr> { vec![s.parse().unwrap()] };
         for (wan, dns, tailnet) in [
-            (vec![], "cloudflare.com", "factory-console:22"),
+            (vec![], "cloudflare.com", "tailnet-peer:22"),
             (
                 vec!["1.1.1.1".parse().unwrap(), "1.1.1.1".parse().unwrap()],
                 "cloudflare.com",
-                "factory-console:22",
+                "tailnet-peer:22",
             ),
-            (one("0.0.0.0"), "cloudflare.com", "factory-console:22"),
-            (one("224.0.0.1"), "cloudflare.com", "factory-console:22"),
-            (one("1.1.1.1"), "1.1.1.1", "factory-console:22"),
-            (one("1.1.1.1"), "", "factory-console:22"),
-            (one("1.1.1.1"), "bad_name.com", "factory-console:22"),
-            (one("1.1.1.1"), "-bad.com", "factory-console:22"),
-            (one("1.1.1.1"), "cloudflare.com", "factory-console"),
-            (one("1.1.1.1"), "cloudflare.com", "factory-console:0"),
-            (one("1.1.1.1"), "cloudflare.com", "factory-console:70000"),
+            (one("0.0.0.0"), "cloudflare.com", "tailnet-peer:22"),
+            (one("224.0.0.1"), "cloudflare.com", "tailnet-peer:22"),
+            (one("1.1.1.1"), "1.1.1.1", "tailnet-peer:22"),
+            (one("1.1.1.1"), "", "tailnet-peer:22"),
+            (one("1.1.1.1"), "bad_name.com", "tailnet-peer:22"),
+            (one("1.1.1.1"), "-bad.com", "tailnet-peer:22"),
+            (one("1.1.1.1"), "cloudflare.com", "tailnet-peer"),
+            (one("1.1.1.1"), "cloudflare.com", "tailnet-peer:0"),
+            (one("1.1.1.1"), "cloudflare.com", "tailnet-peer:70000"),
             (one("1.1.1.1"), "cloudflare.com", ":22"),
             (one("1.1.1.1"), "cloudflare.com", "::1:22"),
             (one("1.1.1.1"), "cloudflare.com", "a b:22"),
@@ -683,7 +686,7 @@ rtt min/avg/max/mdev = 0.315/0.402/0.988/0.201 ms, pipe 2
                 "{wan:?} {dns} {tailnet}"
             );
         }
-        for tailnet in ["127.0.0.1:2222", "[::1]:22", "factory-console.ts.net:22"] {
+        for tailnet in ["127.0.0.1:2222", "[::1]:22", "peer.example.ts.net:22"] {
             NetworkConfig::new(
                 "/r".into(),
                 one("2606:4700::1111"),

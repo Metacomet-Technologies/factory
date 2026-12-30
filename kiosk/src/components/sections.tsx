@@ -9,12 +9,10 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
-import { AlertTriangle, ArrowUpRight, Radio, RefreshCw } from "lucide-react";
+import { AlertTriangle, ArrowUpRight, Radio } from "lucide-react";
 import type { Resource } from "../api/client";
-import { useAgentsRefresh } from "../api/agents-refresh";
 import type { LiveState } from "../api/stream";
 import type {
-  Agents,
   DeviceList,
   Fleet,
   Gpu,
@@ -28,11 +26,9 @@ import { count, ms, number, seen, time, usd } from "../lib/format";
 import { Panel, Tile } from "./ui/panel";
 import { Stat, StatGrid } from "./ui/stat";
 import { StatusChip, StatusText } from "./ui/status-chip";
-import { MeterBar } from "./ui/meter-bar";
 import { RangeToggle } from "./ui/range-toggle";
 import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
 import { Skeleton } from "./ui/skeleton";
-import { Button } from "./ui/button";
 import { Separator } from "./ui/separator";
 
 const GpuChart = lazy(() => import("./gpu-chart"));
@@ -247,7 +243,9 @@ export function FleetSection({
               </p>
               <Separator className="node-separator" />
               {node.services.length === 0 ? (
-                <p className="muted">No services reported.</p>
+                <p className="muted">
+                  {node.satellite ? "Tailscale reachability only." : "No services reported."}
+                </p>
               ) : (
                 <ul className="services">
                   {node.services.map((service) => (
@@ -445,193 +443,6 @@ export function UsageSection({
     </a>
   );
 }
-function balanceText(balance: Agents["tools"][number]["balances"][number]) {
-  const format = (value: string | null | undefined) => {
-    if (value == null) return "—";
-    const amount = Number(value);
-    if (!Number.isFinite(amount)) return "—";
-    return `${balance.unit === "usd" ? "$" : ""}${new Intl.NumberFormat("en-US", {
-      maximumFractionDigits: 2,
-    }).format(amount)}`;
-  };
-  const unit =
-    balance.unit === "usd"
-      ? ""
-      : balance.unit === "orb_hours"
-        ? " orb hours"
-        : balance.unit === "codex_credits"
-          ? " Codex credits"
-          : ` ${balance.unit}`;
-  return `${balance.label ? `${balance.label}: ` : ""}${format(balance.remaining)}${balance.total == null ? "" : ` of ${format(balance.total)}`}${unit}`;
-}
-export function AgentsSection({
-  resource,
-  icon,
-  revision = 0,
-  index,
-}: {
-  resource: Resource<Agents>;
-  icon: ReactNode;
-  revision?: number;
-  index?: number;
-}) {
-  const [now, setNow] = useState(Date.now);
-  const observations = resource.data?.tools.flatMap((tool) =>
-    tool.observed_at_ms == null ? [] : [tool.observed_at_ms],
-  );
-  const refresh = useAgentsRefresh(
-    revision,
-    now,
-    observations?.length ? Math.max(...observations) : null,
-  );
-  useEffect(() => {
-    const tick = () => setNow(Date.now());
-    const timer = setInterval(tick, 1000);
-    document.addEventListener("visibilitychange", tick);
-    window.addEventListener("pageshow", tick);
-    return () => {
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", tick);
-      window.removeEventListener("pageshow", tick);
-    };
-  }, []);
-  return (
-    <Panel
-      title="Frontier CLIs"
-      subtitle="Account capacity, not local usage"
-      icon={icon}
-      index={index}
-      action={
-        <div className="agent-refresh">
-          <span
-            role="status"
-            aria-live="polite"
-            className={
-              refresh.message?.includes("fail") || refresh.message?.includes("didn't")
-                ? "status-warn"
-                : "muted"
-            }
-          >
-            {refresh.message}
-            {refresh.countdown && <span className="muted block">{refresh.countdown}</span>}
-          </span>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            className="accent-text disabled:bg-transparent disabled:text-muted-foreground disabled:pointer-events-auto"
-            aria-label="Refresh usage"
-            title={refresh.seconds > 0 ? `Next refresh in ${refresh.seconds} s` : "Refresh usage"}
-            disabled={refresh.refreshing || refresh.seconds > 0}
-            onClick={() => void refresh.refresh()}
-          >
-            <RefreshCw aria-hidden="true" className={refresh.refreshing ? "animate-spin" : ""} />
-          </Button>
-        </div>
-      }
-    >
-      <ResourceState
-        resource={resource}
-        empty={resource.data?.tools.length === 0 ? "No frontier tools configured." : undefined}
-      />
-      <ul className="agent-list">
-        {resource.data?.tools.length
-          ? [
-              ["amp", "Amp"],
-              ["cursor", "Cursor"],
-              ["claude-code", "Claude Code"],
-              ["codex", "ChatGPT"],
-              ["kimi", "Kimi"],
-              ["opencode", "OpenCode"],
-            ].map(([id, label]) => {
-              const tool = resource.data?.tools.find((tool) => tool.tool === id);
-              const status = tool?.status ?? "unknown";
-              const known = status === "ok" || status === "stale";
-              const observed =
-                tool?.observed_at_ms == null
-                  ? "observed —"
-                  : `observed ${Math.max(0, Math.floor((now - tool.observed_at_ms) / 60_000))} min ago`;
-              return (
-                <li key={id} tabIndex={0} aria-label={label}>
-                  <div className="row agent-heading">
-                    <h3
-                      title={
-                        [tool?.source, tool?.cli_version].filter(Boolean).join(" · ") || undefined
-                      }
-                    >
-                      {label}
-                    </h3>
-                    <span className="muted">Plan: {known ? (tool?.plan ?? "—") : "—"}</span>
-                    <p className={status === "ok" ? "muted" : "status-warn agent-status"}>
-                      {known
-                        ? `${status === "stale" ? "stale · " : ""}${observed}`
-                        : status === "not_tracked"
-                          ? "not tracked"
-                          : "unknown"}
-                    </p>
-                  </div>
-                  {status !== "ok" && (
-                    <p className="status-warn agent-status">
-                      {tool?.reason ?? "—"}
-                      {tool?.cli_version ? ` (${id} ${tool.cli_version})` : ""}
-                    </p>
-                  )}
-                  {known ? (
-                    <div
-                      className={status === "stale" ? "agent-values agent-stale" : "agent-values"}
-                    >
-                      {tool?.windows.length ? (
-                        tool.windows.map((window) => (
-                          <div className="agent-window" key={window.name}>
-                            <span>{window.name.replaceAll("_", " ")}</span>
-                            <MeterBar
-                              label={`${label} ${window.name} used`}
-                              value={window.used_percent}
-                              tone={
-                                status === "stale"
-                                  ? "muted"
-                                  : window.used_percent >= 90
-                                    ? "fail"
-                                    : window.used_percent >= 75
-                                      ? "warn"
-                                      : "accent"
-                              }
-                            />
-                            <span>{number(window.used_percent)}% used</span>
-                            <span
-                              className="muted"
-                              title={
-                                window.resets_at_ms == null
-                                  ? undefined
-                                  : new Date(window.resets_at_ms).toISOString()
-                              }
-                            >
-                              resets in{" "}
-                              {window.resets_at_ms == null
-                                ? "—"
-                                : ms(Math.max(0, window.resets_at_ms - now))}
-                            </span>
-                          </div>
-                        ))
-                      ) : (
-                        <p className="muted">Windows: —</p>
-                      )}
-                      <p className="agent-balances">
-                        {tool?.balances.length
-                          ? tool.balances.map(balanceText).join(" · ")
-                          : tool?.balance
-                            ? balanceText(tool.balance)
-                            : "Balance: —"}
-                      </p>
-                    </div>
-                  ) : null}
-                </li>
-              );
-            })
-          : null}
-      </ul>
-    </Panel>
-  );
-}
 export function TickerSection({
   requests,
   connected,
@@ -654,6 +465,7 @@ export function TickerSection({
       title="Live requests"
       subtitle="Most recent completions"
       icon={<Radio />}
+      className="requests"
       index={index}
       action={<span className="muted">{requests.length} recent</span>}
     >

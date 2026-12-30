@@ -52,20 +52,20 @@ At ≥1280 px the grid is `minmax(0,1fr) minmax(0,1fr) minmax(0,0.92fr)` with ro
 ```
 row 1  Fleet (cols 1–2)                       ┐
 row 2  GPU (cols 1–2: stats 2×2 | comet)      │ sidebar (col 3, rows 1–4):
-row 3  UPS (col 1)     Local LLM (col 2)      │ Frontier CLIs, Live requests
+row 3  UPS (col 1)     Local LLM (col 2)      │ Live requests
 row 4  — open: the ridgeline shows through —  ┘
 ```
 
 - Rows hug their content and the spare height falls to row 4, so no panel stretches and the range is visible below UPS and Local LLM.
 - GPU runs wide: a 2×2 stat block (utilization is the hero) beside a 92 px comet trend.
 - UPS puts Charge and its meter across the top, then Runtime, Load and Input/output in three auto columns.
-- The sidebar owns column 3 from top to bottom. The ticker's `role="log"` keeps its own scroll cap, so new requests never grow the page.
+- Live requests owns column 3 from top to bottom. The main columns set the height; the ticker's `role="log"` fills the panel and scrolls, so new requests never grow the page.
 
-Measured at 1728×1117 in both themes: Fleet 210, GPU 215, UPS 241, Local LLM 196, sidebar 797 of the 1028 px in `main`. `main.scrollHeight` equals `clientHeight` (1028 = 1028), with about 60 px to spare in column 3. After adding anything, re-measure `scrollHeight ≤ clientHeight` in every state: steady, loading, error, outage and reconnecting. At 1280×800 the page scrolls inside `main` with no horizontal overflow.
+After adding anything, re-measure `scrollHeight ≤ clientHeight` in every state: steady, loading, error, outage and reconnecting. At 1280×800 the page scrolls inside `main` with no horizontal overflow.
 
 ## 640–1279 px
 
-Two columns at gap 16. Fleet and GPU take one column each. UPS and Local LLM span both. The sidebar spans both as two columns (Frontier CLIs | Live requests). Kiosk density is off: panel padding 18, num-lg 30, num 20, trend 88.
+Two columns at gap 16. Fleet and GPU take one column each. UPS and Local LLM span both. Live requests spans both. Kiosk density is off: panel padding 18, num-lg 30, num 20, trend 88.
 
 ## Narrow width (< 640 px)
 
@@ -73,7 +73,6 @@ Two columns at gap 16. Fleet and GPU take one column each. UPS and Local LLM spa
 - Top bar 10 × 14. The brand mark hides and the wordmark and crumbs drop to 15 px. LiveIndicator is 11 px. Header actions sit at gap 2.
 - The page header stacks and the aside left-aligns. The title is 23 px. Panel padding is 16. Stat lg is 26.
 - LLM model performance switches from the Table to per-model Tile + KeyValue cards (`.model-table` hidden, `.model-cards` shown).
-- Agent windows go back to the two-row grid (name and meter above, percent and reset beside).
 - UPS readings are 2-up, and the energy and chart grids are 1-up.
 
 ## Destructive actions (UPS Controls)

@@ -18,7 +18,6 @@ pub mod rollups;
 pub mod types;
 pub mod ups;
 pub mod ups_history;
-mod usage;
 
 use anyhow::Result;
 use serde::de::DeserializeOwned;
@@ -51,8 +50,6 @@ pub struct AppState {
     pub db_path: PathBuf,
     pub pricing_db_path: PathBuf,
     pub static_dir: PathBuf,
-    pub usage_snapshot: PathBuf,
-    pub usage_trigger: PathBuf,
     /// MET-74 backup status file read by the alert engine.
     pub backup_status: PathBuf,
     /// Auto-deploy status file read by the alert engine.
@@ -62,7 +59,6 @@ pub struct AppState {
     /// Remote device credentials and ingest state (docs/devices-ingest.md).
     pub remote: Arc<devices_ingest::Registry>,
     pub alerts: Arc<alerts::Alerting>,
-    usage_refresh_lock: Arc<std::sync::Mutex<()>>,
     meter_sync_lock: Arc<tokio::sync::Mutex<()>>,
     pub config: Arc<fleet::Config>,
     pub client: reqwest::Client,
@@ -133,8 +129,6 @@ impl AppState {
             db_path,
             pricing_db_path,
             static_dir: "/var/lib/factory-api/kiosk".into(),
-            usage_snapshot: "/var/lib/factory-usage/usage.json".into(),
-            usage_trigger: "/var/lib/factory-usage-trigger/request".into(),
             backup_status: alerts::DEFAULT_BACKUP_STATUS.into(),
             deploy_status: alerts::DEFAULT_DEPLOY_STATUS.into(),
             devices_root: PathBuf::from("/"),
@@ -143,7 +137,6 @@ impl AppState {
                 device_auth::DEFAULT_PATH,
             ))),
             alerts: Arc::new(alerts::Alerting::new(alerts::Config::default())),
-            usage_refresh_lock: Default::default(),
             meter_sync_lock: Default::default(),
             config: Arc::new(config),
             client,
@@ -949,8 +942,7 @@ impl AppState {
         }
     }
     pub fn start_collectors(&self) -> Vec<tokio::task::JoinHandle<()>> {
-        let mut tasks = vec![self.start_usage_collector(Duration::from_secs(30))];
-        tasks.extend(self.start_alerts());
+        let mut tasks: Vec<_> = self.start_alerts().into_iter().collect();
         if self.disable_pricing_collector {
             tracing::info!(
                 "pricing collector disabled; manual refresh and confirmation remain enabled"

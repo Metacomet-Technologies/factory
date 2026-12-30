@@ -1,6 +1,6 @@
 import type { Resource } from "../api/client";
 import type { StreamStatus } from "../api/stream";
-import type { Agents, DeviceList, Fleet, Gpu, Pricing, Usage, UpsCurrent } from "../api/types";
+import type { DeviceList, Fleet, Gpu, Pricing, Usage, UpsCurrent } from "../api/types";
 import type { VerdictIssue } from "../components/ui/verdict";
 import type { NetworkBadge } from "./network";
 import type { UpsLabel } from "../components/ups";
@@ -10,7 +10,6 @@ export type VerdictInput = {
   gpu: Resource<Gpu>;
   usage: Resource<Usage>;
   pricing: Resource<Pricing>;
-  agents: Resource<Agents>;
   devices: Resource<DeviceList>;
   network: Resource<unknown>;
   networkBadge: NetworkBadge;
@@ -38,7 +37,8 @@ export function verdict(input: VerdictInput): { issues: VerdictIssue[]; okCount:
     return !resource.error;
   };
 
-  // A satellite (factory-console) is optional: off is not an issue, and its problems only warn.
+  // Satellites (factory-console, factory-mac, factory-kvm, …) are optional: off is not an
+  // issue, and their problems only warn.
   const nodes = input.fleet.data?.nodes ?? [];
   const satellite = (name: string) => nodes.some((node) => node.name === name && node.satellite);
   const off = (name: string) =>
@@ -76,7 +76,6 @@ export function verdict(input: VerdictInput): { issues: VerdictIssue[]; okCount:
       `${pending} pricing ${pending === 1 ? "family" : "families"} pending`,
     );
   }
-  section("Frontier CLIs", input.agents);
   if (section("Network", input.network) && input.networkBadge.tone !== "neutral")
     check(
       input.networkBadge.tone === "ok",

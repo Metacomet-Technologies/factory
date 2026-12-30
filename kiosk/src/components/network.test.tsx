@@ -49,7 +49,6 @@ function serve(network: Network = networkFixtures(), override?: (path: string) =
       "/v1/gpu": data.gpu,
       "/v1/ups": { generated_at_ms: Date.now(), current: null, warnings: [] },
       "/v1/pricing": data.pricing,
-      "/v1/agents": data.agents,
       "/v1/devices": { generated_at_ms: Date.now(), devices: [] },
       "/v1/network": network.status,
       "/v1/network/history": network.history,

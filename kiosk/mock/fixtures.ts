@@ -1,13 +1,4 @@
-import type {
-  Agents,
-  Fleet,
-  Gpu,
-  Health,
-  Pricing,
-  Usage,
-  UsageRange,
-  GpuRange,
-} from "../src/api/types.ts";
+import type { Fleet, Gpu, Health, Pricing, Usage, UsageRange, GpuRange } from "../src/api/types.ts";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -29,154 +20,6 @@ const build = {
   built_at_ms: 1_790_000_000_000,
   inputs_fingerprint: "012345abcdef",
 };
-
-export function agentFixtures(
-  status: "ok" | "stale" | "unknown" | "not_tracked" = "ok",
-  now = Date.now(),
-): Agents {
-  const tools: Agents["tools"] = [
-    {
-      tool: "amp",
-      status,
-      plan: "Gigawatt",
-      source: "amp-cli",
-      cli_version: "0.0.1791763306-ged595a",
-      observed_at_ms: now - 7 * 60_000,
-      windows: [
-        {
-          name: "agent",
-          used_percent: 14,
-          resets_at_ms: now + 29 * 86_400_000,
-          window_minutes: null,
-        },
-        { name: "orb", used_percent: 0, resets_at_ms: now + 29 * 86_400_000, window_minutes: null },
-      ],
-      balances: [
-        { amount: "171.27", remaining: "171.27", total: "200", unit: "usd" },
-        { amount: "998.1", remaining: "998.1", total: "1000", unit: "orb_hours" },
-      ],
-    },
-    {
-      tool: "cursor",
-      status,
-      plan: "pro",
-      source: "cursor-about",
-      cli_version: "2026.10.16-e3cb207",
-      observed_at_ms: now - 6 * 60_000,
-      windows: [],
-      balances: [],
-      balance: null,
-    },
-    {
-      tool: "claude-code",
-      status,
-      plan: null,
-      source: "claude-usage",
-      cli_version: "2.1.296",
-      observed_at_ms: now - 4 * 60_000,
-      windows: [
-        {
-          name: "five_hour",
-          used_percent: 13,
-          resets_at_ms: now + 95 * 60_000,
-          window_minutes: 300,
-        },
-        {
-          name: "weekly",
-          used_percent: 12,
-          resets_at_ms: now + 3 * 86_400_000,
-          window_minutes: 10080,
-        },
-        {
-          name: "weekly_fable",
-          used_percent: 0,
-          resets_at_ms: now + 3 * 86_400_000,
-          window_minutes: 10080,
-        },
-      ],
-      balances: [],
-      balance: null,
-    },
-    {
-      tool: "codex",
-      status,
-      plan: "pro",
-      source: "codex-app-server",
-      cli_version: "0.162.1",
-      observed_at_ms: now - 2 * 60_000,
-      windows: [
-        {
-          name: "weekly",
-          used_percent: 17,
-          resets_at_ms: now + 6 * 86_400_000,
-          window_minutes: 10080,
-        },
-      ],
-      balances: [
-        {
-          amount: "62500.0000000000",
-          remaining: "62500.0000000000",
-          total: null,
-          unit: "codex_credits",
-        },
-      ],
-    },
-    {
-      tool: "kimi",
-      status,
-      plan: null,
-      source: "kimi-oauth-usage",
-      cli_version: "2.2.0",
-      observed_at_ms: now - 5 * 60_000,
-      windows: [
-        {
-          name: "five_hour",
-          used_percent: 20,
-          resets_at_ms: now + 3 * 60 * 60_000,
-          window_minutes: 300,
-        },
-        {
-          name: "weekly",
-          used_percent: 8,
-          resets_at_ms: now + 4 * 86_400_000,
-          window_minutes: 10080,
-        },
-        {
-          name: "monthly",
-          used_percent: 35,
-          resets_at_ms: now + 14 * 86_400_000,
-          window_minutes: null,
-        },
-      ],
-      balances: [{ amount: "12.5", remaining: "12.5", total: "50", unit: "usd" }],
-    },
-    {
-      tool: "opencode",
-      status,
-      plan: null,
-      source: "opencode-stats",
-      cli_version: "1.19.3",
-      observed_at_ms: now - 3 * 60_000,
-      windows: [],
-      balances: [
-        { amount: "1.25", remaining: "1.25", total: null, unit: "usd", label: "session cost" },
-      ],
-    },
-  ];
-  for (const tool of tools) {
-    tool.balance = tool.balances[0] ?? null;
-    if (status === "stale") tool.observed_at_ms = now - 51 * 60_000;
-    if (status === "unknown" || status === "not_tracked") {
-      tool.plan = null;
-      tool.observed_at_ms = null;
-      tool.windows = [];
-      tool.balances = [];
-      tool.balance = null;
-      tool.reason = status === "unknown" ? "usage source unavailable" : null;
-    }
-  }
-  return { tools };
-}
 
 export function fixtures(
   outage = false,
@@ -233,6 +76,15 @@ export function fixtures(
             checked_at_ms: now,
             ...build,
           },
+          {
+            name: "backup-timer",
+            kind: "systemd",
+            target: "factory-backup.timer",
+            ok: false,
+            latency_ms: null,
+            detail: "Unit is inactive",
+            checked_at_ms: now,
+          },
         ],
       },
       {
@@ -242,25 +94,24 @@ export function fixtures(
         online: true,
         last_seen_ms: null,
         os: "Linux",
-        services: [
-          {
-            name: "backup",
-            kind: "systemd",
-            target: "factory-backup.service",
-            ok: false,
-            latency_ms: null,
-            detail: "Unit is inactive",
-            checked_at_ms: now,
-          },
-        ],
+        services: [],
       },
       {
-        name: "factory-edge",
-        satellite: false,
+        name: "factory-mac",
+        satellite: true,
         tailscale_ip: "100.91.20.12",
         online: false,
-        last_seen_ms: now - 8_100_000,
-        os: null,
+        last_seen_ms: now - 15_300_000,
+        os: "macOS",
+        services: [],
+      },
+      {
+        name: "factory-kvm",
+        satellite: true,
+        tailscale_ip: "100.91.20.13",
+        online: true,
+        last_seen_ms: null,
+        os: "Linux",
         services: [],
       },
     ],
@@ -403,6 +254,5 @@ export function fixtures(
     ],
     warnings: outage ? ["Pricing provider unavailable. Reference rates are unknown."] : [],
   };
-  const agents = agentFixtures(outage ? "unknown" : "ok", now);
-  return { health, fleet, usage, gpu, pricing, agents };
+  return { health, fleet, usage, gpu, pricing };
 }

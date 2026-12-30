@@ -7,7 +7,8 @@ fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || fail 'Run install-environment-cleanup.sh as root.'
 trap 'printf "ERROR: environment cleanup failed at line %s; use rollback-environment-cleanup.sh %s\n" "$LINENO" "${snapshot:-SNAPSHOT}" >&2' ERR
 [[ $# -eq 0 ]] || fail 'Usage: install-environment-cleanup.sh'
-case $(hostname -s) in factory-gpu|factory-console) ;; *) fail 'Factory nodes only.' ;; esac
+# The Amp runner runs on factory-gpu only; factory-console has none.
+[[ $(hostname -s) == factory-gpu ]] || fail 'factory-gpu only.'
 for tool in systemctl python3 cp mktemp dirname cmp; do command -v "$tool" >/dev/null; done
 systemctl is-active --quiet amp-runner.service
 pid=$(systemctl show amp-runner.service -p MainPID --value)

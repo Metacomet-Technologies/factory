@@ -33,9 +33,11 @@ Defaults and environment equivalents (CLI flags take precedence):
   confirmation and snapshot reads still work. Environment value `0` keeps it enabled.
 - `--services-config` / `FACTORY_API_SERVICES_CONFIG`: optional TOML file;
   defaults are embedded from `factory-api/config/services.toml`. A node with
-  `satellite = true` (factory-console) is optional: while it is offline the
-  kiosk verdict stays green, its tile reads "Off · satellite", and the offline
-  alert is a one-time Info post instead of Critical.
+  `satellite = true` (factory-console, factory-mac and factory-kvm) is optional:
+  while it is offline the kiosk verdict stays green, its tile reads
+  "Off · satellite", and the offline alert is a one-time Info post instead of
+  Critical. Satellites have no service checks; online comes from `tailscale
+  status` alone, so an off satellite never slows `/v1/fleet`.
 - `--static-dir` / `FACTORY_API_STATIC_DIR`: `/var/lib/factory-api/kiosk`;
   runtime kiosk files, not embedded in the binary.
 - `RUST_LOG`: defaults to `factory_api=info`.
@@ -60,9 +62,8 @@ Endpoints:
   `systemd` targets are allowed only on factory-gpu. Missing discovery data
   gives offline nodes and null metadata; failed service checks retain details.
   The embedded self-check follows `--listen`'s port, including the :18080 check.
-  GPU hosts API/static/meter/Ollama and the backup timer. Console's
-  `backup-replica-ssh` checks transport reachability only, not replica freshness,
-  Chrome, or its Amp runner; no remote systemd execution or watchdog is added.
+  GPU hosts API/static/meter/Ollama and the backup timer. Satellites are
+  never probed; no remote systemd execution or watchdog is added.
 - `GET /v1/llm/usage?range=24h|7d|30d`: totals, reference-family spend avoided,
   per-model tokens/rates/nearest-rank latency percentiles, load time and warnings.
   Default range is 24h. All meter rows count, including non-model requests;
@@ -78,14 +79,8 @@ Endpoints:
 - `POST /v1/pricing/confirm/{family}`: explicitly confirms the current pending
   selection. Percent-encode spaces. Unknown families return 404; no pending
   selection returns 409. Never called automatically.
-- `GET /v1/agents`: Amp, Claude Code and Codex usage from `--usage-snapshot` /
-  `FACTORY_API_USAGE_SNAPSHOT` (default `/var/lib/factory-usage/usage.json`).
-  Missing/invalid snapshots return 200 with unknown tracked tools and a reason.
-  Tracked tools are Amp, Cursor, Claude Code, Codex, Kimi and OpenCode.
-  Cursor reports plan only. OpenCode reports local session cost, not remaining
-  quota. Kimi reports local quota windows and a USD wallet when present.
-- `GET /v1/stream`: SSE events named `gpu.sample`, `llm.request`, `fleet.change`,
-  `pricing.changed`, and `agents.usage`, with JSON `{type, ts_ms, data}`. Independent
+- `GET /v1/stream`: SSE events named `gpu.sample`, `llm.request`, `fleet.change`
+  and `pricing.changed`, with JSON `{type, ts_ms, data}`. Independent
   `: keepalive` comments run every 15 seconds, even during event traffic.
   Events are live notifications, not replayable history; reconnecting clients
   should fetch snapshots. Lagged subscribers skip missed events with a log warning.
