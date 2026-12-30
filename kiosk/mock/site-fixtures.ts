@@ -511,8 +511,23 @@ export function siteFixtures(
       collector: { ...macBase.device.collector, drives: "unsupported", smart: "unsupported" },
       maintenance: {
         ...macBase.device.maintenance,
-        backup: { ...macBase.device.maintenance.backup, availability: "unsupported" },
-        reboot: { ...macBase.device.maintenance.reboot, availability: "unsupported" },
+        // What the agent sends: unsupported carries no readings.
+        backup: {
+          ...macBase.device.maintenance.backup,
+          availability: "unsupported",
+          last_success_ms: null,
+          last_attempt_ms: null,
+        },
+        reboot: {
+          ...macBase.device.maintenance.reboot,
+          availability: "unsupported",
+          reboot_required: null,
+          consecutive_skips: null,
+          alert_due: null,
+          last_check_ms: null,
+          last_decision: null,
+          detail: "macOS restarts are reported in macos.updates",
+        },
       },
       filesystems: macBase.device.filesystems.map((fs) => ({
         ...fs,
