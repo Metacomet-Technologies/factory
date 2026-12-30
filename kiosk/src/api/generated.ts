@@ -124,6 +124,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/devices/{device_id}/samples/batch": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Backlog the agent could not send live (docs/devices-ingest.md, "Batch backfill"):
+     *     up to 100 samples, oldest first, each validated on its own. Backfilled samples
+     *     write history and recompute their hours' rollups but never update current state,
+     *     health, SSE or alerts. Same credential, order of checks and rate as `/samples`.
+     */
+    post: operations["ingest_batch"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/fleet": {
     parameters: {
       query?: never;
@@ -450,6 +472,42 @@ export interface components {
       /** Format: int64 */
       observed_at_ms: number;
     };
+    BatchIngestResult: {
+      device_id: string;
+      /** Format: int64 */
+      received_at_ms: number;
+      /** @description One result per request sample, in request order. */
+      results: components["schemas"]["BatchSampleResult"][];
+    };
+    BatchSampleError: {
+      code: string;
+      field?: string | null;
+      message: string;
+    };
+    /**
+     * @description Every result tells the agent to drop the sample from its queue. Backfilled
+     *     samples are history only: they never update current state, health or alerts.
+     */
+    BatchSampleResult: {
+      /**
+       * Format: int64
+       * @description `sent_at_ms - received_at_ms`; null for a rejected sample.
+       */
+      clock_skew_ms?: number | null;
+      error?: components["schemas"]["BatchSampleError"] | null;
+      history_written: boolean;
+      /** @description Position of the sample in the request, from 0. */
+      index: number;
+      /** Format: int64 */
+      observed_at_ms?: number | null;
+      /** @description On ignored: `duplicate`, `expired` or `clock_unsynchronized`. */
+      reason?: string | null;
+      /** @description `stored` (history row written), `ignored` or `rejected`. */
+      result: string;
+      /** Format: int64 */
+      seq?: number | null;
+      session_id?: string | null;
+    };
     Burst: {
       /** Format: int32 */
       received: number;
@@ -556,6 +614,14 @@ export interface components {
       sample_count: number;
       /** Format: int64 */
       ts_ms: number;
+    };
+    /**
+     * @description Request body of `POST /v1/devices/{device_id}/samples/batch`: backlog the agent
+     *     could not send live, oldest first. Each sample follows the single-sample contract.
+     */
+    DeviceSampleBatchV1: {
+      /** @description 1 to 100 samples. */
+      samples: components["schemas"]["DeviceSampleV1"][];
     };
     /**
      * @description Request body of `POST /v1/devices/{device_id}/samples`, schema version 1
@@ -945,6 +1011,11 @@ export interface components {
     };
     IngestView: {
       agent_version?: string | null;
+      /**
+       * @description `clock_skew_ms` is beyond ±5 s: the device clock, not latency, is off. A flag
+       *     and a view warning only; it opens no alert.
+       */
+      clock_skew_flagged?: boolean;
       /**
        * Format: int64
        * @description `sent_at_ms - received_at_ms` of the last accepted request, including latency.
@@ -2093,6 +2164,107 @@ export interface operations {
         };
       };
       /** @description Invalid request */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Unauthorized */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Forbidden */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Method not allowed */
+      405: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Request too large */
+      413: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Unsupported media type */
+      415: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Too many requests */
+      429: {
+        headers: {
+          /** @description Seconds before retrying */
+          "Retry-After"?: number;
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Internal error */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+    };
+  };
+  ingest_batch: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        device_id: string;
+      };
+      cookie?: never;
+    };
+    /** @description 1 to 100 schema version 1 samples, oldest first */
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["DeviceSampleBatchV1"];
+      };
+    };
+    responses: {
+      /** @description OK; one result per sample */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["BatchIngestResult"];
+        };
+      };
+      /** @description Invalid envelope */
       400: {
         headers: {
           [name: string]: unknown;

@@ -710,17 +710,18 @@ fn overmounted_and_long_values_are_conformed() {
 fn restart_is_a_new_session_and_retries_dedupe_on_the_server() {
     let dir = tempfile::tempdir().unwrap();
     console(dir.path());
-    let mut buffer = Buffer::new(BUFFER_CAP);
+    let mut queue = Queue::open(&dir.path().join("queue.db"), 1 << 30).unwrap();
     let mut first = collector(dir.path(), &new_session_id().unwrap());
-    buffer.push(first.sample(1_000_000));
-    let (seq, body1) = buffer.next_body(1_000_100).unwrap();
-    let (_, body2) = buffer.next_body(1_000_900).unwrap();
+    let id = queue.push(&first.sample(1_000_000)).unwrap();
+    let queued = queue.unsynced(id).unwrap().unwrap();
+    let body1 = serde_json::to_vec(&queued.body_at(1_000_100).unwrap()).unwrap();
+    let body2 = serde_json::to_vec(&queued.body_at(1_000_900).unwrap()).unwrap();
     let (a, b): (Value, Value) = (
         serde_json::from_slice(&body1).unwrap(),
         serde_json::from_slice(&body2).unwrap(),
     );
     // A retry is the same sample: only sent_at_ms changes.
-    assert_eq!(seq, 1);
+    assert_eq!(queued.seq, 1);
     for key in ["session_id", "seq", "observed_at_ms"] {
         assert_eq!(a[key], b[key]);
     }
@@ -751,25 +752,6 @@ fn restart_is_a_new_session_and_retries_dedupe_on_the_server() {
         devices_ingest::decide(Some(&last), &parsed, 1_020_000),
         Outcome::Stored { fresh: true }
     );
-}
-
-#[test]
-fn buffer_is_bounded_and_drops_the_oldest() {
-    let dir = tempfile::tempdir().unwrap();
-    console(dir.path());
-    let mut agent = collector(dir.path(), &new_session_id().unwrap());
-    let mut buffer = Buffer::new(BUFFER_CAP);
-    for i in 0..(BUFFER_CAP as i64 + 5) {
-        buffer.push(agent.sample(1_000_000 + i * 15_000));
-    }
-    assert_eq!(buffer.len(), BUFFER_CAP);
-    assert_eq!(buffer.evicted, 5);
-    assert_eq!(buffer.seqs()[0], 6);
-    // An in-flight sample that was evicted meanwhile is not mistaken for the front.
-    buffer.done(1);
-    assert_eq!(buffer.len(), BUFFER_CAP);
-    buffer.done(6);
-    assert_eq!(buffer.seqs()[0], 7);
 }
 
 #[test]
@@ -862,6 +844,43 @@ fn every_contract_response_is_classified() {
 }
 
 #[test]
+fn batch_responses_are_classified() {
+    let body = json!({"device_id": DEVICE_ID, "received_at_ms": 1, "results": [
+        {"index": 0, "result": "stored", "reason": null, "error": null},
+        {"index": 1, "result": "ignored", "reason": "duplicate", "error": null},
+        {"index": 2, "result": "rejected", "reason": null, "error": {"code": "invalid_metric", "message": "m", "field": "cpu.utilization"}},
+    ]})
+    .to_string();
+    assert_eq!(
+        classify_batch(200, None, body.as_bytes()),
+        BatchVerdict::Answered(vec![
+            (0, "stored".into(), None),
+            (1, "ignored".into(), Some("duplicate".into())),
+            (2, "rejected".into(), Some("invalid_metric".into())),
+        ])
+    );
+    // A factory-api without the batch endpoint: 405 today, 404 if routes change.
+    for status in [404, 405] {
+        assert_eq!(
+            classify_batch(status, None, error("method_not_allowed").as_bytes()),
+            BatchVerdict::Unavailable { status }
+        );
+    }
+    assert!(matches!(
+        classify_batch(413, None, error("body_too_large").as_bytes()),
+        BatchVerdict::Rejected { status: 413, .. }
+    ));
+    assert!(matches!(
+        classify_batch(401, None, error("unauthorized").as_bytes()),
+        BatchVerdict::Hold { status: 401, .. }
+    ));
+    assert!(matches!(
+        classify_batch(429, Some("2"), b""),
+        BatchVerdict::Retry { after: Some(d), .. } if d == Duration::from_secs(2)
+    ));
+}
+
+#[test]
 fn backoff_is_full_jitter_bounded_and_honors_retry_after() {
     let timing = Timing::default();
     let mut backoff = Backoff::new(42);
@@ -925,29 +944,26 @@ fn api_url_must_be_https_except_loopback() {
 /// One scripted reply: status, Retry-After, body, delay in ms.
 type Reply = (u16, Option<&'static str>, String, u64);
 
-/// Fake factory-api: replies from a script, then 200 stored; records requests.
+/// Fake factory-api: live replies from a script, then 200 stored; batch replies from
+/// its own script, then every sample stored. Records every request in arrival order.
 #[derive(Clone, Default)]
 struct Fake {
     script: Arc<Mutex<Vec<Reply>>>,
+    batch_script: Arc<Mutex<Vec<Reply>>>,
+    /// A batch holding this `(session_id, seq)` is refused with 400.
+    poison: Arc<Mutex<Option<(String, i64)>>>,
     seen: Arc<Mutex<Vec<(Value, bool)>>>,
+    /// Each request: `None` for live, `Some(batch)` for the batch endpoint.
+    requests: Arc<Mutex<Vec<Option<Vec<Value>>>>>,
 }
 
-async fn ingest(State(fake): State<Fake>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
-    let sample: Value = serde_json::from_slice(&body).unwrap_or_default();
-    let authorized = headers.get("authorization").and_then(|v| v.to_str().ok())
-        == Some(&format!("Bearer {TOKEN}"))
-        && headers.get("content-type").and_then(|v| v.to_str().ok()) == Some("application/json");
-    fake.seen.lock().unwrap().push((sample.clone(), authorized));
-    let next = {
-        let mut script = fake.script.lock().unwrap();
-        (!script.is_empty()).then(|| script.remove(0))
-    };
-    let (status, retry_after, body, delay) = next.unwrap_or((
-        200,
-        None,
-        json!({"result":"stored","seq":sample["seq"],"reason":null}).to_string(),
-        0,
-    ));
+fn authorized(headers: &HeaderMap) -> bool {
+    headers.get("authorization").and_then(|v| v.to_str().ok()) == Some(&format!("Bearer {TOKEN}"))
+        && headers.get("content-type").and_then(|v| v.to_str().ok()) == Some("application/json")
+}
+
+async fn reply(next: Option<Reply>, default: String) -> Response {
+    let (status, retry_after, body, delay) = next.unwrap_or((200, None, default, 0));
     tokio::time::sleep(Duration::from_millis(delay)).await;
     let mut response = (StatusCode::from_u16(status).unwrap(), body).into_response();
     if let Some(after) = retry_after {
@@ -958,9 +974,58 @@ async fn ingest(State(fake): State<Fake>, headers: HeaderMap, body: axum::body::
     response
 }
 
+fn next(script: &Mutex<Vec<Reply>>) -> Option<Reply> {
+    let mut script = script.lock().unwrap();
+    (!script.is_empty()).then(|| script.remove(0))
+}
+
+async fn ingest(State(fake): State<Fake>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let sample: Value = serde_json::from_slice(&body).unwrap_or_default();
+    fake.seen
+        .lock()
+        .unwrap()
+        .push((sample.clone(), authorized(&headers)));
+    fake.requests.lock().unwrap().push(None);
+    let default = json!({"result":"stored","seq":sample["seq"],"reason":null}).to_string();
+    reply(next(&fake.script), default).await
+}
+
+async fn ingest_batch(
+    State(fake): State<Fake>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    assert!(authorized(&headers));
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let samples = body["samples"].as_array().unwrap().clone();
+    let results: Vec<Value> = (0..samples.len())
+        .map(|index| json!({"index": index, "result": "stored", "reason": null, "error": null}))
+        .collect();
+    let poisoned = fake
+        .poison
+        .lock()
+        .unwrap()
+        .clone()
+        .is_some_and(|(session, seq)| {
+            samples
+                .iter()
+                .any(|s| s["session_id"] == session.as_str() && s["seq"] == seq)
+        });
+    fake.requests.lock().unwrap().push(Some(samples));
+    if poisoned {
+        return reply(Some((400, None, error("invalid_metric"), 0)), String::new()).await;
+    }
+    let default = json!({"device_id": DEVICE_ID, "received_at_ms": now_ms(), "results": results});
+    reply(next(&fake.batch_script), default.to_string()).await
+}
+
 async fn serve(fake: Fake) -> String {
     let app = Router::new()
         .route("/v1/devices/factory-console/samples", post(ingest))
+        .route(
+            "/v1/devices/factory-console/samples/batch",
+            post(ingest_batch),
+        )
         .with_state(fake);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -976,6 +1041,9 @@ fn quick() -> Timing {
         backoff_max: Duration::from_millis(20),
         auth_retry: Duration::from_millis(150),
         auth_log: Duration::from_secs(3600),
+        backfill_pause: Duration::from_millis(5),
+        maintenance: Duration::from_secs(3600),
+        offline: Duration::from_secs(45),
     }
 }
 
@@ -983,28 +1051,39 @@ struct Running {
     fake: Fake,
     shutdown: CancellationToken,
     handle: tokio::task::JoinHandle<Summary>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
-async fn start(script: Vec<Reply>, timing: Timing, cap: usize) -> Running {
+async fn start(script: Vec<Reply>, timing: Timing) -> Running {
     let dir = tempfile::tempdir().unwrap();
     console(dir.path());
-    let fake = Fake::default();
+    start_in(dir, Fake::default(), script, timing).await
+}
+
+/// Run the agent on `dir`'s fixture root and its `queue.db`, which a previous run may have left.
+async fn start_in(
+    dir: tempfile::TempDir,
+    fake: Fake,
+    script: Vec<Reply>,
+    timing: Timing,
+) -> Running {
     *fake.script.lock().unwrap() = script;
     let api = serve(fake.clone()).await;
     let uploader = Uploader::new(&api, Token::parse(TOKEN).unwrap(), timing).unwrap();
+    let queue = Queue::open(&dir.path().join("queue.db"), queue::DEFAULT_MAX_BYTES).unwrap();
     let shutdown = CancellationToken::new();
     let handle = tokio::spawn(run(
         collector(dir.path(), &new_session_id().unwrap()),
         uploader,
-        cap,
+        queue,
+        vec![],
         shutdown.clone(),
     ));
     Running {
         fake,
         shutdown,
         handle,
-        _dir: dir,
+        dir,
     }
 }
 
@@ -1041,7 +1120,34 @@ impl Running {
         }
     }
 
+    /// Every sample sent, by request: `(batch, session_id, seq)` in arrival order.
+    fn sent(&self) -> Vec<(bool, String, i64)> {
+        let seen = self.fake.seen.lock().unwrap();
+        let mut live = seen.iter();
+        let mut out = Vec::new();
+        for request in self.fake.requests.lock().unwrap().iter() {
+            let samples: Vec<(bool, &Value)> = match request {
+                None => vec![(false, &live.next().unwrap().0)],
+                Some(batch) => batch.iter().map(|s| (true, s)).collect(),
+            };
+            for (batch, s) in samples {
+                out.push((
+                    batch,
+                    s["session_id"].as_str().unwrap().to_string(),
+                    s["seq"].as_i64().unwrap(),
+                ));
+            }
+        }
+        out
+    }
+
     async fn stop(self) -> (Summary, Vec<(i64, i64, i64)>) {
+        let (summary, seen, _) = self.halt().await;
+        (summary, seen)
+    }
+
+    /// Stop and keep the fixture directory and its queue for another run.
+    async fn halt(self) -> (Summary, Vec<(i64, i64, i64)>, tempfile::TempDir) {
         let started = Instant::now();
         self.shutdown.cancel();
         let seen_before = self.seen();
@@ -1050,12 +1156,20 @@ impl Running {
             started.elapsed() < Duration::from_secs(2),
             "shutdown is prompt"
         );
-        (summary, seen_before)
+        (summary, seen_before, self.dir)
     }
 }
 
 fn error(code: &str) -> String {
     json!({"error":{"code":code,"message":"m","field":"cpu.utilization"}}).to_string()
+}
+
+/// Slow sampling, so a retry within the backoff still finds the same newest sample.
+fn slow() -> Timing {
+    Timing {
+        fast: Duration::from_millis(1_000),
+        ..quick()
+    }
 }
 
 #[tokio::test]
@@ -1066,7 +1180,7 @@ async fn retryable_failures_resend_the_same_sample() {
         (429, Some("0"), error("rate_limited"), 0),
         (504, None, error("request_timeout"), 0),
     ];
-    let agent = start(script, quick(), BUFFER_CAP).await;
+    let agent = start(script, slow()).await;
     agent.until(|seen| seen.iter().any(|s| s.0 == 2)).await;
     let (summary, seen) = agent.stop().await;
     let first: Vec<_> = seen.iter().take_while(|s| s.0 == 1).collect();
@@ -1079,7 +1193,6 @@ async fn retryable_failures_resend_the_same_sample() {
         first.windows(2).all(|w| w[0].2 <= w[1].2),
         "sent_at_ms moves forward"
     );
-    // Seq 2 is sent only after seq 1 was accepted; its own reply may still be in flight.
     assert!(summary.accepted >= 1);
 }
 
@@ -1091,7 +1204,9 @@ async fn non_retryable_rejections_drop_the_sample() {
         (415, None, error("unsupported_media_type"), 0),
         (405, None, error("method_not_allowed"), 0),
     ];
-    let agent = start(script, quick(), BUFFER_CAP).await;
+    let mut timing = slow();
+    timing.fast = Duration::from_millis(150);
+    let agent = start(script, timing).await;
     agent.until(|seen| seen.iter().any(|s| s.0 == 5)).await;
     let (summary, seen) = agent.stop().await;
     let seqs: Vec<_> = seen.iter().map(|s| s.0).take(5).collect();
@@ -1100,26 +1215,41 @@ async fn non_retryable_rejections_drop_the_sample() {
 }
 
 #[tokio::test]
-async fn auth_failure_keeps_sampling_and_drains_oldest_first() {
+async fn auth_failure_keeps_sampling_then_sends_current_and_backfills_oldest_first() {
     let script = vec![
         (401, None, error("unauthorized"), 0),
         (403, None, error("forbidden_device"), 0),
     ];
-    let agent = start(script, quick(), BUFFER_CAP).await;
-    agent.until(|seen| seen.len() >= 6).await;
+    let agent = start(script, quick()).await;
+    agent.until(|seen| seen.len() >= 3).await;
+    // Wait until the backlog from the hold has been sent.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !agent.sent().iter().any(|s| s.0) {
+        assert!(Instant::now() < deadline, "no backfill: {:?}", agent.sent());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let sent = agent.sent();
     let (_, seen) = agent.stop().await;
-    let seqs: Vec<_> = seen.iter().map(|s| s.0).collect();
-    // Held twice on seq 1, slowly (auth_retry, not backoff); samples kept meanwhile.
-    assert_eq!(&seqs[..3], [1, 1, 1]);
+    // Held on seq 1, slowly (auth_retry, not backoff), while sampling continued.
+    assert_eq!(seen[0].0, 1);
     let gap = seen[1].2 - seen[0].2;
     assert!(gap >= 140, "held for auth_retry, not backoff: {gap} ms");
+    // After recovery the current sample goes first, then the backlog oldest first.
+    let live: Vec<_> = sent.iter().filter(|s| !s.0).map(|s| s.2).collect();
+    let recovered = live[2];
+    assert!(recovered > 2, "a newer current sample: {live:?}");
+    let first_batch = sent.iter().position(|s| s.0).unwrap();
+    assert_eq!(sent[first_batch - 1], (false, sent[0].1.clone(), recovered));
+    let backfilled: Vec<_> = sent.iter().filter(|s| s.0).map(|s| s.2).collect();
+    assert_eq!(backfilled[0], 1, "oldest first: {sent:?}");
+    assert!(backfilled.windows(2).all(|w| w[0] < w[1]), "{backfilled:?}");
+    let mut all: Vec<_> = live[2..].iter().chain(&backfilled).copied().collect();
+    all.sort();
+    all.dedup();
+    let max = *all.last().unwrap();
     assert!(
-        seqs.windows(2).all(|w| w[0] <= w[1]),
-        "oldest first: {seqs:?}"
-    );
-    assert!(
-        seqs[3..].windows(2).all(|w| w[1] == w[0] + 1),
-        "no gaps after recovery: {seqs:?}"
+        (1..=recovered).all(|seq| all.contains(&seq)),
+        "nothing lost up to the recovery: {all:?} (max {max})"
     );
 }
 
@@ -1129,14 +1259,10 @@ async fn hanging_server_is_bounded_by_the_attempt_timeout() {
         (200, None, "{}".into(), 10_000),
         (200, None, "{}".into(), 10_000),
     ];
-    let agent = start(script, quick(), BUFFER_CAP).await;
+    let agent = start(script, quick()).await;
     agent.until(|seen| seen.len() >= 3).await;
     let (_, seen) = agent.stop().await;
-    assert_eq!(
-        (seen[0].0, seen[1].0),
-        (1, 1),
-        "a timed out attempt is retried"
-    );
+    assert_eq!(seen[0].0, 1);
     let gap = seen[1].2 - seen[0].2;
     assert!(
         (190..2_000).contains(&gap),
@@ -1145,21 +1271,20 @@ async fn hanging_server_is_bounded_by_the_attempt_timeout() {
 }
 
 #[tokio::test]
-async fn shutdown_mid_upload_is_prompt_and_buffer_stays_bounded() {
+async fn shutdown_mid_upload_is_prompt_and_unsent_samples_stay_queued() {
     let script = (0..1000)
         .map(|_| (503, None, error("overloaded"), 0))
         .collect();
-    let agent = start(script, quick(), 3).await;
+    let agent = start(script, quick()).await;
     agent.until(|seen| seen.iter().any(|s| s.0 >= 6)).await;
     let (summary, _) = agent.stop().await;
-    assert!(summary.evicted >= 3, "{summary:?}");
-    assert!(summary.discarded_on_exit <= 3, "{summary:?}");
-    assert_eq!(summary.accepted, 0);
+    assert!(summary.pending >= 6, "{summary:?}");
+    assert_eq!((summary.accepted, summary.evicted), (0, 0));
 
     let hang = vec![(200, None, "{}".into(), 10_000)];
     let mut timing = quick();
     timing.attempt_timeout = Duration::from_secs(30);
-    let agent = start(hang, timing, BUFFER_CAP).await;
+    let agent = start(hang, timing).await;
     agent.until(|seen| !seen.is_empty()).await;
     let fake = agent.fake.clone();
     let (summary, _) = agent.stop().await;
@@ -1170,6 +1295,169 @@ async fn shutdown_mid_upload_is_prompt_and_buffer_stays_bounded() {
         1,
         "nothing sent after shutdown"
     );
+}
+
+#[tokio::test]
+async fn queue_survives_restart_and_backfills_after_the_current_sample() {
+    // Run 1: factory-api answers 503 to everything; samples pile up on disk.
+    let dir = tempfile::tempdir().unwrap();
+    console(dir.path());
+    let down = (0..1000)
+        .map(|_| (503, None, error("overloaded"), 0))
+        .collect();
+    let agent = start_in(dir, Fake::default(), down, quick()).await;
+    agent.until(|seen| seen.iter().any(|s| s.0 >= 5)).await;
+    let (summary, _, dir) = agent.halt().await;
+    let queued = summary.pending;
+    assert!(queued >= 5, "{summary:?}");
+    let old_session = {
+        let queue = Queue::open(&dir.path().join("queue.db"), queue::DEFAULT_MAX_BYTES).unwrap();
+        let backlog = queue.backlog(1000).unwrap();
+        assert_eq!(backlog.len() as u64, queued);
+        backlog[0].body_at(0).unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // Run 2, same queue, factory-api back: the current sample first, then every
+    // queued sample from run 1 exactly once, oldest first, then nothing pending.
+    let agent = start_in(dir, Fake::default(), vec![], quick()).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while agent.sent().iter().filter(|s| s.1 == old_session).count() < queued as usize {
+        assert!(
+            Instant::now() < deadline,
+            "backfill incomplete: {:?}",
+            agent.sent()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Let the agent record the batch's answer before stopping.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let sent = agent.sent();
+    let (summary, _, dir) = agent.halt().await;
+    assert!(
+        !sent[0].0 && sent[0].1 != old_session && sent[0].2 == 1,
+        "{sent:?}"
+    );
+    let old: Vec<_> = sent.iter().filter(|s| s.1 == old_session).collect();
+    assert!(
+        old.iter().all(|s| s.0),
+        "old samples go through the batch endpoint"
+    );
+    let seqs: Vec<_> = old.iter().map(|s| s.2).collect();
+    assert_eq!(seqs, (1..=queued as i64).collect::<Vec<_>>());
+    assert!(summary.backfilled >= queued, "{summary:?}");
+    let queue = Queue::open(&dir.path().join("queue.db"), queue::DEFAULT_MAX_BYTES).unwrap();
+    let left = queue.backlog(1000).unwrap();
+    assert!(
+        left.iter()
+            .all(|q| q.body_at(0).unwrap()["session_id"] != old_session.as_str()),
+        "run 1 fully synced; left: {:?}",
+        left.iter().map(|q| q.seq).collect::<Vec<_>>()
+    );
+}
+
+/// Run the agent against a factory-api that answers 503 until `count` samples are
+/// queued, then stop. Returns the directory with the queue and the old session.
+async fn backlog(count: u64) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    console(dir.path());
+    let down = (0..1000)
+        .map(|_| (503, None, error("overloaded"), 0))
+        .collect();
+    let agent = start_in(dir, Fake::default(), down, quick()).await;
+    agent
+        .until(|seen| seen.iter().any(|s| s.0 >= count as i64))
+        .await;
+    let (_, _, dir) = agent.halt().await;
+    let queue = Queue::open(&dir.path().join("queue.db"), queue::DEFAULT_MAX_BYTES).unwrap();
+    let session = queue.backlog(1).unwrap()[0].body_at(0).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (dir, session)
+}
+
+#[tokio::test]
+async fn old_factory_api_without_batch_endpoint_keeps_the_backlog() {
+    let (dir, _) = backlog(3).await;
+    let fake = Fake::default();
+    *fake.batch_script.lock().unwrap() = (0..100)
+        .map(|_| (405, None, error("method_not_allowed"), 0))
+        .collect();
+    let agent = start_in(dir, fake, vec![], quick()).await;
+    // Live keeps working; the backlog is retried only every auth_retry (150 ms).
+    agent.until(|seen| seen.len() >= 10).await;
+    let batches = agent
+        .fake
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.is_some())
+        .count();
+    let (summary, seen) = agent.stop().await;
+    let span = (seen[seen.len() - 1].2 - seen[0].2) as u128;
+    assert!(batches >= 1, "the batch endpoint was tried");
+    assert!(
+        batches as u128 <= span / 150 + 1,
+        "{batches} batch tries in {span} ms"
+    );
+    assert!(summary.pending >= 3, "backlog kept: {summary:?}");
+    assert_eq!(summary.rejected, 0);
+}
+
+/// A rejected envelope splits the batch until the one bad sample is alone; only it is dropped.
+#[tokio::test]
+async fn rejected_batch_isolates_the_bad_sample() {
+    let (dir, session) = backlog(6).await;
+    let fake = Fake::default();
+    *fake.poison.lock().unwrap() = Some((session.clone(), 2));
+    let agent = start_in(dir, fake, vec![], quick()).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let alone = |requests: &[Option<Vec<Value>>]| {
+        requests.iter().flatten().any(|batch| {
+            batch.len() == 1 && batch[0]["session_id"] == session.as_str() && batch[0]["seq"] == 2
+        })
+    };
+    while !alone(&agent.fake.requests.lock().unwrap()) {
+        assert!(Instant::now() < deadline, "{:?}", agent.sent());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The rest of the backlog follows within a few 5 ms pauses.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let sent = agent.sent();
+    let sizes: Vec<usize> = agent
+        .fake
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .map(Vec::len)
+        .collect();
+    let (summary, _, dir) = agent.halt().await;
+    assert!(
+        sizes.windows(2).take_while(|w| w[1] < w[0]).count() >= 2,
+        "halving: {sizes:?}"
+    );
+    assert_eq!(summary.rejected, 1, "{sizes:?} {summary:?}");
+    let queue = Queue::open(&dir.path().join("queue.db"), queue::DEFAULT_MAX_BYTES).unwrap();
+    assert!(
+        queue
+            .backlog(1000)
+            .unwrap()
+            .iter()
+            .all(|q| q.body_at(0).unwrap()["session_id"] != session.as_str()),
+        "every other old sample was backfilled"
+    );
+    let old: Vec<_> = sent
+        .iter()
+        .filter(|s| s.1 == session)
+        .map(|s| s.2)
+        .collect();
+    assert!((1..=6).all(|seq| old.contains(&seq)), "{old:?}");
 }
 
 #[test]
@@ -1457,6 +1745,8 @@ async fn signal_real_process(
     let (api, arrivals) = counting_api().await;
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_factory-devices-agent"))
         .args(["--api", &api, "--root", root.to_str().unwrap()])
+        .arg("--queue")
+        .arg(dir.path().join("queue.db"))
         .env_clear()
         .env("CREDENTIALS_DIRECTORY", &cred)
         .env("RUST_LOG", "factory_devices_agent=debug")
@@ -1530,4 +1820,222 @@ async fn signal_stops_the_process_while_blocking_probes_run() {
     eprintln!(
         "exit after signal: fifo SIGTERM {blocked_term:?}, fifo SIGINT {blocked_int:?}, control {control:?}"
     );
+}
+
+/// The real agent loop against the real factory-api router: factory-api is down for
+/// a few samples, comes back, and receives the current sample live, then the queued
+/// ones through the batch endpoint. Backfilled samples fill history and rollups,
+/// never current state, and a replayed batch is ignored as duplicates.
+#[tokio::test(flavor = "multi_thread")]
+async fn end_to_end_backfill_against_factory_api() {
+    use factory_api::{AppState, device_auth, devices_ingest::Registry, fleet, router};
+    let dir = tempfile::tempdir().unwrap();
+    console(dir.path());
+    pricing::migrate(dir.path().join("pricing.db")).unwrap();
+    let tokens = dir.path().join("device-tokens");
+    let hash: String = device_auth::sha256(TOKEN)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    fs::write(&tokens, format!("factory-console {hash} test\n")).unwrap();
+    let timing = Timing {
+        fast: Duration::from_millis(400),
+        backfill_pause: Duration::from_millis(300),
+        ..quick()
+    };
+    let agent = |api: String| {
+        let uploader = Uploader::new(&api, Token::parse(TOKEN).unwrap(), timing.clone()).unwrap();
+        let queue = Queue::open(&dir.path().join("queue.db"), queue::DEFAULT_MAX_BYTES).unwrap();
+        let shutdown = CancellationToken::new();
+        let session = new_session_id().unwrap();
+        let handle = tokio::spawn(run(
+            collector(dir.path(), &session),
+            uploader,
+            queue,
+            vec![],
+            shutdown.clone(),
+        ));
+        (session, shutdown, handle)
+    };
+
+    // factory-api down: connection refused; samples stay queued.
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let down = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let (old_session, shutdown, handle) = agent(down);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    shutdown.cancel();
+    let summary = handle.await.unwrap();
+    assert!(summary.pending >= 3, "{summary:?}");
+    let queued: Vec<Value> = Queue::open(&dir.path().join("queue.db"), queue::DEFAULT_MAX_BYTES)
+        .unwrap()
+        .backlog(100)
+        .unwrap()
+        .iter()
+        .map(|q| q.body_at(now_ms()).unwrap())
+        .collect();
+
+    // factory-api up.
+    let mut state = AppState::new(
+        "http://127.0.0.1:1".into(),
+        dir.path().join("requests.db"),
+        dir.path().join("pricing.db"),
+        fleet::Config { nodes: vec![] },
+    )
+    .await
+    .unwrap();
+    state.remote = Arc::new(Registry::new(device_auth::Tokens::new(&tokens)));
+    state
+        .db
+        .clock_synchronized
+        .store(true, std::sync::atomic::Ordering::Release);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let app = router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (new_session, shutdown, handle) = agent(api.clone());
+    let requests = rusqlite::Connection::open(dir.path().join("requests.db")).unwrap();
+    let stored = |sql: &str| -> i64 { requests.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while stored("SELECT COUNT(*) FROM device_samples") < queued.len() as i64 + 1 {
+        assert!(Instant::now() < deadline, "backfill did not arrive");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let client = reqwest::Client::new();
+    let read = |response: reqwest::Response| async move {
+        serde_json::from_slice::<Value>(&response.bytes().await.unwrap()).unwrap()
+    };
+    let view = read(
+        client
+            .get(format!("{api}/v1/devices/factory-console"))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    shutdown.cancel();
+    let summary = handle.await.unwrap();
+    assert_eq!(summary.rejected, 0, "{summary:?}");
+    assert!(summary.backfilled >= queued.len() as u64, "{summary:?}");
+
+    // Every queued sample is in history at its own time, and rollups count every row.
+    for sample in &queued {
+        let at = sample["observed_at_ms"].as_i64().unwrap();
+        let found: i64 = requests
+            .query_row(
+                "SELECT COUNT(*) FROM device_samples WHERE device_id='factory-console' AND ts_ms=?1",
+                [at],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 1, "sample at {at} backfilled");
+    }
+    assert_eq!(
+        stored("SELECT SUM(sample_count) FROM device_rollup_hourly"),
+        stored("SELECT COUNT(*) FROM device_samples")
+    );
+    // Current state is the new run's live sample, never a backfilled one.
+    assert_eq!(view["ingest"]["session_id"], new_session.as_str());
+    let current = view["device"]["observed_at_ms"].as_i64().unwrap();
+    assert!(
+        queued
+            .iter()
+            .all(|s| s["observed_at_ms"].as_i64().unwrap() < current)
+    );
+    assert_ne!(old_session, new_session);
+
+    // A replay of the backlog is ignored: the stored rows are the dedupe record.
+    let replay = read(
+        client
+            .post(format!("{api}/v1/devices/factory-console/samples/batch"))
+            .bearer_auth(TOKEN)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&json!({ "samples": queued })).unwrap())
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let results = replay["results"].as_array().unwrap();
+    assert_eq!(results.len(), queued.len());
+    assert!(
+        results
+            .iter()
+            .all(|r| r["result"] == "ignored" && r["reason"] == "duplicate"),
+        "{replay}"
+    );
+}
+
+/// Counts its runs and the backlog it saw. Takes no action.
+struct Probe(Arc<Mutex<Vec<u64>>>);
+
+impl LocalCheck for Probe {
+    fn name(&self) -> &'static str {
+        "probe"
+    }
+
+    fn run(&mut self, local: &Local<'_>) -> anyhow::Result<Option<String>> {
+        self.0.lock().unwrap().push(local.queue.status()?.0);
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn local_self_checks_run_only_while_offline() {
+    for (online, script) in [
+        (true, vec![]),
+        (
+            false,
+            (0..1000)
+                .map(|_| (503, None, error("overloaded"), 0))
+                .collect::<Vec<Reply>>(),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        console(dir.path());
+        let fake = Fake::default();
+        *fake.script.lock().unwrap() = script;
+        let api = serve(fake.clone()).await;
+        let timing = Timing {
+            maintenance: Duration::from_millis(50),
+            offline: Duration::from_millis(200),
+            ..quick()
+        };
+        let uploader = Uploader::new(&api, Token::parse(TOKEN).unwrap(), timing).unwrap();
+        let queue = Queue::open(&dir.path().join("queue.db"), queue::DEFAULT_MAX_BYTES).unwrap();
+        let runs = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(run(
+            collector(dir.path(), &new_session_id().unwrap()),
+            uploader,
+            queue,
+            vec![Box::new(Probe(runs.clone())), Box::new(Backlog)],
+            shutdown.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        shutdown.cancel();
+        handle.await.unwrap();
+        let runs = runs.lock().unwrap().clone();
+        if online {
+            assert!(runs.is_empty(), "online: no self-checks, ran {runs:?}");
+        } else {
+            assert!(
+                runs.len() >= 3,
+                "offline: every maintenance tick, ran {runs:?}"
+            );
+            assert!(
+                runs.windows(2).all(|w| w[0] <= w[1]),
+                "backlog grows: {runs:?}"
+            );
+            assert!(*runs.last().unwrap() >= 5);
+        }
+        // Self-checks never send anything: only the agent's own uploads reached factory-api.
+        assert!(
+            fake.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, authorized)| *authorized)
+        );
+    }
 }

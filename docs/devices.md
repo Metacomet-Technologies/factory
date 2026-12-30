@@ -436,15 +436,19 @@ endpoint. Remote rows in `device_samples` stay and age out with retention.
 takes slow inventory every 5 min, and uploads to
 `https://factory-gpu.bearded-pompano.ts.net/v1/devices/factory-console/samples`.
 What it reads, how failures are encoded, and the capability table are in
-[devices-ingest.md](devices-ingest.md#4-factory-console-agent). It is
-read-only: no commands, writes, self-tests, reboots or remediation. The buffer
-is 240 samples in memory; a restart starts a new session and drops it.
+[devices-ingest.md](devices-ingest.md#4-factory-console-agent). It runs no
+commands, reboots or remediation. Every sample is written to a local SQLite
+queue first ([Agent queue](devices-ingest.md#agent-queue)); unsent samples
+survive restarts and are backfilled through the batch endpoint, which writes
+history only and never alerts.
 
 - Unit `factory-devices-agent.service`: `User=factory-devices`,
   `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`,
   `PrivateDevices`, no capabilities, and `LoadCredential=token:` from
   `/etc/factory-devices-agent/token` (`root:root` 0600). The token is in no unit,
   environment, argument or log. Restart on failure, at most 5 starts in 10 min.
+  `StateDirectory=factory-devices-agent` (0700) holds the sample queue,
+  `/var/lib/factory-devices-agent/queue.db`, the only writable path.
 - SMART: the phase-1 helper and timer from `deploy/devices/`, with the drop-in
   `factory-devices-smart.service.d/console.conf` setting
   `FACTORY_DEVICES_GROUP=factory-devices`. `/var/lib/factory-devices` is
@@ -460,8 +464,9 @@ is 240 samples in memory; a restart starts a new session and drops it.
   the agent (a new session). `--check-only` reads no stdin and changes nothing.
 - Rollback stops and removes the agent unit and binary, and restores or removes
   the SMART helper files as the given snapshot recorded. The token stays unless
-  `--remove-token` is passed; the user, its groups and
-  `/var/lib/factory-devices` stay. It never touches factory-api.
+  `--remove-token` is passed; the user, its groups,
+  `/var/lib/factory-devices` and the queue in `/var/lib/factory-devices-agent`
+  stay. It never touches factory-api.
 
 Tests: `cargo test -p factory-devices-agent` (fixture roots and a fake
 factory-api) and `python3 -B deploy/devices-agent/test-install.py` (fake root,
@@ -492,6 +497,38 @@ module reload, or reboot is required: the driver already exposes fan inputs
 on the ACPI device. See the [read-only probe evidence](devices-ingest.md#t2-fan-discovery-met-312).
 The installer and rollback scripts are unchanged. Rollback below removes
 the agent; it does not restore the previous agent binary or change the driver.
+
+For the Phase 3.5 queue update (durable SQLite queue and batch backfill), first
+wait for green main to auto-deploy factory-api to factory-gpu, so the batch
+endpoint exists. An older factory-api answers the batch endpoint with 405 and the
+agent keeps its backlog until it can. Then build and preflight as above and
+reinstall with the installed token:
+
+```sh
+console-ssh 'sudo bash /home/agent/work/factory/deploy/devices-agent/install-devices-agent.sh /home/agent/work/factory/target/release/factory-devices-agent' </dev/null
+console-ssh 'sudo ls -l /var/lib/factory-devices-agent; sudo journalctl -u factory-devices-agent.service -b --no-pager -o cat -g "sample queue open" -n 1'
+```
+
+Expect `queue.db` owned by `factory-devices` and a `sample queue open` line.
+To prove backfill end to end, cut only the agent's network for 45 s with a
+runtime drop-in (gone at reboot, nothing else affected), then restore it. The
+gap stays well under the 2 min `devices:factory-console:telemetry` alert hold,
+so no alert opens:
+
+```sh
+console-ssh 'sudo mkdir -p /run/systemd/system/factory-devices-agent.service.d && printf "[Service]\nIPAddressDeny=any\n" | sudo tee /run/systemd/system/factory-devices-agent.service.d/zz-backfill-test.conf >/dev/null && sudo systemctl daemon-reload && sudo systemctl restart factory-devices-agent.service'
+sleep 45
+console-ssh 'sudo rm /run/systemd/system/factory-devices-agent.service.d/zz-backfill-test.conf && sudo systemctl daemon-reload && sudo systemctl restart factory-devices-agent.service'
+sleep 20
+console-ssh 'sudo journalctl -u factory-devices-agent.service --since "-3 min" --no-pager -o cat -g "upload failed|sending backlog|backlog sent"'
+curl -fsS 'https://factory-gpu.bearded-pompano.ts.net/v1/devices/factory-console/history?range=1h' | jq '[.points[] | select(.ts_ms > (now*1000 - 300000))] | map(.sample_count) | add'
+```
+
+The journal shows `upload failed; retrying` during the cut, then `sending
+backlog` and `backlog sent samples=N` with N of about 3 after the restart. The
+history sum over the last 5 min is about 20 (one sample per 15 s, no gap).
+`/v1/devices/factory-console` keeps `ingest.session_id` of the newest run and
+opens no alert for the backfilled samples.
 
 Save the printed backup path. Then:
 

@@ -153,6 +153,45 @@ pub fn record(db: &mut Connection, sample: &StoredSample) -> Result<bool> {
     Ok(true)
 }
 
+const BACKFILL_SQL: &str = "INSERT INTO device_samples VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(device_id, ts_ms) DO NOTHING";
+
+/// Backfill rows at any time, older ones included. The `(device_id, ts_ms)` key is
+/// the persisted dedupe record: a row already stored is skipped, so a retried batch
+/// changes nothing. Each hour that gained a row has its rollup recomputed from its
+/// raw rows in the same transaction. Returns whether each row was inserted.
+pub fn record_backfill(db: &mut Connection, samples: &[StoredSample]) -> Result<Vec<bool>> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut inserted = Vec::with_capacity(samples.len());
+    let mut hours = std::collections::BTreeSet::new();
+    {
+        let mut insert = tx.prepare(BACKFILL_SQL)?;
+        for sample in samples {
+            let added = insert.execute(params![
+                sample.device_id,
+                sample.ts_ms,
+                sample.cpu_percent,
+                sample.memory_used_bytes,
+                sample.load1,
+                sample.disk_read_bps,
+                sample.disk_write_bps,
+                sample.net_rx_bps,
+                sample.net_tx_bps,
+                sample.cpu_temp_c
+            ])? == 1;
+            if added {
+                hours.insert((sample.device_id.as_str(), sample.ts_ms / HOUR_MS * HOUR_MS));
+            }
+            inserted.push(added);
+        }
+        let mut rollup = tx.prepare(ROLLUP_SQL)?;
+        for (device_id, hour) in hours {
+            rollup.execute(params![hour, device_id, hour + HOUR_MS])?;
+        }
+    }
+    tx.commit()?;
+    Ok(inserted)
+}
+
 /// Completed hours only. A raw row whose rollup is missing stays until that rollup commits.
 pub fn retain(db: &mut Connection, now: i64) -> Result<usize> {
     let cutoff = (now - 7 * DAY_MS).max(0);

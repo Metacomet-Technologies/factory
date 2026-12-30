@@ -1,5 +1,5 @@
 [Unit]
-Description=Factory devices agent (read-only host telemetry to factory-api)
+Description=Factory devices agent (host telemetry to factory-api, queued on disk)
 After=network-online.target time-sync.target tailscaled.service
 Wants=network-online.target
 # Restart on failure, but stop after 5 failures in 10 minutes.
@@ -14,6 +14,10 @@ ExecStart=/usr/local/bin/factory-devices-agent --api https://factory-gpu.bearded
 # The token is only in this root:root 0600 file and the per-service credential
 # directory; never in this unit, the environment, argv or logs.
 LoadCredential=token:/etc/factory-devices-agent/token
+# The durable sample queue, /var/lib/factory-devices-agent/queue.db: the only
+# writable path under ProtectSystem=strict. The agent finds it via $STATE_DIRECTORY.
+StateDirectory=factory-devices-agent
+StateDirectoryMode=0700
 Environment=RUST_LOG=factory_devices_agent=info
 Restart=on-failure
 RestartSec=10

@@ -3,25 +3,32 @@
 //! Collection is factory-api's phase-1 collector (`devices::sample_timeout`), run
 //! against this host. The agent adds the v1 contract identity, marks unpublished
 //! status files unsupported, keeps every value inside the contract so one bad
-//! sensor cannot get a whole sample rejected, and uploads one sample at a time.
-//! It is read-only: no commands, writes, self-tests or remediation.
+//! sensor cannot get a whole sample rejected, and writes every sample to a local
+//! SQLite queue before sending it (`queue`). The newest sample goes live; samples
+//! that could not be sent are backfilled later in batches. It sends no commands and
+//! takes no remediation; offline self-checks act only on this host.
 use factory_api::devices::{self, Availability, ClockView, Drive, Filesystem, Metric, NamedMetric};
 use factory_api::devices_ingest::{self, DeviceSampleV1, SampleAgent, SampleMaintenance};
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeSet, HashMap},
     fmt, fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+pub mod queue;
+pub use queue::Queue;
+
 pub const DEVICE_ID: &str = "factory-console";
 pub const AGENT_NAME: &str = "factory-devices-agent";
 pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const BUFFER_CAP: usize = 240;
 pub const BACKUP_STATUS: &str = "var/lib/factory-backup-status/status.json";
 pub const REBOOT_STATUS: &str = "var/lib/factory-reboot-status/status.json";
 const MAX_TEXT: usize = 256;
@@ -36,6 +43,13 @@ pub struct Timing {
     pub backoff_max: Duration,
     pub auth_retry: Duration,
     pub auth_log: Duration,
+    /// Between backlog batches, inside the server's 4 requests per second.
+    pub backfill_pause: Duration,
+    /// Queue retention and offline self-checks.
+    pub maintenance: Duration,
+    /// No upload answered for this long: offline (factory-api shows the device
+    /// stale), so local self-checks run.
+    pub offline: Duration,
 }
 
 impl Default for Timing {
@@ -47,6 +61,9 @@ impl Default for Timing {
             backoff_max: Duration::from_secs(60),
             auth_retry: Duration::from_secs(300),
             auth_log: Duration::from_secs(3600),
+            backfill_pause: Duration::from_millis(500),
+            maintenance: Duration::from_secs(300),
+            offline: Duration::from_millis(devices_ingest::REMOTE_STALE_MS as u64),
         }
     }
 }
@@ -578,62 +595,6 @@ pub fn capabilities(sample: &mut DeviceSampleV1) -> Vec<(String, Availability, O
     rows
 }
 
-/// Bounded in-memory queue, oldest first. When full the oldest is dropped.
-pub struct Buffer {
-    items: VecDeque<DeviceSampleV1>,
-    cap: usize,
-    pub evicted: u64,
-}
-
-impl Buffer {
-    pub fn new(cap: usize) -> Self {
-        Self {
-            items: VecDeque::with_capacity(cap),
-            cap,
-            evicted: 0,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    /// Returns true when the oldest sample was dropped to make room.
-    pub fn push(&mut self, sample: DeviceSampleV1) -> bool {
-        let evict = self.items.len() >= self.cap;
-        if evict {
-            self.items.pop_front();
-            self.evicted += 1;
-        }
-        self.items.push_back(sample);
-        evict
-    }
-
-    /// The oldest sample's seq and request body, with `sent_at_ms` set for
-    /// this attempt. A retry is the same sample; only `sent_at_ms` changes.
-    pub fn next_body(&mut self, sent_at_ms: i64) -> Option<(i64, Vec<u8>)> {
-        let front = self.items.front_mut()?;
-        front.sent_at_ms = sent_at_ms.max(front.observed_at_ms);
-        let body = serde_json::to_vec(front).expect("sample serializes");
-        Some((front.seq, body))
-    }
-
-    /// Remove the oldest sample if it is still `seq` (it may have been evicted).
-    pub fn done(&mut self, seq: i64) {
-        if self.items.front().is_some_and(|s| s.seq == seq) {
-            self.items.pop_front();
-        }
-    }
-
-    pub fn seqs(&self) -> Vec<i64> {
-        self.items.iter().map(|s| s.seq).collect()
-    }
-}
-
 /// What to do with the sample after one attempt.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
@@ -742,16 +703,82 @@ impl Backoff {
     }
 }
 
+/// What a batch attempt means for the backlog.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BatchVerdict {
+    /// 200: one `(index, result, reason or error code)` per sample the server answered.
+    Answered(Vec<(usize, String, Option<String>)>),
+    /// 404 or 405: this factory-api has no batch endpoint yet. Keep the backlog.
+    Unavailable {
+        status: u16,
+    },
+    /// The envelope was refused (400, 413, other 4xx): split the batch.
+    Rejected {
+        status: u16,
+        code: String,
+        field: Option<String>,
+    },
+    Retry {
+        why: String,
+        after: Option<Duration>,
+    },
+    Hold {
+        status: u16,
+        code: String,
+    },
+}
+
+pub fn classify_batch(status: u16, retry_after: Option<&str>, body: &[u8]) -> BatchVerdict {
+    match classify(status, retry_after, body) {
+        Verdict::Accepted { .. } => {
+            let value: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+            let results = value["results"].as_array().cloned().unwrap_or_default();
+            BatchVerdict::Answered(
+                results
+                    .iter()
+                    .filter_map(|r| {
+                        let reason = r["reason"].as_str().or(r["error"]["code"].as_str());
+                        Some((
+                            usize::try_from(r["index"].as_u64()?).ok()?,
+                            r["result"].as_str()?.to_string(),
+                            reason.map(str::to_owned),
+                        ))
+                    })
+                    .collect(),
+            )
+        }
+        Verdict::Hold { status: 404, .. } | Verdict::Rejected { status: 405, .. } => {
+            BatchVerdict::Unavailable { status }
+        }
+        Verdict::Hold { status, code } => BatchVerdict::Hold { status, code },
+        Verdict::Retry { why, after } => BatchVerdict::Retry { why, after },
+        Verdict::Rejected {
+            status,
+            code,
+            field,
+        } => BatchVerdict::Rejected {
+            status,
+            code,
+            field,
+        },
+    }
+}
+
+/// A finished request: status, Retry-After and at most 64 KiB of body. Err is the
+/// failure kind.
+type Reply = Result<(u16, Option<String>, Vec<u8>), String>;
+
 pub struct Uploader {
     pub client: reqwest::Client,
     pub url: reqwest::Url,
+    pub batch_url: reqwest::Url,
     pub token: Token,
     pub timing: Timing,
 }
 
 impl Uploader {
-    /// `{api}/v1/devices/factory-console/samples`. Plain http only to loopback,
-    /// so the token never crosses a network unencrypted.
+    /// `{api}/v1/devices/factory-console/samples` and `.../samples/batch`. Plain http
+    /// only to loopback, so the token never crosses a network unencrypted.
     pub fn new(api: &str, token: Token, timing: Timing) -> anyhow::Result<Self> {
         let base = reqwest::Url::parse(api)?;
         let loopback = matches!(base.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
@@ -764,6 +791,7 @@ impl Uploader {
             "--api must not carry credentials or a query"
         );
         let url = base.join(&format!("v1/devices/{DEVICE_ID}/samples"))?;
+        let batch_url = base.join(&format!("v1/devices/{DEVICE_ID}/samples/batch"))?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(format!("{AGENT_NAME}/{AGENT_VERSION}"))
@@ -771,30 +799,41 @@ impl Uploader {
         Ok(Self {
             client,
             url,
+            batch_url,
             token,
             timing,
         })
     }
 
+    /// One live sample.
+    pub async fn send(&self, body: Vec<u8>) -> Verdict {
+        match self.post(&self.url, body).await {
+            Ok((status, retry_after, body)) => classify(status, retry_after.as_deref(), &body),
+            Err(why) => Verdict::Retry { why, after: None },
+        }
+    }
+
+    /// One backlog batch, `{"samples": [...]}`.
+    pub async fn send_batch(&self, body: Vec<u8>) -> BatchVerdict {
+        match self.post(&self.batch_url, body).await {
+            Ok((status, retry_after, body)) => {
+                classify_batch(status, retry_after.as_deref(), &body)
+            }
+            Err(why) => BatchVerdict::Retry { why, after: None },
+        }
+    }
+
     /// One attempt, bounded by the per-attempt timeout. Errors are reduced to a
     /// kind so no URL, header or body reaches the log.
-    pub async fn send(&self, body: Vec<u8>) -> Verdict {
+    async fn post(&self, url: &reqwest::Url, body: Vec<u8>) -> Reply {
         let request = self
             .client
-            .post(self.url.clone())
+            .post(url.clone())
             .bearer_auth(&self.token.0)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body)
             .timeout(self.timing.attempt_timeout);
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                return Verdict::Retry {
-                    why: kind(&error),
-                    after: None,
-                };
-            }
-        };
+        let mut response = request.send().await.map_err(|error| kind(&error))?;
         let status = response.status().as_u16();
         let retry_after = response
             .headers()
@@ -803,7 +842,6 @@ impl Uploader {
             .map(str::to_owned);
         // Read at most 64 KiB. A truncated or timed-out body still has a status,
         // and the status alone decides drop, hold or retry.
-        let mut response = response;
         let mut body = Vec::new();
         loop {
             match response.chunk().await {
@@ -820,7 +858,7 @@ impl Uploader {
                 }
             }
         }
-        classify(status, retry_after.as_deref(), &body)
+        Ok((status, retry_after, body))
     }
 }
 
@@ -846,14 +884,69 @@ pub fn locally_valid(sample: &DeviceSampleV1) -> Result<(), (String, Option<Stri
         .map_err(|r| (r.code.to_string(), r.field))
 }
 
+/// A local self-check (docs/devices-ingest.md, "Local self-checks"). It runs only
+/// while the agent is offline, may act only on this host and reports what it did
+/// to the journal. It has no way to notify anyone.
+pub trait LocalCheck: Send {
+    fn name(&self) -> &'static str;
+    /// What it did, if anything; logged locally.
+    fn run(&mut self, local: &Local<'_>) -> anyhow::Result<Option<String>>;
+}
+
+/// What a self-check sees: the clock, the last time factory-api answered, and the
+/// queue, which holds the last 24 h of samples whether or not they were sent.
+pub struct Local<'a> {
+    pub now_ms: i64,
+    pub last_upload_ms: i64,
+    pub queue: &'a Queue,
+}
+
+/// Records the backlog in the journal while offline. It changes nothing.
+pub struct Backlog;
+
+impl LocalCheck for Backlog {
+    fn name(&self) -> &'static str {
+        "backlog"
+    }
+
+    fn run(&mut self, local: &Local<'_>) -> anyhow::Result<Option<String>> {
+        let (count, oldest) = local.queue.status()?;
+        Ok(oldest.map(|oldest| {
+            format!(
+                "{count} samples queued; oldest {} min old",
+                (local.now_ms - oldest).max(0) / 60_000
+            )
+        }))
+    }
+}
+
+/// The checks the agent runs. Destructive cleanup is a later phase, never on Linux.
+pub fn local_checks() -> Vec<Box<dyn LocalCheck>> {
+    vec![Box::new(Backlog)]
+}
+
+/// The newest queued sample is sent live while it is at most this old (the
+/// server's fresh window); anything older goes through the batch endpoint.
+pub const LIVE_MS: i64 = devices_ingest::REMOTE_STALE_MS;
+/// Batch limits, under the server's 100 samples and 2 MiB.
+pub const BATCH_SAMPLES: usize = devices_ingest::MAX_BATCH;
+const BATCH_BYTES: usize = 1024 * 1024;
+
 /// What a run left behind, for the exit log and tests.
 #[derive(Debug, Default)]
 pub struct Summary {
     pub sampled: u64,
+    /// Live samples factory-api answered with stored or ignored.
     pub accepted: u64,
+    /// Backlog samples factory-api answered through the batch endpoint.
+    pub backfilled: u64,
     pub rejected: u64,
+    /// Samples that could not be written to the queue.
+    pub store_failed: u64,
+    /// Unsynced samples the size cap removed.
     pub evicted: u64,
-    pub discarded_on_exit: usize,
+    /// Unsynced samples left on disk for the next start.
+    pub pending: u64,
     /// The collector panicked; the process should exit non-zero so systemd restarts it.
     pub collector_failed: bool,
 }
@@ -865,15 +958,32 @@ async fn pause(duration: Duration, shutdown: &CancellationToken) -> bool {
     }
 }
 
-/// Sample every `timing.fast` and upload oldest first, until `shutdown`.
+type Shared = Arc<Mutex<Queue>>;
+
+/// Queue work runs on a blocking thread, never on a runtime worker.
+async fn db<T: Send + 'static>(
+    queue: &Shared,
+    work: impl FnOnce(&mut Queue) -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let queue = queue.clone();
+    tokio::task::spawn_blocking(move || work(&mut queue.lock().expect("queue lock"))).await?
+}
+
+/// Sample every `timing.fast` into the queue; send the newest sample live, then the
+/// backlog oldest first in batches; run retention and offline self-checks every
+/// `timing.maintenance`; until `shutdown`.
 pub async fn run(
     mut collector: Collector,
     uploader: Uploader,
-    buffer_cap: usize,
+    queue: Queue,
+    checks: Vec<Box<dyn LocalCheck>>,
     shutdown: CancellationToken,
 ) -> Summary {
-    let buffer = Arc::new(Mutex::new(Buffer::new(buffer_cap)));
+    let queue: Shared = Arc::new(Mutex::new(queue));
     let ready = Arc::new(Notify::new());
+    let last_upload = Arc::new(AtomicI64::new(now_ms()));
+    // The row of this process's latest sample; 0 until the first one is queued.
+    let latest = Arc::new(AtomicI64::new(0));
     let mut seed = 0u64;
     for b in collector.session_id().bytes() {
         seed = seed.rotate_left(5) ^ u64::from(b);
@@ -884,12 +994,14 @@ pub async fn run(
         "agent started"
     );
     let sampling = {
-        let (buffer, ready, shutdown) = (buffer.clone(), ready.clone(), shutdown.clone());
+        let (queue, ready, shutdown) = (queue.clone(), ready.clone(), shutdown.clone());
+        let latest = latest.clone();
         let fast = uploader.timing.fast;
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(fast);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let (mut sampled, mut rejected, mut failed) = (0u64, 0u64, false);
+            let (mut sampled, mut rejected, mut store_failed, mut failed) =
+                (0u64, 0u64, 0u64, false);
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
@@ -925,98 +1037,321 @@ pub async fn run(
                     );
                     continue;
                 }
-                let evicted = {
-                    let mut buffer = buffer.lock().expect("buffer lock");
-                    buffer.push(sample).then_some(buffer.evicted)
-                };
-                if let Some(total) = evicted
-                    && (total == 1 || total % 60 == 0)
-                {
-                    warn!(
-                        evicted = total,
-                        cap = buffer_cap,
-                        "buffer full; dropped the oldest sample"
-                    );
+                let seq = sample.seq;
+                match db(&queue, move |q| q.push(&sample)).await {
+                    Ok(id) => latest.store(id, Ordering::Release),
+                    Err(error) => {
+                        store_failed += 1;
+                        if store_failed == 1 || store_failed % 60 == 0 {
+                            warn!(seq, failures = store_failed, error = %error, "cannot write sample to the queue; dropped");
+                        }
+                        continue;
+                    }
                 }
                 ready.notify_one();
             }
-            (sampled, rejected, failed)
+            (sampled, rejected, store_failed, failed)
         })
     };
+    let maintenance = {
+        let (queue, last_upload, shutdown) = (queue.clone(), last_upload.clone(), shutdown.clone());
+        let every = uploader.timing.maintenance;
+        let offline = uploader.timing.offline.as_millis() as i64;
+        let mut checks = checks;
+        tokio::spawn(async move {
+            let mut evicted = 0u64;
+            let mut ticker = tokio::time::interval(every);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
+                let now = now_ms();
+                match db(&queue, move |q| q.retain(now)).await {
+                    Ok(done) => {
+                        evicted += done.evicted;
+                        if done.evicted > 0 {
+                            warn!(
+                                evicted = done.evicted,
+                                used_bytes = done.used_bytes,
+                                "queue over its size cap; dropped the oldest unsent samples"
+                            );
+                        }
+                        debug!(
+                            expired = done.expired,
+                            used_bytes = done.used_bytes,
+                            file_bytes = done.file_bytes,
+                            "queue retention"
+                        );
+                    }
+                    Err(error) => warn!(error = %error, "queue retention failed"),
+                }
+                let last = last_upload.load(Ordering::Acquire);
+                if now - last <= offline {
+                    continue;
+                }
+                let queue = queue.clone();
+                let Ok(back) = tokio::task::spawn_blocking(move || {
+                    let queue = queue.lock().expect("queue lock");
+                    let local = Local {
+                        now_ms: now,
+                        last_upload_ms: last,
+                        queue: &queue,
+                    };
+                    for check in &mut checks {
+                        match check.run(&local) {
+                            Ok(Some(action)) => info!(check = check.name(), action, "local self-check (offline)"),
+                            Ok(None) => {}
+                            Err(error) => warn!(check = check.name(), error = %error, "local self-check failed"),
+                        }
+                    }
+                    checks
+                })
+                .await
+                else {
+                    warn!("local self-check panicked; self-checks stopped");
+                    break;
+                };
+                checks = back;
+            }
+            evicted
+        })
+    };
+    let mut summary = Summary::default();
     let mut backoff = Backoff::new(seed);
-    let mut accepted = 0u64;
-    let mut rejected = 0u64;
     let mut auth_logged: Option<Instant> = None;
-    loop {
-        let next = buffer.lock().expect("buffer lock").next_body(now_ms());
-        let Some((seq, body)) = next else {
+    let mut batch_limit = BATCH_SAMPLES;
+    let mut batch_blocked: Option<Instant> = None;
+    let mut batch_logged: Option<Instant> = None;
+    // Backlog samples answered since the backlog was last empty.
+    let mut drained = 0u64;
+    while !shutdown.is_cancelled() {
+        // Live is only this process's latest sample. An older unsent sample, even a
+        // recent one or the previous run's newest, is backlog: sent live after a newer
+        // one, factory-api would refuse it as out of order.
+        let current = latest.load(Ordering::Acquire);
+        if current == 0 {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
-                _ = ready.notified() => continue,
+                _ = ready.notified() => {}
+            }
+            continue;
+        }
+        let newest = match db(&queue, move |q| q.unsynced(current)).await {
+            Ok(newest) => newest,
+            Err(error) => {
+                warn!(error = %error, "cannot read the queue");
+                if !pause(uploader.timing.backoff_max, &shutdown).await {
+                    break;
+                }
+                continue;
             }
         };
+        let now = now_ms();
+        if let Some(live) = newest.filter(|s| now - s.observed_at_ms <= LIVE_MS) {
+            let Some(body) = live.body_at(now) else {
+                damaged(&queue, &mut summary, &live).await;
+                continue;
+            };
+            let body = serde_json::to_vec(&body).expect("JSON serializes");
+            let verdict = tokio::select! {
+                _ = shutdown.cancelled() => break,
+                verdict = uploader.send(body) => verdict,
+            };
+            let seq = live.seq;
+            let done = match verdict {
+                Verdict::Accepted { result, reason } => {
+                    summary.accepted += 1;
+                    match reason {
+                        Some(reason) => info!(seq, result, reason, "sample accepted"),
+                        None => debug!(seq, result, "sample accepted"),
+                    }
+                    true
+                }
+                Verdict::Rejected {
+                    status,
+                    code,
+                    field,
+                } => {
+                    summary.rejected += 1;
+                    warn!(seq, status, code, field, "sample rejected; dropped");
+                    true
+                }
+                Verdict::Retry { why, after } => {
+                    if !retry(&mut backoff, &uploader, &queue, seq, why, after, &shutdown).await {
+                        break;
+                    }
+                    false
+                }
+                Verdict::Hold { status, code } => {
+                    if !hold(&mut auth_logged, &uploader, status, code, &shutdown).await {
+                        break;
+                    }
+                    false
+                }
+            };
+            if done {
+                answered(&mut backoff, &mut auth_logged, &last_upload, seq);
+                if let Err(error) = db(&queue, move |q| q.synced(&[live.id], now_ms())).await {
+                    warn!(seq, error = %error, "cannot mark the sample sent");
+                }
+            }
+            continue;
+        }
+        // No current sample to send: drain the backlog, unless this factory-api has
+        // no batch endpoint yet.
+        if let Some(until) = batch_blocked.filter(|until| *until > Instant::now()) {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = ready.notified() => {}
+                _ = tokio::time::sleep_until(until.into()) => {}
+            }
+            continue;
+        }
+        let backlog = match db(&queue, move |q| q.backlog(batch_limit)).await {
+            Ok(backlog) => backlog,
+            Err(error) => {
+                warn!(error = %error, "cannot read the queue");
+                if !pause(uploader.timing.backoff_max, &shutdown).await {
+                    break;
+                }
+                continue;
+            }
+        };
+        if backlog.is_empty() {
+            if drained > 0 {
+                info!(samples = drained, "backlog sent");
+                drained = 0;
+            }
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = ready.notified() => {}
+            }
+            continue;
+        }
+        let sent_at = now_ms();
+        let (mut items, mut bytes) = (Vec::new(), 0);
+        for queued in &backlog {
+            let Some(item) = queued.body_at(sent_at) else {
+                break;
+            };
+            bytes += item.to_string().len() + 1;
+            if !items.is_empty() && bytes > BATCH_BYTES {
+                break;
+            }
+            items.push(item);
+        }
+        if items.is_empty() {
+            damaged(&queue, &mut summary, &backlog[0]).await;
+            continue;
+        }
+        let batch = &backlog[..items.len()];
+        let (first, last) = (batch[0].seq, batch[batch.len() - 1].seq);
+        let body =
+            serde_json::to_vec(&serde_json::json!({ "samples": items })).expect("batch serializes");
         let verdict = tokio::select! {
             _ = shutdown.cancelled() => break,
-            verdict = uploader.send(body) => verdict,
+            verdict = uploader.send_batch(body) => verdict,
         };
         match verdict {
-            Verdict::Accepted { result, reason } => {
-                buffer.lock().expect("buffer lock").done(seq);
-                accepted += 1;
-                if backoff.failures() > 0 || auth_logged.is_some() {
-                    info!(seq, "upload recovered");
+            BatchVerdict::Answered(results) => {
+                let mut ids = Vec::new();
+                for (index, result, reason) in results {
+                    let Some(queued) = batch.get(index) else {
+                        continue;
+                    };
+                    ids.push(queued.id);
+                    if result == "rejected" {
+                        summary.rejected += 1;
+                        warn!(
+                            seq = queued.seq,
+                            code = reason,
+                            "backlog sample rejected; dropped"
+                        );
+                    } else {
+                        summary.backfilled += 1;
+                    }
                 }
-                backoff.reset();
-                auth_logged = None;
-                match reason {
-                    Some(reason) => info!(seq, result, reason, "sample accepted"),
-                    None => debug!(seq, result, "sample accepted"),
+                if ids.is_empty() {
+                    // A 200 without usable results: try again later, never in a tight loop.
+                    let why = "batch answer without results".to_string();
+                    if !retry(&mut backoff, &uploader, &queue, first, why, None, &shutdown).await {
+                        break;
+                    }
+                    continue;
+                }
+                if drained == 0 {
+                    info!(first, "sending backlog");
+                }
+                drained += ids.len() as u64;
+                debug!(first, last, answered = ids.len(), "backlog batch sent");
+                answered(&mut backoff, &mut auth_logged, &last_upload, last);
+                if let Err(error) = db(&queue, move |q| q.synced(&ids, now_ms())).await {
+                    warn!(error = %error, "cannot mark the batch sent");
+                }
+                batch_blocked = None;
+                if !pause(uploader.timing.backfill_pause, &shutdown).await {
+                    break;
                 }
             }
-            Verdict::Rejected {
+            BatchVerdict::Unavailable { status } => {
+                if batch_logged.is_none_or(|at| at.elapsed() >= uploader.timing.auth_log) {
+                    warn!(
+                        status,
+                        "factory-api has no batch endpoint; keeping the backlog and retrying every 5 minutes"
+                    );
+                    batch_logged = Some(Instant::now());
+                }
+                batch_blocked = Some(Instant::now() + uploader.timing.auth_retry);
+            }
+            BatchVerdict::Rejected {
                 status,
                 code,
                 field,
             } => {
-                buffer.lock().expect("buffer lock").done(seq);
-                rejected += 1;
-                backoff.reset();
-                warn!(seq, status, code, field, "sample rejected; dropped");
-            }
-            Verdict::Retry { why, after } => {
-                let delay = backoff.next(&uploader.timing, after);
-                let pending = buffer.lock().expect("buffer lock").len();
-                if backoff.failures() == 1 {
+                // An envelope fault: halve the batch until the one bad sample is alone, then drop it.
+                if batch.len() == 1 {
+                    batch_limit = BATCH_SAMPLES;
+                    summary.rejected += 1;
                     warn!(
-                        seq,
-                        why,
-                        retry_in_ms = delay.as_millis() as u64,
-                        pending,
-                        "upload failed; retrying"
+                        seq = first,
+                        status, code, field, "backlog sample rejected; dropped"
                     );
+                    let id = batch[0].id;
+                    if let Err(error) = db(&queue, move |q| q.synced(&[id], now_ms())).await {
+                        warn!(error = %error, "cannot mark the sample sent");
+                    }
                 } else {
-                    debug!(
-                        seq,
-                        why,
-                        retry_in_ms = delay.as_millis() as u64,
-                        pending,
-                        "upload failed; retrying"
+                    batch_limit = (batch.len() / 2).max(1);
+                    warn!(
+                        first,
+                        last,
+                        status,
+                        code,
+                        field,
+                        next = batch_limit,
+                        "backlog batch rejected; splitting"
                     );
                 }
-                if !pause(delay, &shutdown).await {
+            }
+            BatchVerdict::Retry { why, after } => {
+                if !retry(
+                    &mut backoff,
+                    &uploader,
+                    &queue,
+                    first,
+                    why,
+                    after,
+                    &shutdown,
+                )
+                .await
+                {
                     break;
                 }
             }
-            Verdict::Hold { status, code } => {
-                if auth_logged.is_none_or(|at| at.elapsed() >= uploader.timing.auth_log) {
-                    warn!(
-                        status,
-                        code,
-                        "credential or endpoint refused; buffering and retrying every 5 minutes"
-                    );
-                    auth_logged = Some(Instant::now());
-                }
-                if !pause(uploader.timing.auth_retry, &shutdown).await {
+            BatchVerdict::Hold { status, code } => {
+                if !hold(&mut auth_logged, &uploader, status, code, &shutdown).await {
                     break;
                 }
             }
@@ -1024,18 +1359,86 @@ pub async fn run(
     }
     shutdown.cancel();
     // A probe stuck in the kernel must not hold shutdown past systemd's stop timeout.
-    let (sampled, local_rejects, collector_failed) =
-        match tokio::time::timeout(Duration::from_secs(2), sampling).await {
-            Ok(Ok(counts)) => counts,
-            _ => (0, 0, false),
-        };
-    let buffer = buffer.lock().expect("buffer lock");
-    Summary {
-        sampled,
-        accepted,
-        rejected: rejected + local_rejects,
-        evicted: buffer.evicted,
-        discarded_on_exit: buffer.len(),
-        collector_failed,
+    if let Ok(Ok((sampled, rejected, store_failed, failed))) =
+        tokio::time::timeout(Duration::from_secs(2), sampling).await
+    {
+        summary.sampled = sampled;
+        summary.rejected += rejected;
+        summary.store_failed = store_failed;
+        summary.collector_failed = failed;
+    }
+    if let Ok(Ok(evicted)) = tokio::time::timeout(Duration::from_secs(2), maintenance).await {
+        summary.evicted = evicted;
+    }
+    if let Ok(Ok((pending, _))) =
+        tokio::time::timeout(Duration::from_secs(2), db(&queue, |q| q.status())).await
+    {
+        summary.pending = pending;
+    }
+    summary
+}
+
+/// Network failure, timeout, 429 or 5xx: back off, warning on the first failure.
+async fn retry(
+    backoff: &mut Backoff,
+    uploader: &Uploader,
+    queue: &Shared,
+    seq: i64,
+    why: String,
+    after: Option<Duration>,
+    shutdown: &CancellationToken,
+) -> bool {
+    let delay = backoff.next(&uploader.timing, after);
+    let pending = db(queue, |q| q.status()).await.map_or(0, |s| s.0);
+    let retry_in_ms = delay.as_millis() as u64;
+    if backoff.failures() == 1 {
+        warn!(seq, why, retry_in_ms, pending, "upload failed; retrying");
+    } else {
+        debug!(seq, why, retry_in_ms, pending, "upload failed; retrying");
+    }
+    pause(delay, shutdown).await
+}
+
+/// 401, 403 or 404: keep sampling to disk, retry slowly, warn once an hour.
+async fn hold(
+    logged: &mut Option<Instant>,
+    uploader: &Uploader,
+    status: u16,
+    code: String,
+    shutdown: &CancellationToken,
+) -> bool {
+    if logged.is_none_or(|at| at.elapsed() >= uploader.timing.auth_log) {
+        warn!(
+            status,
+            code, "credential or endpoint refused; queueing and retrying every 5 minutes"
+        );
+        *logged = Some(Instant::now());
+    }
+    pause(uploader.timing.auth_retry, shutdown).await
+}
+
+/// factory-api answered: the link works again.
+fn answered(
+    backoff: &mut Backoff,
+    auth_logged: &mut Option<Instant>,
+    last_upload: &AtomicI64,
+    seq: i64,
+) {
+    if backoff.failures() > 0 || auth_logged.is_some() {
+        info!(seq, "upload recovered");
+    }
+    backoff.reset();
+    *auth_logged = None;
+    last_upload.store(now_ms(), Ordering::Release);
+}
+
+/// A queued row whose body is not a JSON object cannot be sent: count it, log it
+/// and take it off the send path, so it never stops the queue.
+async fn damaged(queue: &Shared, summary: &mut Summary, row: &queue::Queued) {
+    summary.rejected += 1;
+    warn!(seq = row.seq, "queued sample is damaged; dropped");
+    let id = row.id;
+    if let Err(error) = db(queue, move |q| q.synced(&[id], now_ms())).await {
+        warn!(error = %error, "cannot mark the sample sent");
     }
 }

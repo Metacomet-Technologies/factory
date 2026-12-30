@@ -6,6 +6,7 @@ use crate::devices::{
     Drive, Filesystem, HealthReport, HealthStatus, HostIdentity, HostSnapshot, IngestView,
     Maintenance, Metric, NamedMetric, Network, Power, Ram, RebootView, SmartStatus, UpsSummary,
 };
+use crate::devices_history;
 use axum::http::StatusCode;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -16,6 +17,15 @@ pub const SCHEMA_VERSIONS: [i64; 1] = [1];
 pub const MAX_BODY: usize = 64 * 1024;
 /// Transport or collection age beyond this makes a remote device stale (decided 2026-10-17).
 pub const REMOTE_STALE_MS: i64 = 45_000;
+/// Batch backfill limits: samples and bytes per request.
+pub const MAX_BATCH: usize = 100;
+pub const MAX_BATCH_BODY: usize = 2 * 1024 * 1024;
+/// A backfilled sample older than this is ignored as `expired`. It stays one hour
+/// inside the 7-day raw retention, so every raw row of its hour still exists and
+/// the recomputed hourly rollup is exact.
+const BACKFILL_EXPIRY_MS: i64 = 7 * devices_history::DAY_MS - devices_history::HOUR_MS;
+/// `|sent_at_ms - received_at_ms|` above this flags the device clock as skewed.
+pub const CLOCK_SKEW_FLAG_MS: i64 = 5_000;
 const MAX_FUTURE_MS: i64 = 60_000;
 const EXPIRY_MS: i64 = 2 * 3_600_000;
 const MAX_INT: i64 = (1 << 53) - 1;
@@ -698,9 +708,7 @@ fn valid_uuid(text: &str) -> bool {
         })
 }
 
-/// Validate one request body for `path_id`, in the contract's order: JSON, schema
-/// version, server-owned fields, fields, device binding, then future clock skew.
-pub fn parse(body: &[u8], path_id: &str, received_at_ms: i64) -> Result<Sample, Rejection> {
+fn json(body: &[u8]) -> Result<Value, Rejection> {
     let root: Value = serde_json::from_slice(body).map_err(|error| {
         bad(
             "invalid_json",
@@ -715,6 +723,47 @@ pub fn parse(body: &[u8], path_id: &str, received_at_ms: i64) -> Result<Sample, 
             "body has a number that is not representable",
         ));
     }
+    Ok(root)
+}
+
+/// Validate one request body for `path_id`, in the contract's order: JSON, schema
+/// version, server-owned fields, fields, device binding, then future clock skew.
+pub fn parse(body: &[u8], path_id: &str, received_at_ms: i64) -> Result<Sample, Rejection> {
+    parse_value(&json(body)?, path_id, received_at_ms)
+}
+
+/// Validate a batch body: `{"samples": [...]}` with 1 to `MAX_BATCH` samples. An
+/// envelope fault rejects the request; each sample is validated on its own, so one
+/// bad sample does not reject the others.
+pub fn parse_batch(
+    body: &[u8],
+    path_id: &str,
+    received_at_ms: i64,
+) -> Result<Vec<Result<Sample, Rejection>>, Rejection> {
+    let root = json(body)?;
+    let root = root
+        .as_object()
+        .ok_or_else(|| bad("invalid_field", "", "body must be an object"))?;
+    let samples = field(root, "", "samples")?
+        .as_array()
+        .ok_or_else(|| bad("invalid_field", "samples", "samples must be an array"))?;
+    if samples.is_empty() {
+        return Err(bad("invalid_field", "samples", "samples must not be empty"));
+    }
+    if samples.len() > MAX_BATCH {
+        return Err(bad(
+            "too_many_items",
+            "samples",
+            format!("at most {MAX_BATCH} samples per batch"),
+        ));
+    }
+    Ok(samples
+        .iter()
+        .map(|sample| parse_value(sample, path_id, received_at_ms))
+        .collect())
+}
+
+fn parse_value(root: &Value, path_id: &str, received_at_ms: i64) -> Result<Sample, Rejection> {
     let version = root.get("schema_version");
     if version
         .and_then(Value::as_i64)
@@ -1017,6 +1066,49 @@ pub struct IngestResult {
     pub reason: Option<String>,
 }
 
+/// Request body of `POST /v1/devices/{device_id}/samples/batch`: backlog the agent
+/// could not send live, oldest first. Each sample follows the single-sample contract.
+#[derive(Debug, Serialize, serde::Deserialize, ToSchema)]
+pub struct DeviceSampleBatchV1 {
+    /// 1 to 100 samples.
+    pub samples: Vec<DeviceSampleV1>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BatchIngestResult {
+    pub device_id: String,
+    pub received_at_ms: i64,
+    /// One result per request sample, in request order.
+    pub results: Vec<BatchSampleResult>,
+}
+
+/// Every result tells the agent to drop the sample from its queue. Backfilled
+/// samples are history only: they never update current state, health or alerts.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BatchSampleResult {
+    /// Position of the sample in the request, from 0.
+    pub index: usize,
+    /// `stored` (history row written), `ignored` or `rejected`.
+    pub result: String,
+    pub session_id: Option<String>,
+    pub seq: Option<i64>,
+    pub observed_at_ms: Option<i64>,
+    pub history_written: bool,
+    /// On ignored: `duplicate`, `expired` or `clock_unsynchronized`.
+    pub reason: Option<String>,
+    /// `sent_at_ms - received_at_ms`; null for a rejected sample.
+    pub clock_skew_ms: Option<i64>,
+    /// On rejected: the single-sample error code, message and field.
+    pub error: Option<BatchSampleError>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BatchSampleError {
+    pub code: String,
+    pub message: String,
+    pub field: Option<String>,
+}
+
 /// Per-device state kept in memory. It is lost on restart by design.
 #[derive(Debug, Default)]
 pub struct Remote {
@@ -1042,6 +1134,9 @@ impl Remote {
             seq: self.last.as_ref().and_then(|l| l.seq),
             agent_version: self.agent_version.clone(),
             clock_skew_ms: self.clock_skew_ms,
+            clock_skew_flagged: self
+                .clock_skew_ms
+                .is_some_and(|skew| skew.abs() > CLOCK_SKEW_FLAG_MS),
             dropped_samples: self.dropped,
             identity_conflict: self.conflict_hosts.is_some(),
         }
@@ -1150,6 +1245,16 @@ fn warnings(remote: &Remote, host: &HostSnapshot) -> Vec<String> {
     if let Some((a, b)) = &remote.conflict_hosts {
         warnings.push(format!(
             "identity conflict: sessions from {a} and {b} share this credential; revoke and reissue it"
+        ));
+    }
+    if let Some(skew) = remote
+        .clock_skew_ms
+        .filter(|skew| skew.abs() > CLOCK_SKEW_FLAG_MS)
+    {
+        let side = if skew > 0 { "ahead of" } else { "behind" };
+        warnings.push(format!(
+            "clock skew: device clock is {:.1} s {side} factory-api",
+            skew.abs() as f64 / 1000.0
         ));
     }
     if !host.collector.fast_ok {
@@ -1314,6 +1419,82 @@ impl crate::AppState {
             history_written,
             (!synchronized).then_some("clock_unsynchronized"),
         ))
+    }
+
+    /// Batch backfill: history only. Only the single-sample endpoint is live, so a
+    /// backfilled sample never changes current state, ordering, health, SSE or
+    /// alerts. A sample already stored at its `observed_at_ms` is a duplicate.
+    pub async fn ingest_backfill(
+        &self,
+        device_id: &str,
+        samples: Vec<Result<Sample, Rejection>>,
+        received_at_ms: i64,
+    ) -> anyhow::Result<BatchIngestResult> {
+        let _serial = self.remote.ingest.lock().await;
+        let server_clock = self.require_clock().is_ok();
+        let mut results = Vec::with_capacity(samples.len());
+        let mut rows = Vec::new();
+        let mut slots = Vec::new();
+        for (index, sample) in samples.into_iter().enumerate() {
+            let mut result = BatchSampleResult {
+                index,
+                result: "ignored".into(),
+                session_id: None,
+                seq: None,
+                observed_at_ms: None,
+                history_written: false,
+                reason: None,
+                clock_skew_ms: None,
+                error: None,
+            };
+            match sample {
+                Err(rejection) => {
+                    result.result = "rejected".into();
+                    result.error = Some(BatchSampleError {
+                        code: rejection.code.into(),
+                        message: rejection.message,
+                        field: rejection.field,
+                    });
+                }
+                Ok(sample) => {
+                    result.session_id = Some(sample.session_id.clone());
+                    result.seq = Some(sample.seq);
+                    result.observed_at_ms = Some(sample.observed_at_ms);
+                    result.clock_skew_ms = Some(sample.sent_at_ms - received_at_ms);
+                    if received_at_ms.saturating_sub(sample.observed_at_ms) > BACKFILL_EXPIRY_MS {
+                        result.reason = Some("expired".into());
+                    } else if !(server_clock && sample.clock_synchronized()) {
+                        result.reason = Some("clock_unsynchronized".into());
+                    } else {
+                        slots.push(index);
+                        rows.push(devices_history::StoredSample::from_host(&sample.host));
+                    }
+                }
+            }
+            results.push(result);
+        }
+        if !rows.is_empty() {
+            let written = self
+                .db
+                .write(&self.query_scope, move |db| {
+                    devices_history::record_backfill(db, &rows)
+                })
+                .await?;
+            for (index, written) in slots.into_iter().zip(written) {
+                let result = &mut results[index];
+                if written {
+                    result.result = "stored".into();
+                    result.history_written = true;
+                } else {
+                    result.reason = Some("duplicate".into());
+                }
+            }
+        }
+        Ok(BatchIngestResult {
+            device_id: device_id.into(),
+            received_at_ms,
+            results,
+        })
     }
 }
 

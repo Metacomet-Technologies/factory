@@ -180,6 +180,7 @@ function remoteView(
     seq: 42,
     agent_version: "0.1.0",
     clock_skew_ms: -180,
+    clock_skew_flagged: false,
     dropped_samples: 0,
     identity_conflict: false,
   };

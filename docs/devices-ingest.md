@@ -34,8 +34,11 @@ Authorization: Bearer fdv1_<43 base64url characters>
 Content-Type: application/json
 ```
 
-One request carries exactly one sample. There is no batch form in v1. Any
-other method on this path returns 405 with `Allow: POST`. The existing
+One request carries exactly one sample, and only this endpoint is live: it
+alone updates current state, health, SSE and alerts. Samples the agent could not
+send live are backfilled through `POST /v1/devices/{device_id}/samples/batch`
+([Batch backfill](#batch-backfill)), which writes history only. Any other
+method on either path returns 405 with `Allow: POST`. The existing
 `GET /v1/devices`, `GET /v1/devices/{device_id}` and
 `GET /v1/devices/{device_id}/history` stay GET-only.
 
@@ -212,13 +215,18 @@ any metric is healthy.
   "seq": 42,
   "agent_version": "0.1.0",
   "clock_skew_ms": -180,
+  "clock_skew_flagged": false,
   "dropped_samples": 0,
   "identity_conflict": false
 }
 ```
 
 `clock_skew_ms` is `sent_at_ms − received_at_ms` of the last accepted request.
-It includes network latency.
+It includes network latency. `clock_skew_flagged` is true while its magnitude
+exceeds 5 s, more than tailnet latency explains, and the view then carries the
+warning `clock skew: device clock is N s ahead of|behind factory-api`. The flag
+is display only: it opens no alert and does not change health. (factory-gpu's
+own `clock:ntp` alert covers only factory-gpu.)
 
 ### Limits
 
@@ -1177,16 +1185,26 @@ device binding (403), content type (415), body size (413), JSON and schema
 ### Agent upload rules
 
 - Take a fast sample every 15 s and slow inventory every 5 min, as phase 1.
-- Send samples oldest first, one request at a time.
+- Write every sample to the local queue before sending it
+  ([Agent queue](#agent-queue)). A sample leaves the send path only when
+  factory-api answers for it.
+- Send live only the newest sample this agent process took, one request at a
+  time, through `/samples`. Every older unsent sample, including the previous
+  run's, is backlog: after the live sample is answered, send the backlog oldest
+  first in batches of at most 100 samples and 1 MiB through `/samples/batch`,
+  pausing 500 ms between batches. A new sample always goes live before the next
+  batch.
 - Per-attempt timeout 5 s.
-- Retry network errors, 429, 500, 503 and 504 with full-jitter exponential
-  backoff from 1 s to 60 s, and honor `Retry-After`.
-- Never retry 400, 405, 413 or 415. Log the code and field, and drop that
-  sample.
-- On 401 or 403, keep sampling into the buffer, retry every 5 min, and log
-  once per hour. The operator fixes the credential.
-- Buffer at most 240 samples (1 hour) in memory. When full, drop the oldest
-  and count it. No disk buffer in v1.
+- Retry network errors, 408, 429 and every 5xx with full-jitter exponential
+  backoff from 1 s to 60 s, and honor `Retry-After`. A retry of the live sample
+  sends the newest sample; the one it replaces becomes backlog.
+- Never retry 400, 405, 413 or 415 on `/samples`. Log the code and field, and
+  drop that sample from the send path. On `/samples/batch` a refused envelope
+  halves the batch until the refused sample is alone, then drops only it.
+- `/samples/batch` answering 404 or 405 means an older factory-api: keep the
+  backlog and try again every 5 min while live samples continue.
+- On 401, 403 or 404 for `/samples`, keep sampling into the queue, retry every
+  5 min, and log once per hour. The operator fixes the credential.
 - Logs never contain the token, the `Authorization` header, or the request
   body.
 
@@ -1270,6 +1288,73 @@ Rejected values: nonfinite numbers cannot be encoded in JSON and fail as
 `invalid_json`. Out-of-range or wrong-unit values, value/availability
 mismatches, oversized strings, too many items and duplicate ids are rejected
 as a whole request. The server never stores part of a rejected sample.
+
+### Batch backfill
+
+```
+POST /v1/devices/{device_id}/samples/batch
+Authorization: Bearer fdv1_...            (the same device credential)
+Content-Type: application/json
+
+{"samples": [<sample>, <sample>, ...]}     1 to 100 samples, oldest first
+```
+
+Each element is a complete schema version 1 sample, validated exactly like a
+`/samples` body. The body may be up to 2 MiB. Checks run in the `/samples`
+order (method, `Sec-Fetch-Site`, credential, device binding, content type, body
+size, JSON, rate) and the request costs one token of the same per-device rate.
+An envelope fault rejects the whole request with the usual `ApiError`: a body
+that is not an object or has no `samples` array, an empty array
+(`400 invalid_field`, field `samples`), or more than 100 samples
+(`400 too_many_items`). One invalid sample does not reject the others.
+
+Response, `200`, one result per sample in request order:
+
+```json
+{
+  "device_id": "factory-console",
+  "received_at_ms": 1792238415180,
+  "results": [
+    {"index": 0, "result": "stored", "session_id": "6f1c2a9e-3b4d-4e8f-9a01-2c3d4e5f6a7b", "seq": 40, "observed_at_ms": 1792238385000, "history_written": true, "reason": null, "clock_skew_ms": -120, "error": null},
+    {"index": 1, "result": "ignored", "session_id": "6f1c2a9e-3b4d-4e8f-9a01-2c3d4e5f6a7b", "seq": 41, "observed_at_ms": 1792238400000, "history_written": false, "reason": "duplicate", "clock_skew_ms": -120, "error": null},
+    {"index": 2, "result": "rejected", "session_id": null, "seq": null, "observed_at_ms": null, "history_written": false, "reason": null, "clock_skew_ms": null, "error": {"code": "invalid_metric", "message": "cpu.utilization: value 140 outside 0-100", "field": "cpu.utilization"}}
+  ]
+}
+```
+
+| `result` | `reason` / `error` | Meaning |
+| --- | --- | --- |
+| `stored` | — | A history row was written at the sample's `observed_at_ms` and that hour's rollup recomputed |
+| `ignored` | `duplicate` | A row for this device at this `observed_at_ms` already exists |
+| `ignored` | `expired` | `observed_at_ms` is more than 167 h (7 days minus 1 h) before `received_at_ms` |
+| `ignored` | `clock_unsynchronized` | The server clock or the sample's `maintenance.clock.synchronized` is not true |
+| `rejected` | `error.code`, `error.field` | The single-sample error, such as `invalid_metric` or `clock_skew` (more than 60 s in the future) |
+
+Every result tells the agent the sample is done; none is retried.
+
+**Live and backfilled.** A sample is live only when it arrives through
+`/samples`, where the ordering, freshness and current-state rules above apply.
+Every sample through `/samples/batch` is backfilled, whatever its timestamps,
+even one newer than the current sample. A backfilled sample writes history only.
+It never changes current state, the last accepted identity, `ingest`, health,
+warnings, SSE, or alert inputs, so it cannot open, hold or clear an alert. Alerts
+read the current state that only live samples set.
+
+**Dedupe.** The persisted dedupe record is the history row itself: `device_samples`
+is keyed `(device_id, ts_ms)` with `ts_ms = observed_at_ms`, and a backfilled
+row whose key exists is skipped (`INSERT … ON CONFLICT DO NOTHING`). A retried
+or replayed batch therefore changes nothing and survives factory-api restarts.
+The sample's identity is `(device_id, session_id, seq)` with
+`identity.boot_id` and the device's `observed_at_ms`; two samples of one device
+cannot share a millisecond at a 15 s cadence. No schema migration is needed.
+
+**History and rollups.** Rows may land at any earlier time, unlike live rows,
+which only append. In one transaction the server inserts the new rows and
+recomputes the hourly rollup of every hour that gained a row from that hour's
+raw rows, so a late sample corrects the rollup exactly. The 167 h limit keeps
+backfill one hour inside the 7-day raw retention, so every raw row of a
+recomputed hour still exists. The request costs one statement per sample plus
+one per touched hour.
 
 ## 3. Authentication and transport
 
@@ -1367,6 +1452,48 @@ is retried (Serve answers 502 while factory-api is down), and `Retry-After` is a
 floor capped at 60 s. Logs never contain the token, the `Authorization`
 header, a URL with credentials, or a body. Request errors are logged only by
 kind (timeout, connect failed).
+
+### Agent queue
+
+Every sample is written to a local SQLite file before it is sent:
+`/var/lib/factory-devices-agent/queue.db`, the unit's `StateDirectory=`
+(mode 0700, owned by `factory-devices`), the only writable path under
+`ProtectSystem=strict`. Table `samples` holds the request body as JSON text with
+its `session_id`, `seq`, `observed_at_ms`, `boot_id` and `synced_at_ms` (null
+until factory-api answers for it), so the data stays readable with `sqlite3`
+while factory-api is down.
+
+| Setting | Default | Change with |
+| --- | --- | --- |
+| Queue file | `$STATE_DIRECTORY/queue.db` | `--queue PATH` or `FACTORY_DEVICES_QUEUE` |
+| Size cap | 256 MiB (268435456 bytes) | `--queue-max-bytes N` or `FACTORY_DEVICES_QUEUE_MAX_BYTES` |
+| Synced samples kept | 24 h | fixed |
+| Unsynced samples kept | 7 days | fixed |
+| Retention timer | every 5 min and at start | fixed |
+
+Retention deletes synced samples older than 24 h, so local checks keep a day of
+readings, and unsynced samples older than 7 days. While rows and indexes
+exceed the cap it then deletes the oldest unsynced samples, 64 at a time, and
+only when none is left the oldest synced ones. The file uses 16 KiB pages,
+`auto_vacuum=INCREMENTAL` and WAL with the shared settings
+(`synchronous=NORMAL`, `journal_size_limit` 64 MiB). Each pass ends with
+`PRAGMA incremental_vacuum` and `PRAGMA wal_checkpoint(TRUNCATE)`, so freed
+pages leave the file. A console sample is about 4 to 5 KiB, so 7 days unsent
+plus 24 h synced is about 230 MiB, inside the cap.
+
+An agent restart keeps the queue: the new process sends its own first sample
+live, then the previous run's unsent samples as backlog with their original
+`session_id` and `seq`.
+
+### Local self-checks
+
+While no upload has been answered for 45 s (the device is stale on the server),
+each retention tick also runs the agent's local self-checks. A check sees the
+clock, the last answered upload and the queue, may act only on this host, and
+reports what it did to the journal. It has no network access through the agent
+and notifies nobody. The one check today, `backlog`, logs the unsent count and
+the oldest unsent age. There is no destructive cleanup on Linux; macOS cache
+cleanup is a later phase.
 
 ### T2 fan discovery (MET-312)
 

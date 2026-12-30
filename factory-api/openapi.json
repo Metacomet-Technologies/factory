@@ -112,6 +112,120 @@
         ],
         "type": "object"
       },
+      "BatchIngestResult": {
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "received_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "results": {
+            "description": "One result per request sample, in request order.",
+            "items": {
+              "$ref": "#/components/schemas/BatchSampleResult"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "device_id",
+          "received_at_ms",
+          "results"
+        ],
+        "type": "object"
+      },
+      "BatchSampleError": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "field": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "BatchSampleResult": {
+        "description": "Every result tells the agent to drop the sample from its queue. Backfilled\nsamples are history only: they never update current state, health or alerts.",
+        "properties": {
+          "clock_skew_ms": {
+            "description": "`sent_at_ms - received_at_ms`; null for a rejected sample.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BatchSampleError",
+                "description": "On rejected: the single-sample error code, message and field."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "history_written": {
+            "type": "boolean"
+          },
+          "index": {
+            "description": "Position of the sample in the request, from 0.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "observed_at_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "On ignored: `duplicate`, `expired` or `clock_unsynchronized`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result": {
+            "description": "`stored` (history row written), `ignored` or `rejected`.",
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "index",
+          "result",
+          "history_written"
+        ],
+        "type": "object"
+      },
       "Burst": {
         "properties": {
           "received": {
@@ -454,6 +568,22 @@
           "net_rx_bps",
           "net_tx_bps",
           "cpu_temp_c"
+        ],
+        "type": "object"
+      },
+      "DeviceSampleBatchV1": {
+        "description": "Request body of `POST /v1/devices/{device_id}/samples/batch`: backlog the agent\ncould not send live, oldest first. Each sample follows the single-sample contract.",
+        "properties": {
+          "samples": {
+            "description": "1 to 100 samples.",
+            "items": {
+              "$ref": "#/components/schemas/DeviceSampleV1"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "samples"
         ],
         "type": "object"
       },
@@ -1682,6 +1812,10 @@
               "string",
               "null"
             ]
+          },
+          "clock_skew_flagged": {
+            "description": "`clock_skew_ms` is beyond ±5 s: the device clock, not latency, is off. A flag\nand a view warning only; it opens no alert.",
+            "type": "boolean"
           },
           "clock_skew_ms": {
             "description": "`sent_at_ms - received_at_ms` of the last accepted request, including latency.",
@@ -5142,6 +5276,141 @@
           }
         ],
         "summary": "One remote sample (docs/devices-ingest.md). Checks run in the contract's order:\nmethod, Sec-Fetch-Site, credential, device binding, content type, body size,\nJSON and schema, then rate. Errors use ApiError, adding `error.field` and, for\n`unsupported_schema_version`, `accepted_schema_versions`.",
+        "tags": []
+      }
+    },
+    "/v1/devices/{device_id}/samples/batch": {
+      "post": {
+        "operationId": "ingest_batch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceSampleBatchV1"
+              }
+            }
+          },
+          "description": "1 to 100 schema version 1 samples, oldest first",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchIngestResult"
+                }
+              }
+            },
+            "description": "OK; one result per sample"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Invalid envelope"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Method not allowed"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Request too large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unsupported media type"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Too many requests",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "format": "int64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "device_bearer": []
+          }
+        ],
+        "summary": "Backlog the agent could not send live (docs/devices-ingest.md, \"Batch backfill\"):\nup to 100 samples, oldest first, each validated on its own. Backfilled samples\nwrite history and recompute their hours' rollups but never update current state,\nhealth, SSE or alerts. Same credential, order of checks and rate as `/samples`.",
         "tags": []
       }
     },

@@ -1,14 +1,14 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use factory_devices_agent::{
-    BUFFER_CAP, Collector, Sources, Timing, Token, Uploader, capabilities, locally_valid,
-    new_session_id, now_ms, run,
+    Collector, Queue, Sources, Timing, Token, Uploader, capabilities, local_checks, locally_valid,
+    new_session_id, now_ms, queue, run,
 };
 use std::{io::IsTerminal, path::PathBuf, time::Duration};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-/// Read-only telemetry agent for factory-console (docs/devices-ingest.md).
+/// Telemetry agent for factory-console with a durable local queue (docs/devices-ingest.md).
 #[derive(Parser)]
 #[command(version)]
 struct Args {
@@ -21,6 +21,31 @@ struct Args {
     /// Print this host's capability table from two samples and exit. No token, no upload.
     #[arg(long)]
     discover: bool,
+    /// SQLite sample queue. Default: queue.db in systemd's $STATE_DIRECTORY
+    /// (StateDirectory=factory-devices-agent, so /var/lib/factory-devices-agent).
+    #[arg(long, env = "FACTORY_DEVICES_QUEUE")]
+    queue: Option<PathBuf>,
+    /// Queue size cap in bytes. Over it, the oldest unsent samples are dropped first.
+    #[arg(long, env = "FACTORY_DEVICES_QUEUE_MAX_BYTES", default_value_t = queue::DEFAULT_MAX_BYTES)]
+    queue_max_bytes: u64,
+}
+
+fn queue_path(flag: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = flag {
+        return Ok(path);
+    }
+    let state = std::env::var_os("STATE_DIRECTORY").context(
+        "no queue path: pass --queue or run under systemd with StateDirectory=factory-devices-agent",
+    )?;
+    // systemd separates several state directories with ':'; the first is ours.
+    let first = state
+        .to_string_lossy()
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    anyhow::ensure!(!first.is_empty(), "STATE_DIRECTORY is empty");
+    Ok(PathBuf::from(first).join("queue.db"))
 }
 
 /// The token comes only from systemd `LoadCredential=token:...`.
@@ -80,6 +105,16 @@ async fn agent() -> Result<()> {
     }
     let api = args.api.expect("clap requires --api");
     let uploader = Uploader::new(&api, load_token()?, Timing::default())?;
+    let path = queue_path(args.queue)?;
+    let cap = args.queue_max_bytes;
+    let queue = {
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || {
+            Queue::open(&path, cap).with_context(|| format!("queue {}", path.display()))
+        })
+        .await??
+    };
+    info!(queue = %path.display(), max_bytes = cap, "sample queue open");
     let collector = Collector::new(Sources::host(args.root), new_session_id()?);
     let shutdown = CancellationToken::new();
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -91,14 +126,16 @@ async fn agent() -> Result<()> {
         }
         signal.cancel();
     });
-    let summary = run(collector, uploader, BUFFER_CAP, shutdown).await;
+    let summary = run(collector, uploader, queue, local_checks(), shutdown).await;
     info!(
         sampled = summary.sampled,
         accepted = summary.accepted,
+        backfilled = summary.backfilled,
         rejected = summary.rejected,
+        store_failed = summary.store_failed,
         evicted = summary.evicted,
-        discarded = summary.discarded_on_exit,
-        "agent stopped; buffered samples are not kept across restarts"
+        pending = summary.pending,
+        "agent stopped; unsent samples stay in the queue for the next start"
     );
     anyhow::ensure!(!summary.collector_failed, "collector failed");
     Ok(())

@@ -284,6 +284,8 @@ class InstallerTest(unittest.TestCase):
             "Restart=on-failure",
             "StartLimitBurst=5",
             "CapabilityBoundingSet=",
+            "StateDirectory=factory-devices-agent",
+            "StateDirectoryMode=0700",
         ):
             self.assertIn(f"\n{line}\n", unit, line)
         self.assertNotIn("fdv1_", unit)

@@ -335,6 +335,10 @@ pub struct IngestView {
     pub agent_version: Option<String>,
     /// `sent_at_ms - received_at_ms` of the last accepted request, including latency.
     pub clock_skew_ms: Option<i64>,
+    /// `clock_skew_ms` is beyond ±5 s: the device clock, not latency, is off. A flag
+    /// and a view warning only; it opens no alert.
+    #[serde(default)]
+    pub clock_skew_flagged: bool,
     /// Sequence gaps within a session since factory-api started.
     pub dropped_samples: i64,
     pub identity_conflict: bool,

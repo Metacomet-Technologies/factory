@@ -1,6 +1,6 @@
 use crate::devices::{self, DeviceList, DeviceView};
 use crate::devices_history::{self, DeviceHistory};
-use crate::devices_ingest::{self, IngestResult};
+use crate::devices_ingest::{self, BatchIngestResult, IngestResult};
 use crate::network::{NetworkStatus, Sample};
 use crate::network_history::{self, NetworkEvents, NetworkSeries, NetworkSpeedTest};
 use crate::types::*;
@@ -120,7 +120,10 @@ async fn dispatch(State(mut state): State<AppState>, request: Request<Body>) -> 
     }
     let path = request.uri().path();
     if let Some(route) = device_route(path) {
-        let allowed = if matches!(route, DeviceRoute::Samples(_)) {
+        let allowed = if matches!(
+            route,
+            DeviceRoute::Samples(_) | DeviceRoute::SamplesBatch(_)
+        ) {
             Method::POST
         } else {
             Method::GET
@@ -138,6 +141,7 @@ async fn dispatch(State(mut state): State<AppState>, request: Request<Body>) -> 
         }
         return match route {
             DeviceRoute::Samples(id) => ingest_sample(&state, &id, request).await,
+            DeviceRoute::SamplesBatch(id) => ingest_batch(&state, &id, request).await,
             DeviceRoute::List => devices_list(&state).await.into_response(),
             DeviceRoute::Current(id) if id == devices::DEVICE_ID => {
                 device_current(&state).await.into_response()
@@ -352,6 +356,7 @@ enum DeviceRoute {
     Current(String),
     History(String),
     Samples(String),
+    SamplesBatch(String),
     Unknown,
 }
 
@@ -364,6 +369,8 @@ fn device_route(path: &str) -> Option<DeviceRoute> {
     let (id, kind): (&str, fn(String) -> DeviceRoute) =
         if let Some(id) = rest.strip_suffix("/samples") {
             (id, DeviceRoute::Samples)
+        } else if let Some(id) = rest.strip_suffix("/samples/batch") {
+            (id, DeviceRoute::SamplesBatch)
         } else if let Some(id) = rest.strip_suffix("/history") {
             (id.strip_suffix('/').unwrap_or(id), DeviceRoute::History)
         } else {
@@ -520,21 +527,15 @@ fn caller(request: &Request<Body>) -> (String, String) {
     (peer, forwarded)
 }
 
-/// One remote sample (docs/devices-ingest.md). Checks run in the contract's order:
-/// method, Sec-Fetch-Site, credential, device binding, content type, body size,
-/// JSON and schema, then rate. Errors use ApiError, adding `error.field` and, for
-/// `unsupported_schema_version`, `accepted_schema_versions`.
-#[utoipa::path(post, path="/v1/devices/{device_id}/samples", params(("device_id"=String, Path)),
-    request_body(content=crate::devices_ingest::DeviceSampleV1, description="Schema version 1 sample; see docs/devices-ingest.md", content_type="application/json"),
-    security(("device_bearer"=[])),
-    responses(
-        (status=200, description="OK", body=IngestResult),
-        (status=400, description="Invalid request", body=ApiError), (status=401, description="Unauthorized", body=ApiError), (status=403, description="Forbidden", body=ApiError),
-        (status=405, description="Method not allowed", body=ApiError), (status=413, description="Request too large", body=ApiError), (status=415, description="Unsupported media type", body=ApiError),
-        (status=429, description="Too many requests", body=ApiError, headers(("Retry-After"=u64, description="Seconds before retrying"))),
-        (status=500, description="Internal error", body=ApiError)
-    ))]
-async fn ingest_sample(state: &AppState, device_id: &str, request: Request<Body>) -> Response {
+/// The checks both ingest endpoints share, in the contract's order: Sec-Fetch-Site,
+/// credential, device binding, content type and body size. Returns the claimed
+/// device, for logs, and the body.
+async fn ingest_body(
+    state: &AppState,
+    device_id: &str,
+    request: Request<Body>,
+    max_body: usize,
+) -> Result<(String, axum::body::Bytes), Box<Response>> {
     let claimed = if crate::device_auth::valid_device_id(device_id) {
         device_id.to_string()
     } else {
@@ -545,11 +546,11 @@ async fn ingest_sample(state: &AppState, device_id: &str, request: Request<Body>
         .get("sec-fetch-site")
         .is_some_and(|v| v == "cross-site")
     {
-        return error(
+        return Err(Box::new(error(
             StatusCode::FORBIDDEN,
             "cross_site",
             "cross-site sample refused",
-        );
+        )));
     }
     let Some(credential) = state
         .remote
@@ -566,16 +567,16 @@ async fn ingest_sample(state: &AppState, device_id: &str, request: Request<Body>
         response
             .headers_mut()
             .insert("www-authenticate", "Bearer".parse().unwrap());
-        return response;
+        return Err(Box::new(response));
     };
     if device_id == devices::DEVICE_ID || credential != device_id {
         let (peer, forwarded) = caller(&request);
         tracing::warn!(device = %claimed, credential = %credential, %peer, %forwarded, "device ingest refused: credential is for another device");
-        return error(
+        return Err(Box::new(error(
             StatusCode::FORBIDDEN,
             "forbidden_device",
             "credential may not write this device",
-        );
+        )));
     }
     let json = request
         .headers()
@@ -584,42 +585,112 @@ async fn ingest_sample(state: &AppState, device_id: &str, request: Request<Body>
         .and_then(|value| value.split(';').next())
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
     if !json {
-        return error(
+        return Err(Box::new(error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported_media_type",
             "Content-Type must be application/json",
-        );
+        )));
     }
-    let body = match axum::body::to_bytes(request.into_body(), devices_ingest::MAX_BODY).await {
-        Ok(body) => body,
-        Err(_) => {
-            return error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "body_too_large",
-                "body exceeds 64 KiB",
-            );
-        }
-    };
+    match axum::body::to_bytes(request.into_body(), max_body).await {
+        Ok(body) => Ok((claimed, body)),
+        Err(_) => Err(Box::new(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "body_too_large",
+            format!("body exceeds {} KiB", max_body / 1024),
+        ))),
+    }
+}
+
+/// Per-device rate, shared by both ingest endpoints: 429 with Retry-After.
+fn rate_limited(state: &AppState, device_id: &str, now: i64) -> Option<Response> {
+    let seconds = state.remote.admit(device_id, now).err()?;
+    let mut response = error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        "more than 4 samples per second for this device",
+    );
+    response
+        .headers_mut()
+        .insert("retry-after", seconds.to_string().parse().unwrap());
+    Some(response)
+}
+
+/// One remote sample (docs/devices-ingest.md). Checks run in the contract's order:
+/// method, Sec-Fetch-Site, credential, device binding, content type, body size,
+/// JSON and schema, then rate. Errors use ApiError, adding `error.field` and, for
+/// `unsupported_schema_version`, `accepted_schema_versions`.
+#[utoipa::path(post, path="/v1/devices/{device_id}/samples", params(("device_id"=String, Path)),
+    request_body(content=crate::devices_ingest::DeviceSampleV1, description="Schema version 1 sample; see docs/devices-ingest.md", content_type="application/json"),
+    security(("device_bearer"=[])),
+    responses(
+        (status=200, description="OK", body=IngestResult),
+        (status=400, description="Invalid request", body=ApiError), (status=401, description="Unauthorized", body=ApiError), (status=403, description="Forbidden", body=ApiError),
+        (status=405, description="Method not allowed", body=ApiError), (status=413, description="Request too large", body=ApiError), (status=415, description="Unsupported media type", body=ApiError),
+        (status=429, description="Too many requests", body=ApiError, headers(("Retry-After"=u64, description="Seconds before retrying"))),
+        (status=500, description="Internal error", body=ApiError)
+    ))]
+async fn ingest_sample(state: &AppState, device_id: &str, request: Request<Body>) -> Response {
+    let (claimed, body) =
+        match ingest_body(state, device_id, request, devices_ingest::MAX_BODY).await {
+            Ok(checked) => checked,
+            Err(response) => return *response,
+        };
     let received_at_ms = now_ms();
     let sample = match devices_ingest::parse(&body, device_id, received_at_ms) {
         Ok(sample) => sample,
         Err(rejection) => return ingest_error(rejection),
     };
-    if let Err(seconds) = state.remote.admit(device_id, received_at_ms) {
-        let mut response = error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "more than 4 samples per second for this device",
-        );
-        response
-            .headers_mut()
-            .insert("retry-after", seconds.to_string().parse().unwrap());
+    if let Some(response) = rate_limited(state, device_id, received_at_ms) {
         return response;
     }
     match state.ingest_sample(sample, received_at_ms).await {
         Ok(result) => Json(result).into_response(),
         Err(failure) => {
             tracing::error!(device = %claimed, error = %failure, "device ingest storage failed");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "storage failed; nothing was written",
+            )
+        }
+    }
+}
+
+/// Backlog the agent could not send live (docs/devices-ingest.md, "Batch backfill"):
+/// up to 100 samples, oldest first, each validated on its own. Backfilled samples
+/// write history and recompute their hours' rollups but never update current state,
+/// health, SSE or alerts. Same credential, order of checks and rate as `/samples`.
+#[utoipa::path(post, path="/v1/devices/{device_id}/samples/batch", params(("device_id"=String, Path)),
+    request_body(content=crate::devices_ingest::DeviceSampleBatchV1, description="1 to 100 schema version 1 samples, oldest first", content_type="application/json"),
+    security(("device_bearer"=[])),
+    responses(
+        (status=200, description="OK; one result per sample", body=BatchIngestResult),
+        (status=400, description="Invalid envelope", body=ApiError), (status=401, description="Unauthorized", body=ApiError), (status=403, description="Forbidden", body=ApiError),
+        (status=405, description="Method not allowed", body=ApiError), (status=413, description="Request too large", body=ApiError), (status=415, description="Unsupported media type", body=ApiError),
+        (status=429, description="Too many requests", body=ApiError, headers(("Retry-After"=u64, description="Seconds before retrying"))),
+        (status=500, description="Internal error", body=ApiError)
+    ))]
+async fn ingest_batch(state: &AppState, device_id: &str, request: Request<Body>) -> Response {
+    let (claimed, body) =
+        match ingest_body(state, device_id, request, devices_ingest::MAX_BATCH_BODY).await {
+            Ok(checked) => checked,
+            Err(response) => return *response,
+        };
+    let received_at_ms = now_ms();
+    let samples = match devices_ingest::parse_batch(&body, device_id, received_at_ms) {
+        Ok(samples) => samples,
+        Err(rejection) => return ingest_error(rejection),
+    };
+    if let Some(response) = rate_limited(state, device_id, received_at_ms) {
+        return response;
+    }
+    match state
+        .ingest_backfill(device_id, samples, received_at_ms)
+        .await
+    {
+        Ok(result) => Json(result).into_response(),
+        Err(failure) => {
+            tracing::error!(device = %claimed, error = %failure, "device backfill storage failed");
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
@@ -1033,6 +1104,7 @@ async fn confirm_selection(state: &AppState, family: String) -> Response {
         remote_device_current,
         remote_device_history,
         ingest_sample,
+        ingest_batch,
         ups,
         ups_history,
         ups_events,
@@ -1061,6 +1133,8 @@ async fn confirm_selection(state: &AppState, family: String) -> Response {
         DeviceHistory,
         IngestResult,
         crate::devices_ingest::DeviceSampleV1,
+        BatchIngestResult,
+        crate::devices_ingest::DeviceSampleBatchV1,
         NetworkStatus,
         NetworkSpeedTest,
         Sample,

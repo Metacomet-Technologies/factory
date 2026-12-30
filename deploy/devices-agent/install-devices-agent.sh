@@ -3,6 +3,8 @@
 # Usage: install-devices-agent.sh BINARY [--check-only]
 # The token is read from stdin only, never echoed, and written root:root 0600.
 # Also installs phase 1's read-only SMART helper and timer for this node.
+# systemd creates the sample queue directory, /var/lib/factory-devices-agent
+# (StateDirectory=), owned by factory-devices, on the first start.
 # Never touches factory-api, packages, firewall, Tailscale or reboot policy.
 set -Eeuo pipefail
 umask 0077
@@ -76,7 +78,8 @@ for entry in "${artifacts[@]}"; do
         parent=$(dirname "$parent")
     done
 done
-for path in "$config" "$token_file" "$state"; do
+queue_dir=$root/var/lib/factory-devices-agent
+for path in "$config" "$token_file" "$state" "$queue_dir"; do
     [[ ! -L $path ]] || fail "Refusing symlink destination: $path"
 done
 # Identify the prebuilt binary without running agent-built code as root.
@@ -149,6 +152,11 @@ if $check_only; then
         echo "Token file exists: $(stat -c '%U:%G %a' "$token_file") (contents not read)."
     else
         echo 'Token file is missing; the install must receive the token on stdin.'
+    fi
+    if [[ -d $queue_dir ]]; then
+        echo "Sample queue directory exists: $(stat -c '%U:%G %a' "$queue_dir")."
+    else
+        echo 'Sample queue directory will be created by systemd (StateDirectory=factory-devices-agent).'
     fi
     for group in "${groups[@]}"; do echo "Will grant read-only group: $group"; done
     command -v smartctl >/dev/null && echo 'smartctl is installed.' \

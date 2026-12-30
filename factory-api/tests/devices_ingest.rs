@@ -832,3 +832,262 @@ async fn serve_scoped(state: AppState, scope: factory_db::Scope) -> Api {
         server,
     }
 }
+
+impl Api {
+    async fn batch(&self, token: &str, samples: &[Value]) -> (StatusCode, Value) {
+        let response = self
+            .client
+            .post(format!(
+                "{}/v1/devices/factory-console/samples/batch",
+                self.url
+            ))
+            .header("content-type", "application/json")
+            .bearer_auth(token)
+            .body(serde_json::to_vec(&json!({ "samples": samples })).unwrap())
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+}
+
+fn outcomes(value: &Value) -> Vec<(String, Option<String>)> {
+    value["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let reason = r["reason"]
+                .as_str()
+                .or(r["error"]["code"].as_str())
+                .map(str::to_owned);
+            (r["result"].as_str().unwrap().to_owned(), reason)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn batch_backfill_fills_history_and_never_goes_live() {
+    const HOUR: i64 = 3_600_000;
+    let (dir, tokens) = setup();
+    enroll(&tokens, &[("factory-console", CONSOLE)]);
+    let state = state(dir.path(), &tokens).await;
+    let api = serve(state.clone()).await;
+    let now = now_ms();
+    let pace = || tokio::time::sleep(Duration::from_millis(260));
+
+    // The live sample: current state, health and ingest identity come from it.
+    let (_, value) = api
+        .post(
+            "factory-console",
+            Some(CONSOLE),
+            &sample(COMPLETE, SESSION_B, 10, now - 2_000),
+        )
+        .await;
+    assert_eq!(value["current_updated"], true);
+    let (_, before) = api.get("/v1/devices/factory-console").await;
+
+    // Backlog over two hours, oldest first, with every per-sample outcome.
+    let h0 = (now - 3 * HOUR) / HOUR * HOUR + 600_000;
+    let at = |seq: i64, observed: i64, cpu: f64| {
+        let mut body = sample(COMPLETE, SESSION_A, seq, observed);
+        body["cpu"]["utilization"]["value"] = cpu.into();
+        body
+    };
+    let mut invalid = at(4, h0 + 45_000, 10.0);
+    invalid["cpu"]["utilization"]["value"] = 140.into();
+    let mut unsynced = at(6, h0 + HOUR + 30_000, 10.0);
+    unsynced["maintenance"]["clock"]["synchronized"] = false.into();
+    // Newer than the live sample and with a full disk: still history only.
+    let mut full = at(7, now - 1_000, 90.0);
+    full["filesystems"][0]["used_percent"]["value"] = 99.5.into();
+    let backlog = vec![
+        at(1, h0, 10.0),
+        at(2, h0 + 15_000, 30.0),
+        at(3, h0 + HOUR, 50.0),
+        at(1, h0, 10.0),
+        invalid,
+        at(5, now - 7 * 24 * HOUR, 10.0),
+        unsynced,
+        full,
+    ];
+    let (status, value) = api.batch(CONSOLE, &backlog).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let stored = || ("stored".to_string(), None);
+    let ignored = |reason: &str| ("ignored".to_string(), Some(reason.to_string()));
+    assert_eq!(
+        outcomes(&value),
+        [
+            stored(),
+            stored(),
+            stored(),
+            ignored("duplicate"),
+            ("rejected".into(), Some("invalid_metric".into())),
+            ignored("expired"),
+            ignored("clock_unsynchronized"),
+            stored(),
+        ]
+    );
+    assert_eq!(value["results"][4]["error"]["field"], "cpu.utilization");
+    assert_eq!(value["results"][0]["seq"], 1);
+    assert!(value["results"][0]["clock_skew_ms"].as_i64().unwrap() <= 0);
+
+    // Current state, ingest identity and health are exactly the live sample's.
+    let (_, after) = api.get("/v1/devices/factory-console").await;
+    for path in [
+        "/device/observed_at_ms",
+        "/device/health",
+        "/device/filesystems",
+        "/ingest/seq",
+        "/ingest/session_id",
+        "/ingest/last_received_at_ms",
+        "/warnings",
+    ] {
+        assert_eq!(after.pointer(path), before.pointer(path), "{path}");
+    }
+    assert_eq!(after["ingest"]["session_id"], SESSION_B);
+
+    // A retried batch changes nothing; a late sample recomputes its hour's rollup.
+    pace().await;
+    let mut retry = backlog[..3].to_vec();
+    retry.push(at(8, h0 + 30_000, 50.0));
+    let (_, value) = api.batch(CONSOLE, &retry).await;
+    assert_eq!(
+        outcomes(&value),
+        [
+            ignored("duplicate"),
+            ignored("duplicate"),
+            ignored("duplicate"),
+            stored()
+        ]
+    );
+    let db = rusqlite::Connection::open(dir.path().join("requests.db")).unwrap();
+    let rollup = |hour: i64| -> (i64, f64, f64) {
+        db.query_row(
+            "SELECT sample_count, cpu_avg, cpu_max FROM device_rollup_hourly WHERE device_id='factory-console' AND ts_ms=?1",
+            [hour],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    let hour = h0 / HOUR * HOUR;
+    assert_eq!(rollup(hour), (3, 30.0, 50.0));
+    assert_eq!(rollup(hour + HOUR), (1, 50.0, 50.0));
+    let rows: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM device_samples WHERE device_id='factory-console'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        rows, 6,
+        "live sample, four backfilled in h0/h0+1, the full one"
+    );
+    let (_, history) = api
+        .get("/v1/devices/factory-console/history?range=24h")
+        .await;
+    let counted: i64 = history["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["sample_count"].as_i64().unwrap())
+        .sum();
+    assert_eq!(counted, 6);
+
+    // The next live sample is still accepted and becomes current.
+    pace().await;
+    let (_, value) = api
+        .post(
+            "factory-console",
+            Some(CONSOLE),
+            &sample(COMPLETE, SESSION_B, 11, now_ms() - 100),
+        )
+        .await;
+    assert_eq!(value["current_updated"], true);
+
+    // Envelope faults reject the request; checks and method match /samples.
+    pace().await;
+    let (status, value) = api.batch(CONSOLE, &[]).await;
+    assert_eq!(
+        (status, value["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_field"))
+    );
+    pace().await;
+    let many = vec![at(20, now - 10_000, 1.0); 101];
+    let (status, value) = api.batch(CONSOLE, &many).await;
+    assert_eq!(
+        (status, value["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("too_many_items"))
+    );
+    let (status, _) = api.batch(OTHER, &backlog[..1]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let response = api
+        .client
+        .get(format!(
+            "{}/v1/devices/factory-console/samples/batch",
+            api.url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(response.headers()["allow"], "POST");
+
+    // Storage cost: one statement per sample plus one per touched hour.
+    let scope = factory_db::Scope::default();
+    let mut scoped = state.clone();
+    scoped.query_scope = scope.clone();
+    let parsed: Vec<_> = (0..10)
+        .map(|i| {
+            let body = serde_json::to_vec(&at(100 + i, h0 + 2 * HOUR + i * 15_000, 5.0)).unwrap();
+            devices_ingest::parse(&body, "factory-console", now)
+        })
+        .collect();
+    let result = scoped
+        .ingest_backfill("factory-console", parsed, now)
+        .await
+        .unwrap();
+    assert!(result.results.iter().all(|r| r.result == "stored"));
+    assert!(
+        scope.counts().data <= 10 + 1,
+        "backfill used {} statements",
+        scope.counts().data
+    );
+    api.server.abort();
+}
+
+#[tokio::test]
+async fn clock_skew_is_flagged_on_the_view_without_an_alert() {
+    let (dir, tokens) = setup();
+    enroll(&tokens, &[("factory-console", CONSOLE)]);
+    let api = serve(state(dir.path(), &tokens).await).await;
+    let now = now_ms();
+    let mut ahead = sample(COMPLETE, SESSION_A, 1, now - 1_000);
+    ahead["sent_at_ms"] = (now + 30_000).into();
+    let (_, value) = api.post("factory-console", Some(CONSOLE), &ahead).await;
+    assert_eq!(value["result"], "stored");
+    let (_, view) = api.get("/v1/devices/factory-console").await;
+    assert_eq!(view["ingest"]["clock_skew_flagged"], true);
+    let warning = view["warnings"][0].as_str().unwrap();
+    assert!(
+        warning.starts_with("clock skew: device clock is ")
+            && warning.ends_with(" s ahead of factory-api"),
+        "{warning}"
+    );
+    assert_eq!(view["device"]["health"]["status"], "healthy");
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    let (_, value) = api
+        .post(
+            "factory-console",
+            Some(CONSOLE),
+            &sample(COMPLETE, SESSION_A, 2, now_ms() - 500),
+        )
+        .await;
+    assert_eq!(value["result"], "stored");
+    let (_, view) = api.get("/v1/devices/factory-console").await;
+    assert_eq!(view["ingest"]["clock_skew_flagged"], false);
+    assert_eq!(view["warnings"], json!([]));
+    api.server.abort();
+}

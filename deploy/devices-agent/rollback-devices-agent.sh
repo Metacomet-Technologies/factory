@@ -2,7 +2,8 @@
 # Stop and remove the factory-console devices agent, and restore the SMART
 # helper files recorded in an install snapshot (removed if that install added
 # them). The token file stays unless --remove-token is given. The
-# factory-devices user, its groups and /var/lib/factory-devices stay.
+# factory-devices user, its groups, /var/lib/factory-devices and the sample
+# queue in /var/lib/factory-devices-agent stay.
 # Never touches factory-api.
 # Usage: rollback-devices-agent.sh SNAPSHOT [--remove-token]
 set -Eeuo pipefail
