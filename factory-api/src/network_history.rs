@@ -662,7 +662,12 @@ pub fn record_speed_test(
             None,
             None,
         ),
-        Verdict::Timeout => (NetworkSpeedOutcome::Timeout, None, None, None),
+        Verdict::Timeout(reason) => (
+            NetworkSpeedOutcome::Timeout,
+            Some(reason.as_str()),
+            None,
+            None,
+        ),
     };
     Ok(db
         .prepare_cached(concat!(

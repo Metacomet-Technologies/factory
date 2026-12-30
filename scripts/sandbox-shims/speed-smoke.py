@@ -54,7 +54,8 @@ evidence = {"tests": {}}
 try:
     ok = next_test("ok")
     assert ok["outcome"] == "ok" and ok["error"] is None, ok
-    assert (ok["download_bytes"], ok["upload_bytes"]) == (440 * MB, 290 * MB), ok
+    # Loopback spends the whole 300 MB upload budget, every body answered.
+    assert (ok["download_bytes"], ok["upload_bytes"]) == (440 * MB, 300 * MB), ok
     assert ok["download_bps"] > 1e9 and ok["upload_bps"] > 1e9, ok
     assert ok["colo"] == "SBX", ok
     assert ok["idle_latency_ms"] == WAN_MS, ok
@@ -62,20 +63,27 @@ try:
 
     slow = next_test("slow")
     assert slow["outcome"] == "ok", slow
-    # Each direction stops after its first 10 MB step: 4 x 10 MB of 440 and 290 MB.
-    assert (slow["download_bytes"], slow["upload_bytes"]) == (40 * MB, 40 * MB), slow
-    for rate in (slow["download_bps"], slow["upload_bps"]):
-        assert 40e6 < rate <= 51e6, slow
+    # Download stops after its first 10 MB step: 4 x 10 MB of 440 MB.
+    assert slow["download_bytes"] == 40 * MB, slow
+    assert 40e6 < slow["download_bps"] <= 51e6, slow
+    # Six upload streams paced at 50 Mb/s each carry at most 300 Mb/s, and the
+    # 6 s limit ends the upload well inside its 300 MB budget.
+    assert 100 * MB < slow["upload_bytes"] < 290 * MB, slow
+    assert 240e6 < slow["upload_bps"] <= 300e6, slow
 
     fail = next_test("fail")
     assert fail["outcome"] == "failed", fail
-    assert "500" in fail["error"] and fail["error"].startswith("download of 10000000 bytes"), fail
+    assert fail["error"].startswith("download: http 500: 10000000 byte request: HTTP status server error (500"), fail
+    assert "3 retries" in fail["error"], fail
     assert fail["download_bps"] is None and fail["upload_bps"] is None, fail
     assert (fail["download_bytes"], fail["upload_bytes"]) == (0, 0), fail
 
+    # Four attempts each stall for 5 s, every one on a fresh connection.
     hang = next_test("hang")
-    assert hang["outcome"] == "timeout" and hang["error"] is None, hang
-    assert 60_000 <= hang["ended_ms"] - hang["started_ms"] < 62_000, hang
+    assert hang["outcome"] == "failed", hang
+    assert hang["error"].startswith("download: stall: 10000000 byte request: no progress for 5s"), hang
+    assert "3 retries" in hang["error"], hang
+    assert 20_000 <= hang["ended_ms"] - hang["started_ms"] < 30_000, hang
     assert hang["download_bps"] is None and hang["upload_bps"] is None, hang
     assert (hang["download_bytes"], hang["upload_bytes"]) == (0, 0), hang
 

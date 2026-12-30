@@ -232,11 +232,12 @@ lives in this worktree's `.sandbox/`, is created on first startup, survives
   API's `--network-speed-url`. `GET /__down?bytes=N` streams N zero bytes and
   `POST /__up` reads the body, both with `cf-meta-colo: SBX`.
   `.sandbox/network-speed` picks the mode for each request. `ok` (default) runs
-  at loopback speed, `slow` paces bodies at 50 Mb/s so each direction stops
-  after its 10 MB step, `fail` answers HTTP 500, and `hang` accepts and never
-  answers, so the 60 s cap fires. Tests run 120 s after factory-api starts and
-  every 120 s after that, the minimum interval. A `hang` test ends at the cap
-  long before the next one starts.
+  at loopback speed, `slow` paces each body at 50 Mb/s so the download stops
+  after its 10 MB step and the six upload streams carry at most 300 Mb/s, `fail`
+  answers HTTP 500, and `hang` accepts and never answers, so every download
+  attempt stalls. Tests run 120 s after factory-api starts and every 120 s after
+  that, the minimum interval. A `hang` test fails long before the next one
+  starts.
 
 ```sh
 printf '%s\n' loss > .sandbox/network-ping
@@ -268,11 +269,12 @@ fixtures. It takes about fifteen minutes and prints its evidence as JSON. The
 shim's RTTs are fixtures; only loopback DNS and TCP timings are measured.
 
 `speed-smoke.py` sets each speed mode in turn and waits for a test that started
-after the change. `ok` must move the full 440 MB and 290 MB with colo `SBX` and
-the shim's wan RTT as idle and loaded latency. `slow` must stop at 40 MB each
-way and still be `ok`. `fail` must be `failed` with an HTTP 500 error, and
-`hang` a `timeout` of about 60 s. Rates are null for both, and neither moves a
-byte. Each stored row must match its `network.speedtest` frame on `/v1/stream`,
+after the change. `ok` must move the full 440 MB and the 300 MB upload budget
+with colo `SBX` and the shim's wan RTT as idle and loaded latency. `slow` must
+stop the download at 40 MB, end the upload on its 6 s limit under 300 Mb/s, and
+still be `ok`. `fail` must be `failed` with an HTTP 500 reason after 3 retries,
+and `hang` `failed` with a stall reason after 3 retries, in 20 to 30 s. Rates
+are null for both, and neither moves a byte. Each stored row must match its `network.speedtest` frame on `/v1/stream`,
 `latest_speed_test` in `GET /v1/network` and `GET /v1/network/speed-tests`. It
 restores `ok`, takes up to ten minutes and prints the rows as JSON. Rates and
 loaded latency are loopback measurements, not link speeds.

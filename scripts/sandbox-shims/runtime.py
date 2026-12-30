@@ -321,7 +321,7 @@ def inside():
                               "--disable-pricing-collector",
                               "--network-route-table", route, "--network-dns-name", "probe.sandbox.test",
                               "--network-tailnet-target", "127.0.0.1:2222",
-                              # The minimum interval: a hang test ends at the 60 s cap well
+                              # The minimum interval: a hang test fails on stalls well
                               # before the next starts, and a full-speed loopback test costs
                               # well under a second of CPU every two minutes.
                               "--network-speed-url", "http://127.0.0.1:8099",

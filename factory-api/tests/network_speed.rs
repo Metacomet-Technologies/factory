@@ -3,7 +3,7 @@ use factory_api::{
     AppState, alerts, data, fleet,
     network::DEVICE_ID,
     network_history::*,
-    network_speed::{Direction, Plan, SpeedConfig, SpeedTest, Step, Verdict},
+    network_speed::{Plan, SpeedConfig, SpeedTest, Step, Upload, Verdict},
     now_ms, router,
     ups_history::DAY_MS,
 };
@@ -64,20 +64,30 @@ fn every_verdict_round_trips_as_the_stored_row() -> Result<()> {
         DEVICE_ID,
         &test(
             2_000,
-            Verdict::Failed("download of 10000000 bytes: HTTP 500".into()),
+            Verdict::Failed("download: http 500: 10000000 byte request: HTTP 500".into()),
         ),
     )?;
     assert_eq!(failed.outcome, NetworkSpeedOutcome::Failed);
     assert_eq!(
         failed.error.as_deref(),
-        Some("download of 10000000 bytes: HTTP 500")
+        Some("download: http 500: 10000000 byte request: HTTP 500")
     );
     assert_eq!((failed.download_bps, failed.upload_bps), (None, None));
     assert_eq!(failed.download_bytes, 440_000_000);
-    let timeout = record_speed_test(&mut db, DEVICE_ID, &test(3_000, Verdict::Timeout))?;
+    // A timeout keeps its reason in the same column.
+    let reason = "upload: timeout: no result within 60s (download 440000000 bytes in 11 requests, 0 retries; upload 120000000 bytes in 14 requests, 1 retries; last error: stall: no progress for 5s)";
+    let timeout = record_speed_test(
+        &mut db,
+        DEVICE_ID,
+        &test(3_000, Verdict::Timeout(reason.into())),
+    )?;
     assert_eq!(
-        (timeout.outcome, timeout.error.clone(), timeout.download_bps),
-        (NetworkSpeedOutcome::Timeout, None, None)
+        (
+            timeout.outcome,
+            timeout.error.as_deref(),
+            timeout.download_bps
+        ),
+        (NetworkSpeedOutcome::Timeout, Some(reason), None)
     );
     assert_eq!(latest_speed_test(&db, DEVICE_ID)?, Some(timeout.clone()));
     assert_eq!(
@@ -243,7 +253,10 @@ fn alert_input_skips_unfinished_tests_between_ok_ones() -> Result<()> {
     };
     for t in [
         slow(1_000),
-        test(2_000, Verdict::Timeout),
+        test(
+            2_000,
+            Verdict::Timeout("download: timeout: no result within 60s".into()),
+        ),
         slow(3_000),
         test(4_000, Verdict::Failed("HTTP 500".into())),
         slow(5_000),
@@ -432,18 +445,10 @@ async fn speed_server() -> Result<String> {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Ok(url)
 }
-static STEPS: [Step; 2] = [
-    Step {
-        direction: Direction::Download,
-        bytes: 3000,
-        count: 2,
-    },
-    Step {
-        direction: Direction::Upload,
-        bytes: 2000,
-        count: 1,
-    },
-];
+static STEPS: [Step; 1] = [Step {
+    bytes: 3000,
+    count: 2,
+}];
 fn config(base: String) -> SpeedConfig {
     SpeedConfig {
         base,
@@ -452,6 +457,19 @@ fn config(base: String) -> SpeedConfig {
         plan: Plan {
             steps: &STEPS,
             slow_request: Duration::from_secs(1),
+            // Two streams send one 1000 byte body each.
+            upload: Upload {
+                streams: 2,
+                min_chunk: 1000,
+                max_chunk: 1000,
+                request_time: Duration::from_millis(50),
+                warmup: Duration::ZERO,
+                duration: Duration::from_secs(5),
+                budget: 2000,
+                retry_budget: 0,
+            },
+            stall: Duration::from_secs(5),
+            retries: 1,
             cap: Duration::from_secs(20),
             // One ping per burst: the loopback latency is still measured, without 1.8 s bursts.
             latency_probes: 1,
@@ -505,7 +523,7 @@ async fn collector_stores_then_streams_and_respects_the_clock() -> Result<()> {
         failed["error"]
             .as_str()
             .unwrap()
-            .starts_with("download of 3000 bytes: "),
+            .starts_with("download: http 500: 3000 byte request: HTTP status server error (500 "),
         "{failed}"
     );
     assert!(failed["download_bps"].is_null() && failed["upload_bps"].is_null());
