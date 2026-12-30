@@ -1251,7 +1251,16 @@ async fn auth_failure_keeps_sampling_then_sends_current_and_backfills_oldest_fir
     let recovered = live[2];
     assert!(recovered > 2, "a newer current sample: {live:?}");
     let first_batch = sent.iter().position(|s| s.0).unwrap();
-    assert_eq!(sent[first_batch - 1], (false, sent[0].1.clone(), recovered));
+    let recovery = sent.iter().position(|s| !s.0 && s.2 == recovered).unwrap();
+    assert!(recovery < first_batch, "live before backlog: {sent:?}");
+    // A sample taken while the recovered one was in flight is current too, so it may
+    // also go live before the backlog; nothing older may.
+    let current = &sent[recovery..first_batch];
+    assert!(
+        current.iter().all(|s| !s.0 && s.1 == sent[0].1)
+            && current.windows(2).all(|w| w[0].2 < w[1].2),
+        "only newer live samples before the backlog: {sent:?}"
+    );
     let backfilled: Vec<_> = sent.iter().filter(|s| s.0).map(|s| s.2).collect();
     assert_eq!(backfilled[0], 1, "oldest first: {sent:?}");
     assert!(backfilled.windows(2).all(|w| w[0] < w[1]), "{backfilled:?}");
