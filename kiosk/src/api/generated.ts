@@ -16,6 +16,48 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/ci": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Runners, runner groups, the job queue, recent runs, routing, billing or computed
+     *     job minutes, and factory-gpu's runner units and job containers, from the latest
+     *     snapshot of the root CI collector. Each section carries its availability and, when
+     *     GitHub refuses it, the GitHub App permission it needs.
+     */
+    get: operations["ci"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/ci/history": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Queue and runner counts per collector snapshot, and the windows of jobs that ran on
+     *     factory hosts, for overlaying on their resource charts.
+     */
+    get: operations["ci_history"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/devices": {
     parameters: {
       query?: never;
@@ -543,6 +585,813 @@ export interface components {
       /** Format: double */
       percent?: number | null;
       source?: string | null;
+    };
+    CiAuth: {
+      /** @default unknown */
+      availability: components["schemas"]["CiAvailability"];
+      /** @default null */
+      detail: string | null;
+      /**
+       * @description The installation token's permissions, as GitHub granted them this poll.
+       * @default {}
+       */
+      permissions: {
+        [key: string]: string;
+      };
+      /**
+       * @description `all` or `selected`.
+       * @default null
+       */
+      repository_selection: string | null;
+    };
+    /**
+     * @description Whether a part of the CI snapshot could be read, and why not.
+     * @enum {string}
+     */
+    CiAvailability:
+      | "available"
+      | "partial"
+      | "blocked"
+      | "error"
+      | "rate_limited"
+      | "deferred"
+      | "not_configured"
+      | "unsupported"
+      | "not_published"
+      | "permission_denied"
+      | "stale"
+      | "unknown";
+    /** @description GitHub's billing usage report for Actions this month. */
+    CiBilling: components["schemas"]["CiSection"] & {
+      /** @default [] */
+      items: components["schemas"]["CiBillingItem"][];
+      /**
+       * @description `YYYY-MM`.
+       * @default null
+       */
+      period: string | null;
+    };
+    CiBillingItem: {
+      /**
+       * Format: double
+       * @description Included minutes and other discounts.
+       * @default 0
+       */
+      discount_usd: number;
+      /**
+       * Format: double
+       * @default 0
+       */
+      gross_usd: number;
+      /**
+       * Format: double
+       * @default 0
+       */
+      net_usd: number;
+      /**
+       * Format: double
+       * @default 0
+       */
+      quantity: number;
+      /** @default  */
+      sku: string;
+      /** @default null */
+      unit: string | null;
+    };
+    CiCurrentJob: {
+      /** @default null */
+      job: string | null;
+      /** @default null */
+      repo: string | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      run_id: number | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      started_ms: number | null;
+      /** @default null */
+      url: string | null;
+      /** @default null */
+      workflow: string | null;
+    };
+    /** @description `GET /v1/ci/history`. */
+    CiHistory: {
+      job_windows: components["schemas"]["CiJobWindow"][];
+      range: string;
+      /** @description Queue and runner counts, at most 360 points (bucket maximums past 6 h). */
+      samples: components["schemas"]["CiSample"][];
+      /** Format: int64 */
+      since_ms: number;
+    };
+    CiInstallation: {
+      /** @default unknown */
+      availability: components["schemas"]["CiAvailability"];
+      /** @default null */
+      detail: string | null;
+      /**
+       * @description Repositories the installation can read.
+       * @default []
+       */
+      repos: string[];
+      /** @default null */
+      repository_selection: string | null;
+    };
+    /** @description A job that ran on a factory host, for overlaying on its resource charts. */
+    CiJobWindow: {
+      /**
+       * Format: int64
+       * @description Null while it runs.
+       */
+      completed_ms?: number | null;
+      conclusion?: string | null;
+      /** Format: int64 */
+      id: number;
+      /** @description `factory-linux`, `factory-mac` or `black-mac`. */
+      local_runner: string;
+      name?: string | null;
+      repo: string;
+      runner_name?: string | null;
+      /** Format: int64 */
+      started_ms: number;
+      workflow?: string | null;
+    };
+    CiLocal: {
+      /** @default null */
+      mac_runner: components["schemas"]["GithubRunner"] | null;
+      /**
+       * @default {
+       *       "availability": "unknown",
+       *       "containers_total": null,
+       *       "detail": null,
+       *       "df": null,
+       *       "df_observed_at_ms": null,
+       *       "job_containers": null,
+       *       "observed_at_ms": null,
+       *       "running": null
+       *     }
+       */
+      podman: components["schemas"]["CiPodman"];
+      /** @default [] */
+      units: components["schemas"]["CiUnit"][];
+    };
+    /** @description Self-hosted, GitHub-hosted and Blacksmith job time, from job start to completion. */
+    CiMinutes: {
+      /** Format: int64 */
+      blacksmith_ms: number;
+      /** Format: int64 */
+      github_hosted_ms: number;
+      /** Format: int64 */
+      jobs: number;
+      /** Format: int64 */
+      self_hosted_ms: number;
+      /** Format: int64 */
+      unknown_ms: number;
+    };
+    /** @description Rootless podman of the gha-runner user (the factory-linux job containers). */
+    CiPodman: {
+      /** @default unknown */
+      availability: components["schemas"]["CiAvailability"];
+      /**
+       * Format: int64
+       * @description `podman ps -a`.
+       * @default null
+       */
+      containers_total: number | null;
+      /** @default null */
+      detail: string | null;
+      /**
+       * @description `podman system df` by type (`images`, `containers`, `volumes`), every 5 min.
+       * @default null
+       */
+      df: {
+        [key: string]: components["schemas"]["CiPodmanDisk"];
+      } | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      df_observed_at_ms: number | null;
+      /**
+       * Format: int64
+       * @description Containers labelled `factory-linux-runner=job`.
+       * @default null
+       */
+      job_containers: number | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      observed_at_ms: number | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      running: number | null;
+    };
+    CiPodmanDisk: {
+      /**
+       * Format: int64
+       * @default null
+       */
+      active: number | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      bytes: number | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      reclaimable_bytes: number | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      total: number | null;
+    };
+    CiQueue: components["schemas"]["CiSection"] & {
+      /** @default [] */
+      items: components["schemas"]["CiQueuedJob"][];
+    };
+    /** @description A queued or running job and who could take it. */
+    CiQueuedJob: {
+      /** @default [] */
+      candidate_groups: string[];
+      /**
+       * @description Self-hosted runners whose labels and group access match.
+       * @default []
+       */
+      candidates: string[];
+      /**
+       * Format: int64
+       * @default null
+       */
+      created_ms: number | null;
+      /**
+       * Format: int64
+       * @default 0
+       */
+      id: number;
+      /** @default [] */
+      idle_candidates: string[];
+      /**
+       * @description The requested `runs-on` labels.
+       * @default []
+       */
+      labels: string[];
+      /** @default null */
+      name: string | null;
+      /**
+       * @description Queued over 15 min with no matching self-hosted runner online.
+       * @default false
+       */
+      no_runner: boolean;
+      /** @default  */
+      repo: string;
+      /**
+       * Format: int64
+       * @default 0
+       */
+      run_id: number;
+      /** @default null */
+      runner_group: string | null;
+      /**
+       * @description `self_hosted`, `github_hosted`, `blacksmith` or `unknown`.
+       * @default
+       */
+      runner_kind: string;
+      /** @default null */
+      runner_name: string | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      started_ms: number | null;
+      /**
+       * @description `queued`, `in_progress`, `waiting`, `pending` or `requested`.
+       * @default
+       */
+      status: string;
+      /**
+       * @description Queued over 15 min while a matching self-hosted runner is online and idle.
+       * @default false
+       */
+      stuck: boolean;
+      /** @default null */
+      url: string | null;
+      /**
+       * Format: int64
+       * @description Queued: time waited so far, as of `observed_at_ms`. Running: time it waited.
+       * @default 0
+       */
+      wait_ms: number;
+      /** @default null */
+      workflow: string | null;
+    };
+    CiRate: {
+      /** @default null */
+      backoff_reason: string | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      backoff_until_ms: number | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      budget_per_hour: number | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      limit: number | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      not_modified_this_poll: number | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      remaining: number | null;
+      /**
+       * Format: int64
+       * @description Requests GitHub counted in the collector's last hour (304s are free).
+       * @default null
+       */
+      requests_last_hour: number | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      requests_this_poll: number | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      reset_ms: number | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      used: number | null;
+    };
+    CiRepo: {
+      /**
+       * @default {
+       *       "allowed_actions": null,
+       *       "availability": "unknown",
+       *       "detail": null,
+       *       "enabled": null,
+       *       "missing_permission": null,
+       *       "sha_pinning_required": null
+       *     }
+       */
+      actions_permissions: components["schemas"]["CiRepoPermissions"];
+      /**
+       * @description Runner groups whose repository access includes it.
+       * @default []
+       */
+      groups: string[];
+      /**
+       * @description The factory-runners app is installed on it.
+       * @default false
+       */
+      installed: boolean;
+      /** @default  */
+      name: string;
+      /** @default false */
+      private: boolean;
+      /**
+       * @default {
+       *       "linux": {
+       *         "detail": null,
+       *         "latest": null,
+       *         "mismatch": false,
+       *         "observed": [],
+       *         "target": null,
+       *         "variable": null,
+       *         "variable_target": null
+       *       },
+       *       "mac": {
+       *         "detail": null,
+       *         "latest": null,
+       *         "mismatch": false,
+       *         "observed": [],
+       *         "target": null,
+       *         "variable": null,
+       *         "variable_target": null
+       *       }
+       *     }
+       */
+      routing: components["schemas"]["CiRouting"];
+      /**
+       * @description Repository-level self-hosted runners (listed in `runners`).
+       * @default {
+       *       "availability": "unknown",
+       *       "detail": null,
+       *       "missing_permission": null
+       *     }
+       */
+      runners: components["schemas"]["CiSection"];
+      /**
+       * @default {
+       *       "availability": "unknown",
+       *       "detail": null,
+       *       "missing_permission": null
+       *     }
+       */
+      runs: components["schemas"]["CiSection"];
+      /**
+       * @default {
+       *       "avg_duration_ms": null,
+       *       "runs": 0,
+       *       "success_rate": null
+       *     }
+       */
+      stats: components["schemas"]["CiRepoStats"];
+      /**
+       * @default {
+       *       "availability": "unknown",
+       *       "detail": null,
+       *       "linux_runner": null,
+       *       "mac_runner": null,
+       *       "missing_permission": null
+       *     }
+       */
+      variables: components["schemas"]["CiVariables"];
+    };
+    CiRepoMinutes: components["schemas"]["CiMinutes"] & {
+      repo: string;
+    };
+    CiRepoPermissions: components["schemas"]["CiSection"] & {
+      /**
+       * @description `all`, `local_only` or `selected`.
+       * @default null
+       */
+      allowed_actions: string | null;
+      /** @default null */
+      enabled: boolean | null;
+      /** @default null */
+      sha_pinning_required: boolean | null;
+    };
+    CiRepoStats: {
+      /**
+       * Format: int64
+       * @default null
+       */
+      avg_duration_ms: number | null;
+      /**
+       * Format: int64
+       * @description Runs shown (at most 10).
+       * @default 0
+       */
+      runs: number;
+      /**
+       * Format: double
+       * @description Successes over decided (success, failure, timed out, startup failure) completed runs.
+       * @default null
+       */
+      success_rate: number | null;
+    };
+    /** @description Where one family of jobs (Linux or Mac) goes. */
+    CiRoute: {
+      /** @default null */
+      detail: string | null;
+      /** @default null */
+      latest: string | null;
+      /**
+       * @description The variable names one target but recent jobs ran on another.
+       * @default false
+       */
+      mismatch: boolean;
+      /**
+       * @description Targets recent completed jobs ran on.
+       * @default []
+       */
+      observed: string[];
+      /**
+       * @description The variable's target, else the latest observed one.
+       * @default null
+       */
+      target: string | null;
+      /**
+       * @description The LINUX_RUNNER or MAC_RUNNER repository variable, verbatim.
+       * @default null
+       */
+      variable: string | null;
+      /**
+       * @description `factory-linux`, `factory-mac`, `black-mac`, `github_hosted` or `other`.
+       * @default null
+       */
+      variable_target: string | null;
+    };
+    CiRouting: {
+      /**
+       * @default {
+       *       "detail": null,
+       *       "latest": null,
+       *       "mismatch": false,
+       *       "observed": [],
+       *       "target": null,
+       *       "variable": null,
+       *       "variable_target": null
+       *     }
+       */
+      linux: components["schemas"]["CiRoute"];
+      /**
+       * @default {
+       *       "detail": null,
+       *       "latest": null,
+       *       "mismatch": false,
+       *       "observed": [],
+       *       "target": null,
+       *       "variable": null,
+       *       "variable_target": null
+       *     }
+       */
+      mac: components["schemas"]["CiRoute"];
+    };
+    CiRun: {
+      /**
+       * Format: int64
+       * @default null
+       */
+      attempt: number | null;
+      /** @default null */
+      branch: string | null;
+      /** @default null */
+      conclusion: string | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      created_ms: number | null;
+      /**
+       * Format: int64
+       * @description Completed runs: from run start to the last update.
+       * @default null
+       */
+      duration_ms: number | null;
+      /** @default null */
+      event: string | null;
+      /**
+       * Format: int64
+       * @default 0
+       */
+      id: number;
+      /** @default null */
+      jobs_detail: string | null;
+      /** @default null */
+      path: string | null;
+      /** @default  */
+      repo: string;
+      /**
+       * @description `self_hosted`, `github_hosted`, `blacksmith`, `mixed`, or null before jobs are known.
+       * @default null
+       */
+      runner_kind: string | null;
+      /** @default null */
+      sha: string | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      started_ms: number | null;
+      /** @default null */
+      status: string | null;
+      /** @default null */
+      title: string | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      updated_ms: number | null;
+      /** @default null */
+      url: string | null;
+      /** @default null */
+      workflow: string | null;
+    };
+    /** @description A self-hosted runner: organization-wide, or a repository's own. */
+    CiRunner: {
+      /** @default false */
+      busy: boolean;
+      /** @default null */
+      current_job: components["schemas"]["CiCurrentJob"] | null;
+      /** @default false */
+      ephemeral: boolean;
+      /** @default null */
+      group: string | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      group_id: number | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      id: number | null;
+      /** @default [] */
+      labels: string[];
+      /**
+       * @description The factory host it belongs to: `factory-linux` (also every ephemeral
+       *     `factory-linux-<timestamp>-<hex>`), `factory-mac` or `black-mac`.
+       * @default null
+       */
+      local_runner: string | null;
+      /** @default  */
+      name: string;
+      /** @default null */
+      os: string | null;
+      /**
+       * @description For a repository runner, its repository.
+       * @default null
+       */
+      repo: string | null;
+      /**
+       * @description `org` or `repo`.
+       * @default null
+       */
+      scope: string | null;
+      /**
+       * @description `online` or `offline`.
+       * @default null
+       */
+      status: string | null;
+      /** @default null */
+      version: string | null;
+    };
+    CiRunnerGroup: {
+      /** @default false */
+      allows_public_repositories: boolean;
+      /** @default false */
+      default: boolean;
+      /**
+       * Format: int64
+       * @default null
+       */
+      id: number | null;
+      /** @default null */
+      name: string | null;
+      /**
+       * @description The repositories of a `selected` group; null when it is `all` or unreadable.
+       * @default null
+       */
+      repos: string[] | null;
+      /** @default null */
+      repos_detail: string | null;
+      /** @default false */
+      restricted_to_workflows: boolean;
+      /** @default [] */
+      runner_names: string[];
+      /** @default [] */
+      selected_workflows: string[];
+      /**
+       * @description `all`, `selected` or `private`.
+       * @default null
+       */
+      visibility: string | null;
+    };
+    CiRunnerGroups: components["schemas"]["CiSection"] & {
+      /** @default [] */
+      items: components["schemas"]["CiRunnerGroup"][];
+    };
+    CiRunners: components["schemas"]["CiSection"] & {
+      /** @default [] */
+      items: components["schemas"]["CiRunner"][];
+    };
+    /** @description One snapshot's queue counts. */
+    CiSample: {
+      /** Format: int64 */
+      in_progress: number;
+      /** Format: int64 */
+      no_runner: number;
+      /** Format: int64 */
+      queued: number;
+      /** Format: int64 */
+      runners_busy: number;
+      /** Format: int64 */
+      runners_online: number;
+      /** Format: int64 */
+      stuck: number;
+      /** Format: int64 */
+      ts_ms: number;
+    };
+    /** @description A section's availability and, when GitHub refuses it, the permission it needs. */
+    CiSection: {
+      /** @default unknown */
+      availability: components["schemas"]["CiAvailability"];
+      /**
+       * @description GitHub's answer, verbatim (status, message and accepted permissions).
+       * @default null
+       */
+      detail: string | null;
+      /**
+       * @description The GitHub App permission or installation access that would unblock it.
+       * @default null
+       */
+      missing_permission: string | null;
+    };
+    /** @description One factory-gpu runner unit: systemd from the collector, status from host monitoring. */
+    CiUnit: {
+      /** @default null */
+      active_state: string | null;
+      /** @default unknown */
+      availability: components["schemas"]["CiAvailability"];
+      /** @default null */
+      detail: string | null;
+      /**
+       * Format: int64
+       * @description systemd's NRestarts since the unit was last started by hand.
+       * @default null
+       */
+      n_restarts: number | null;
+      /**
+       * Format: int64
+       * @description Automatic restarts in the last 15 min (host monitoring).
+       * @default null
+       */
+      restarts_15m: number | null;
+      /**
+       * Format: int64
+       * @description When the unit last became active.
+       * @default null
+       */
+      since_ms: number | null;
+      /** @default null */
+      status: components["schemas"]["RunnerStatus"] | null;
+      /** @default null */
+      sub_state: string | null;
+      /** @default  */
+      unit: string;
+    };
+    /** @description Job minutes computed from the jobs factory-api has recorded, not GitHub billing. */
+    CiUsage: {
+      /**
+       * Format: int64
+       * @description The earliest job start recorded: totals cover only jobs seen since then, and
+       *     only repositories the app can read.
+       */
+      history_since_ms?: number | null;
+      last_30d: components["schemas"]["CiUsageWindow"];
+      /** @description The current calendar month (UTC). */
+      month: components["schemas"]["CiUsageWindow"];
+    };
+    CiUsageWindow: {
+      /** Format: int64 */
+      end_ms: number;
+      repos: components["schemas"]["CiRepoMinutes"][];
+      /** Format: int64 */
+      start_ms: number;
+      total: components["schemas"]["CiMinutes"];
+    };
+    CiVariables: components["schemas"]["CiSection"] & {
+      /** @default null */
+      linux_runner: string | null;
+      /** @default null */
+      mac_runner: string | null;
+    };
+    /** @description `GET /v1/ci`: every CI section in one read. */
+    CiView: {
+      auth: components["schemas"]["CiAuth"];
+      /** @description The snapshot itself: available, not_published, stale, permission_denied or error. */
+      availability: components["schemas"]["CiAvailability"];
+      billing: components["schemas"]["CiBilling"];
+      detail?: string | null;
+      /** @description Collector errors this poll, verbatim. */
+      errors: string[];
+      /**
+       * Format: int64
+       * @description When GitHub was last read (older than `observed_at_ms` while backing off).
+       */
+      github_observed_at_ms?: number | null;
+      groups: components["schemas"]["CiRunnerGroups"];
+      installation: components["schemas"]["CiInstallation"];
+      /** Format: int64 */
+      interval_ms: number;
+      local: components["schemas"]["CiLocal"];
+      /**
+       * Format: int64
+       * @description When the collector last ran.
+       */
+      observed_at_ms?: number | null;
+      org?: string | null;
+      queue: components["schemas"]["CiQueue"];
+      rate: components["schemas"]["CiRate"];
+      repos: components["schemas"]["CiRepo"][];
+      runners: components["schemas"]["CiRunners"];
+      /** @description The last 10 runs per repository, newest first. */
+      runs: components["schemas"]["CiRun"][];
+      usage?: components["schemas"]["CiUsage"] | null;
+      usage_detail?: string | null;
     };
     ClearedAlert: {
       /** Format: int64 */
@@ -2544,6 +3393,67 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["Alerts"];
+        };
+      };
+    };
+  };
+  ci: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description OK */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CiView"];
+        };
+      };
+    };
+  };
+  ci_history: {
+    parameters: {
+      query?: {
+        /** @description 1h, 24h (default), 7d */
+        range?: string;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description OK */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CiHistory"];
+        };
+      };
+      /** @description Invalid request */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Internal error */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
         };
       };
     };

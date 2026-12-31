@@ -227,6 +227,8 @@ async fn dispatch(State(mut state): State<AppState>, request: Request<Body>) -> 
             | "/v1/network/history"
             | "/v1/network/speed-tests"
             | "/v1/network/events"
+            | "/v1/ci"
+            | "/v1/ci/history"
             | "/v1/pricing"
             | "/v1/pricing/refresh"
             | "/v1/alerts"
@@ -278,6 +280,8 @@ async fn dispatch(State(mut state): State<AppState>, request: Request<Body>) -> 
         "/v1/network/history" => network_history(&state, request).await,
         "/v1/network/speed-tests" => network_speed_tests(&state, request).await,
         "/v1/network/events" => network_events(&state, request).await,
+        "/v1/ci" => ci(&state).await.into_response(),
+        "/v1/ci/history" => ci_history(&state, request).await,
         "/openapi.json" => Json(ApiDoc::openapi()).into_response(),
         "/v1/stream" => stream(&state).into_response(),
         "/v1/gpu" => match range(&request, true) {
@@ -1147,6 +1151,46 @@ async fn confirm_selection(state: &AppState, family: String) -> Response {
         result => response(result),
     }
 }
+/// Runners, runner groups, the job queue, recent runs, routing, billing or computed
+/// job minutes, and factory-gpu's runner units and job containers, from the latest
+/// snapshot of the root CI collector. Each section carries its availability and, when
+/// GitHub refuses it, the GitHub App permission it needs.
+#[utoipa::path(get, path="/v1/ci", responses((status=200, description="OK", body=crate::ci::CiView)))]
+async fn ci(state: &AppState) -> Json<crate::ci::CiView> {
+    Json(state.ci_view().await)
+}
+/// Queue and runner counts per collector snapshot, and the windows of jobs that ran on
+/// factory hosts, for overlaying on their resource charts.
+#[utoipa::path(get, path="/v1/ci/history", params(("range"=Option<String>, Query, description="1h, 24h (default), 7d")), responses((status=200, description="OK", body=crate::ci::CiHistory),(status=400, description="Invalid request", body=ApiError),(status=500, description="Internal error", body=ApiError)))]
+async fn ci_history(state: &AppState, request: Request<Body>) -> Response {
+    let Ok(Query(query)) = Query::<RangeQuery>::try_from_uri(request.uri()) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_range", "malformed query");
+    };
+    let range = query.range.unwrap_or_else(|| "24h".into());
+    let hours = match range.as_str() {
+        "1h" => 1,
+        "24h" => 24,
+        "7d" => 168,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "invalid_range",
+                "range must be 1h, 24h, or 7d",
+            );
+        }
+    };
+    let now = now_ms();
+    let since = now - hours * 3_600_000;
+    response(
+        state
+            .db
+            .ci
+            .read(&state.query_scope, move |db| {
+                crate::ci::history(db, &range, since, now)
+            })
+            .await,
+    )
+}
 #[derive(OpenApi)]
 #[openapi(
     paths(
@@ -1173,6 +1217,8 @@ async fn confirm_selection(state: &AppState, family: String) -> Response {
         network_history,
         network_speed_tests,
         network_events,
+        ci,
+        ci_history,
         pricing,
         refresh,
         confirm_selection
@@ -1307,6 +1353,122 @@ mod tests {
             get("/v1/devices/factory-gpu").await["kvm"],
             serde_json::Value::Null
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ci_serves_the_snapshot_and_keeps_history_across_restarts() {
+        let directory = tempfile::tempdir().unwrap();
+        pricing::migrate(directory.path().join("pricing.db")).unwrap();
+        let open = || async {
+            let mut state = AppState::new(
+                "http://127.0.0.1:1".into(),
+                directory.path().join("requests.db"),
+                directory.path().join("pricing.db"),
+                crate::fleet::Config { nodes: vec![] },
+            )
+            .await
+            .unwrap();
+            state.devices_root = directory.path().into();
+            state
+                .db
+                .clock_synchronized
+                .store(true, std::sync::atomic::Ordering::Release);
+            state
+        };
+        let serve = |state: AppState| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server =
+                tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+            (url, server)
+        };
+        let state = open().await;
+        let (url, server) = serve(state.clone()).await;
+        let body = reqwest::get(format!("{url}/v1/ci"))
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(body["availability"], "not_published");
+        let now = now_ms();
+        let started = now - 10 * 60_000;
+        let snapshot = serde_json::json!({
+            "schema": 1, "org": "Metacomet-Technologies", "observed_at_ms": now,
+            "github_observed_at_ms": now,
+            "auth": {"availability": "available", "permissions": {"organization_self_hosted_runners": "write"},
+                     "repository_selection": "selected"},
+            "runners": {"availability": "available", "items": [{"name": "factory-linux-20261231170000-ab12cd",
+                "status": "online", "busy": true, "labels": ["self-hosted"], "local_runner": "factory-linux",
+                "current_job": {"repo": "factory", "workflow": "CI", "job": "check", "run_id": 5}}]},
+            "groups": {"availability": "available", "items": [{"name": "factory", "visibility": "selected",
+                "repos": ["factory"], "restricted_to_workflows": true, "selected_workflows": ["x"]}]},
+            "queue": {"availability": "partial", "missing_permission": "Repository permissions → Actions: Read",
+                      "items": []},
+            "repos": [{"name": "wingman", "private": true,
+                       "runs": {"availability": "blocked", "missing_permission": "Repository permissions → Actions: Read"}}],
+            "billing": {"availability": "blocked", "missing_permission": "Organization permissions → Administration: Read"},
+            "jobs": [{"id": 50, "run_id": 5, "repo": "factory", "workflow": "CI", "name": "check",
+                      "status": "completed", "conclusion": "success", "labels": ["self-hosted"],
+                      "runner_name": "factory-linux-20261231170000-ab12cd", "runner_kind": "self_hosted",
+                      "local_runner": "factory-linux", "created_ms": started, "started_ms": started,
+                      "completed_ms": started + 240_000}],
+            "local": {"units": [{"unit": "factory-linux-runner.service", "availability": "available",
+                                 "active_state": "active", "n_restarts": 4}],
+                      "podman": {"availability": "available", "job_containers": 1}},
+            "a_future_field": {"ignored": true}
+        });
+        let path = directory.path().join(crate::ci::SNAPSHOT);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, snapshot.to_string()).unwrap();
+        state.collect_ci().await;
+        let body = reqwest::get(format!("{url}/v1/ci"))
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(body["availability"], "available");
+        assert_eq!(body["runners"]["items"][0]["current_job"]["job"], "check");
+        assert_eq!(body["groups"]["items"][0]["restricted_to_workflows"], true);
+        assert_eq!(body["repos"][0]["runs"]["availability"], "blocked");
+        assert_eq!(
+            body["billing"]["missing_permission"],
+            "Organization permissions → Administration: Read"
+        );
+        assert_eq!(body["local"]["units"][0]["n_restarts"], 4);
+        assert_eq!(
+            body["usage"]["last_30d"]["total"]["self_hosted_ms"],
+            240_000
+        );
+        server.abort();
+        state.db.close().await.unwrap();
+        drop(state);
+        // A restart starts with no snapshot in memory but keeps the recorded jobs.
+        std::fs::remove_file(&path).unwrap();
+        let state = open().await;
+        let (url, server) = serve(state.clone()).await;
+        let body = reqwest::get(format!("{url}/v1/ci"))
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(body["availability"], "not_published");
+        assert_eq!(body["usage"]["last_30d"]["total"]["jobs"], 1);
+        let history = reqwest::get(format!("{url}/v1/ci/history?range=1h"))
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(history["samples"][0]["runners_busy"], 1);
+        assert_eq!(history["job_windows"][0]["local_runner"], "factory-linux");
+        let bad = reqwest::get(format!("{url}/v1/ci/history?range=30d"))
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
         server.abort();
     }
 

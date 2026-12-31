@@ -48,7 +48,6 @@ exemptions=(
     'deploy/rollback-meter.sh|snapshot|By design it rewrites only OLLAMA_HOST; install-meter.sh snapshots the full drop-in (README, proxy-removal rollback).'
     'deploy/devices/install-devices.sh|trap|TODO MET-<new>: the ERR trap is set after mkdir -p of the lib, state and unit directories.'
     'deploy/devices/install-devices.sh|snapshot|TODO MET-<new>: mkdir -p of the lib, state and unit directories runs before the snapshot.'
-    'deploy/devices/install-devices.sh|health|TODO MET-<new>: the first oneshot runs have no TimeoutStartSec, and oneshot units default to no start timeout.'
     'deploy/devices/rollback-devices.sh|trap|TODO MET-<new>: no ERR/EXIT trap.'
     'deploy/devices/rollback-devices.sh|health|TODO MET-<new>: restored SMART and maintenance units stay enabled and running, and nothing checks them after the restore.'
     'deploy/devices-agent/install-devices-agent.sh|health|TODO MET-<new>: restarts factory-devices-agent.service without a bounded probe.'

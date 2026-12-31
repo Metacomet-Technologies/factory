@@ -1172,7 +1172,8 @@
 .ups-page,
 .devices-page,
 .llm-page,
-.network-page {
+.network-page,
+.ci-page {
   display: grid;
   align-content: start;
   gap: 16px;
@@ -1180,8 +1181,57 @@
 .ups-page .page-header,
 .devices-page .page-header,
 .llm-page .page-header,
-.network-page .page-header {
+.network-page .page-header,
+.ci-page .page-header {
   margin: 0;
+}
+/* ---- CI ------------------------------------------------------------------ */
+.ci-page .page-aside .row {
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.ci-subheading {
+  margin: 8px 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.ci-list {
+  margin: 0 0 4px;
+  padding-left: 18px;
+  list-style: disc;
+  font-size: 13px;
+}
+.ci-tiles {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+}
+.ci-tiles .tile {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+}
+.ci-repo + .ci-repo {
+  margin-top: 8px;
+}
+.ci-repo > .row {
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+.ci-title {
+  max-width: 32ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ci-chart-grid {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+}
+.ci-card .node-summary {
+  font-size: 13px;
 }
 .llm-page .page-aside {
   display: flex;
@@ -1827,7 +1877,8 @@
   .usage {
     grid-column: 1 / -1;
   }
-  .requests {
+  .requests,
+  .ci-card {
     grid-column: 1 / -1;
   }
   .node-grid {
@@ -1954,8 +2005,14 @@
      the main columns alone set the overview's height. */
   .requests {
     grid-column: 4;
-    grid-row: 1 / -1;
+    grid-row: 2 / -1;
     contain: size;
+  }
+  /* CI tops the fourth column beside Fleet; it is shorter than Fleet, so row 1 keeps
+     Fleet's height and the overview still fits 1728×1117. */
+  .ci-card {
+    grid-column: 4;
+    grid-row: 1;
   }
   .fleet {
     grid-column: 1 / 4;

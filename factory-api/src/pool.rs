@@ -13,6 +13,8 @@ use std::{
 pub struct Pool {
     pub requests: factory_db::Pool,
     pub pricing: factory_db::Pool<pricing::Store>,
+    /// CI history (`ci.db` beside requests.db): created and migrated at startup.
+    pub ci: factory_db::Pool,
     pub clock_synchronized: Arc<AtomicBool>,
 }
 
@@ -22,6 +24,18 @@ impl Pool {
         crate::data::blocking(move || pricing::verify_path(check)).await?;
         let check = requests.clone();
         crate::data::blocking(move || crate::data::verify_path(&check)).await?;
+        let ci = factory_db::Pool::open(
+            requests.with_file_name("ci.db"),
+            Config::default(),
+            |mut db, reader| {
+                if !reader {
+                    crate::ci::initialize(&mut db)?;
+                }
+                Ok(db)
+            },
+            |db| db,
+        )
+        .await?;
         let requests = factory_db::Pool::open(
             requests,
             Config::default(),
@@ -50,6 +64,7 @@ impl Pool {
         Ok(Self {
             requests,
             pricing,
+            ci,
             clock_synchronized: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -88,9 +103,29 @@ impl Pool {
             .await
     }
 
+    /// A CI history write; paused like every data write while the clock is unsynchronized.
+    pub async fn write_ci<T: Send + 'static>(
+        &self,
+        scope: &Scope,
+        work: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let clock = self.clock_synchronized.clone();
+        self.ci
+            .write(scope, move |db| {
+                ensure!(
+                    clock.load(Ordering::Acquire),
+                    "clock not synchronized; data writes paused"
+                );
+                work(db)
+            })
+            .await
+    }
+
     pub async fn close(&self) -> Result<()> {
-        let (requests, pricing) = tokio::join!(self.requests.close(), self.pricing.close());
+        let (requests, pricing, ci) =
+            tokio::join!(self.requests.close(), self.pricing.close(), self.ci.close());
         requests?;
+        ci?;
         pricing
     }
 }

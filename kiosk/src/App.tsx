@@ -7,7 +7,17 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { Activity, Cpu, Moon, Mountain, Server, Sun, Info, Waypoints } from "lucide-react";
+import {
+  Activity,
+  Cpu,
+  Moon,
+  Mountain,
+  Server,
+  Sun,
+  Info,
+  Waypoints,
+  Workflow,
+} from "lucide-react";
 import { useApi, useDeviceViews } from "./api/client";
 import { useStream } from "./api/stream";
 import { useBuildUpdate } from "./api/build-update";
@@ -25,6 +35,8 @@ import UpsPage from "./components/ups-page";
 import DevicesPage from "./components/devices-page";
 import LlmPage from "./components/llm-page";
 import NetworkPage from "./components/network-page";
+import CiPage from "./components/ci-page";
+import { CiSection } from "./components/ci";
 import { parseAmbient } from "./ambient/mode";
 import { startAmbientPerf } from "./ambient/perf";
 import { AmbientScene } from "./ambient/scene";
@@ -183,6 +195,8 @@ export default function App() {
     enabled: path === "/",
   });
   const pricing = useApi("/v1/pricing", "", live.pricingRevision + live.snapshotRevision);
+  // The overview's CI tile; /ci reads its own copy.
+  const ci = useApi("/v1/ci", "", live.snapshotRevision, { enabled: path === "/" });
   const deviceRevision = live.devicesRevision + live.snapshotRevision;
   const devices = useApi("/v1/devices", "", deviceRevision);
   // Remote devices use the templated OpenAPI paths; factory-gpu keeps its literal ones.
@@ -294,6 +308,10 @@ export default function App() {
           </ol>
         </nav>
         <div className="header-actions">
+          <a href="/ci" className="topology-link">
+            <Workflow aria-hidden="true" size={18} />
+            <span>CI</span>
+          </a>
           <a href="/topology" className="topology-link">
             <Waypoints aria-hidden="true" size={18} />
             <span>Topology</span>
@@ -402,6 +420,8 @@ export default function App() {
             />
           )}
         </Clock>
+      ) : path === "/ci" ? (
+        <Clock>{(now) => <CiPage now={now} revision={live.snapshotRevision} />}</Clock>
       ) : path === "/topology" ? (
         <Suspense fallback={<p className="loading">Loading topology…</p>}>
           <TopologyPage dark={dark} />
@@ -467,7 +487,8 @@ export default function App() {
               icon={<Activity />}
               index={4}
             />
-            <TickerSection requests={live.requests} connected={live.connected} index={5} />
+            <Clock>{(now) => <CiSection resource={ci} now={now} index={5} />}</Clock>
+            <TickerSection requests={live.requests} connected={live.connected} index={6} />
           </div>
         </main>
       )}

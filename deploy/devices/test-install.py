@@ -80,9 +80,11 @@ class InstallerTest(unittest.TestCase):
             "enable --now factory-devices-smart.timer",
             "enable --now factory-devices-maintenance.timer",
             "enable --now factory-devices-kvm.timer",
+            "enable --now factory-ci.timer",
             "start factory-devices-maintenance.service",
             "start factory-devices-smart.service",
             "start factory-devices-kvm.service",
+            "start factory-ci.service",
         ])
         helper = self.root / "usr/local/lib/factory-devices/smart-snapshot.py"
         self.assertEqual(helper.read_bytes(), (here / "smart-snapshot.py").read_bytes())
@@ -94,7 +96,7 @@ class InstallerTest(unittest.TestCase):
         self.assertNotIn("smartctl", calls)
         self.assertIn("enable --now factory-devices-smart.timer", calls)
         self.assertIn("enable --now factory-devices-maintenance.timer", calls)
-        for name in ("maintenance-snapshot.py", "smart-snapshot.py", "kvm-snapshot.py"):
+        for name in ("maintenance-snapshot.py", "smart-snapshot.py", "kvm-snapshot.py", "ci-snapshot.py"):
             self.assertEqual((self.root / "usr/local/lib/factory-devices" / name).read_bytes(),
                              (here / name).read_bytes())
         preflight = self.run_install("--preflight")
@@ -115,6 +117,13 @@ class InstallerTest(unittest.TestCase):
                 self.assertIn("rollback-devices.sh", failed.stderr)
                 self.assertNotIn("Installed factory device", failed.stdout)
 
+    def test_failed_first_ci_snapshot_only_warns(self):
+        self.env["FAKE_SYSTEMCTL_FAIL"] = "start factory-ci.service"
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WARNING: first CI snapshot", result.stderr)
+        self.assertIn("Installed factory device", result.stdout)
+
     def test_reinstall_restores_setgid_directory_and_snapshot_group(self):
         group = member_group()
         self.env["DEVICES_TEST_GROUP"] = group.gr_name
@@ -125,6 +134,12 @@ class InstallerTest(unittest.TestCase):
         maintenance = state / "maintenance.json"
         maintenance.write_text('{"previous": true}\n')
         os.chmod(maintenance, 0o600)
+        ci = state / "ci.json"
+        ci.write_text("{}\n")
+        os.chmod(ci, 0o600)
+        cache = state / "ci-cache.json"
+        cache.write_text("{}\n")
+        os.chmod(cache, 0o600)
         self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o2750)
         self.assertEqual(state.stat().st_gid, group.gr_gid)
         snapshot.write_text('{"previous": true}\n')
@@ -141,6 +156,9 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(snapshot.read_text(), '{"previous": true}\n')
         self.assertEqual(maintenance.stat().st_gid, group.gr_gid)
         self.assertEqual(stat.S_IMODE(maintenance.stat().st_mode), 0o640)
+        self.assertEqual((ci.stat().st_gid, stat.S_IMODE(ci.stat().st_mode)), (group.gr_gid, 0o640))
+        # The request cache never becomes readable by factory-api.
+        self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o600)
 
     def test_publish_assigns_group_before_replace(self):
         module = load_helper()
@@ -226,6 +244,10 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse((helper.parent / "kvm-snapshot.py").exists())
         self.assertFalse((self.root / "etc/systemd/system/factory-devices-kvm.timer").exists())
         self.assertIn("disable --now factory-devices-kvm.timer", (self.root / "calls").read_text())
+        self.assertFalse((helper.parent / "ci-snapshot.py").exists())
+        self.assertFalse((self.root / "etc/systemd/system/factory-ci.timer").exists())
+        self.assertFalse((self.root / "etc/systemd/system/factory-ci.service").exists())
+        self.assertIn("disable --now factory-ci.timer", (self.root / "calls").read_text())
 
     def test_reinstall_rollback_preserves_existing_maintenance_artifacts(self):
         first = self.run_install()

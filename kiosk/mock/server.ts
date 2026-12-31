@@ -1,7 +1,9 @@
 import { createServer } from "node:http";
+import { ciFixtures } from "./ci-fixtures.ts";
 import { fixtures } from "./fixtures.ts";
 import { networkFixtures, siteFixtures, type NetworkMode } from "./site-fixtures.ts";
 import type {
+  CiRange,
   DeviceRange,
   GpuRange,
   NetworkRange,
@@ -121,6 +123,7 @@ createServer((request, response) => {
     (url.pathname === "/v1/network/history" &&
       range !== null &&
       !["1h", "24h", "7d", "30d"].includes(range)) ||
+    (url.pathname === "/v1/ci/history" && range !== null && !["1h", "24h", "7d"].includes(range)) ||
     (url.pathname === "/v1/network/speed-tests" &&
       range !== null &&
       !["24h", "7d", "30d"].includes(range))
@@ -136,6 +139,7 @@ createServer((request, response) => {
     (range ?? "24h") as NetworkRange,
     (range ?? "7d") as Exclude<NetworkRange, "1h">,
   );
+  const ci = ciFixtures(outage, (range ?? "24h") as CiRange);
   const before = Number(url.searchParams.get("before") ?? Infinity);
   const limit = Number(url.searchParams.get("limit") ?? 50);
   const events = network.events.filter((event) => event.id < before);
@@ -166,6 +170,8 @@ createServer((request, response) => {
       events: events.slice(0, limit),
       next_before: events.length > limit ? (events[limit - 1]?.id ?? null) : null,
     },
+    "/v1/ci": ci.view,
+    "/v1/ci/history": ci.history,
     "/control/v1/state": site.control,
     "/control/v1/audit": { rows: site.control.audit },
   };

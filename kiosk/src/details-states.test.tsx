@@ -45,6 +45,11 @@ const pages = [
     regions: ["Live network", "Network history", "Network events", "Speed tests"],
   },
   {
+    path: "/ci",
+    owns: (path: string) => path.startsWith("/v1/ci"),
+    regions: [],
+  },
+  {
     path: "/devices/factory-gpu",
     owns: (path: string) => path.startsWith("/v1/devices/factory-gpu"),
     regions: [],

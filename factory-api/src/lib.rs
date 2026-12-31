@@ -1,5 +1,6 @@
 pub mod alerts;
 mod api;
+pub mod ci;
 pub mod costs;
 pub mod data;
 pub mod device_auth;
@@ -103,6 +104,8 @@ pub struct AppState {
     host: Arc<std::sync::Mutex<host::Store>>,
     /// factory-kvm's kvmd snapshot reads, in memory only (24 h).
     kvm: Arc<std::sync::Mutex<kvm::Store>>,
+    /// The latest CI snapshot; history lives in `ci.db`.
+    ci: Arc<std::sync::Mutex<ci::Store>>,
     meter_synced_at_ms: Arc<AtomicI64>,
     retention: Arc<std::sync::Mutex<RequestRetention>>,
     warnings: Arc<RwLock<BTreeMap<String, String>>>,
@@ -184,6 +187,7 @@ impl AppState {
             devices_guard: Default::default(),
             host: Default::default(),
             kvm: Default::default(),
+            ci: Default::default(),
             meter_synced_at_ms: Arc::new(AtomicI64::new(now_ms())),
             retention: Default::default(),
             warnings: Default::default(),
@@ -882,6 +886,59 @@ impl AppState {
                 .await;
         }
     }
+    fn ci_store(&self) -> std::sync::MutexGuard<'_, ci::Store> {
+        self.ci.lock().expect("ci store")
+    }
+    /// The CI page: the latest snapshot, factory-gpu's runner units, factory-mac's runner
+    /// and job minutes computed from `ci.db`.
+    pub async fn ci_view(&self) -> ci::CiView {
+        let now = now_ms();
+        let runners = self
+            .host_store()
+            .latest()
+            .map(|m| m.runners)
+            .unwrap_or_default();
+        let mac = if self.known_device(macos::DEVICE_ID) {
+            self.remote_view(macos::DEVICE_ID, now)
+                .await
+                .device
+                .macos
+                .map(|m| m.runner)
+        } else {
+            None
+        };
+        let mut view = self.ci_store().view(now, &runners, mac);
+        match self
+            .db
+            .ci
+            .read(&self.query_scope, move |db| ci::usage(db, now))
+            .await
+        {
+            Ok(usage) => view.usage = Some(usage),
+            Err(error) => view.usage_detail = Some(format!("CI history unreadable: {error:#}")),
+        }
+        view
+    }
+    pub fn ci_alert_input(&self, now: i64) -> Option<ci::AlertInput> {
+        self.ci_store().alert_input(now)
+    }
+    /// Reads the CI snapshot the root collector publishes; never on a request path and
+    /// never calls GitHub. A newer snapshot is recorded in `ci.db`.
+    pub async fn collect_ci(&self) {
+        let root = self.devices_root.clone();
+        let Ok(read) = tokio::task::spawn_blocking(move || ci::read_snapshot(&root)).await else {
+            return;
+        };
+        let Some(snapshot) = self.ci_store().apply(read).cloned() else {
+            return;
+        };
+        let result = self
+            .db
+            .write_ci(&self.query_scope, move |db| ci::record(db, &snapshot))
+            .await;
+        self.warning("ci history", result.err().map(|e| e.to_string()))
+            .await;
+    }
     /// One host monitoring collection; never on a request path.
     pub async fn collect_host(&self) {
         host::collect(
@@ -1087,6 +1144,7 @@ impl AppState {
             "devices",
             "host",
             "kvm",
+            "ci",
             "network",
             "speedtest",
             "pricing",
@@ -1103,7 +1161,7 @@ impl AppState {
                     .map(|c| (network_speed::STARTUP_DELAY, c.interval)),
                 // Retry promptly after clock synchronization; feed attempts stay daily.
                 "pricing" | "clock" => Some((Duration::ZERO, seconds(2))),
-                "gpu" | "devices" | "kvm" => Some((Duration::ZERO, seconds(15))),
+                "gpu" | "devices" | "kvm" | "ci" => Some((Duration::ZERO, seconds(15))),
                 "ups" => Some((Duration::ZERO, seconds(10))),
                 "database" => Some((Duration::ZERO, seconds(300))),
                 _ => Some((Duration::ZERO, seconds(30))),
@@ -1182,6 +1240,7 @@ impl AppState {
                             "devices" => state.collect_devices(&mut devices_sampler).await,
                             "host" => state.collect_host().await,
                             "kvm" => state.collect_kvm().await,
+                            "ci" => state.collect_ci().await,
                             "clock" => {
                                 state.check_clock().await;
                             }
@@ -1225,6 +1284,16 @@ impl AppState {
                                     .warning(
                                         "network retention",
                                         network_retention.err().map(|e| e.to_string()),
+                                    )
+                                    .await;
+                                let ci_retention = state
+                                    .db
+                                    .write_ci(&state.query_scope, |db| ci::retain(db, now_ms()))
+                                    .await;
+                                state
+                                    .warning(
+                                        "ci retention",
+                                        ci_retention.err().map(|e| e.to_string()),
                                     )
                                     .await;
                                 let speed_retention = state

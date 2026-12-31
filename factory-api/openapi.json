@@ -341,6 +341,1687 @@
         ],
         "type": "object"
       },
+      "CiAuth": {
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/CiAvailability",
+            "default": "unknown"
+          },
+          "detail": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "permissions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "The installation token's permissions, as GitHub granted them this poll.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "repository_selection": {
+            "default": null,
+            "description": "`all` or `selected`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CiAvailability": {
+        "description": "Whether a part of the CI snapshot could be read, and why not.",
+        "enum": [
+          "available",
+          "partial",
+          "blocked",
+          "error",
+          "rate_limited",
+          "deferred",
+          "not_configured",
+          "unsupported",
+          "not_published",
+          "permission_denied",
+          "stale",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "CiBilling": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/CiSection",
+            "default": {
+              "availability": "unknown",
+              "detail": null,
+              "missing_permission": null
+            }
+          },
+          {
+            "properties": {
+              "items": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/CiBillingItem"
+                },
+                "type": "array"
+              },
+              "period": {
+                "default": null,
+                "description": "`YYYY-MM`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        ],
+        "description": "GitHub's billing usage report for Actions this month."
+      },
+      "CiBillingItem": {
+        "properties": {
+          "discount_usd": {
+            "default": 0.0,
+            "description": "Included minutes and other discounts.",
+            "format": "double",
+            "type": "number"
+          },
+          "gross_usd": {
+            "default": 0.0,
+            "format": "double",
+            "type": "number"
+          },
+          "net_usd": {
+            "default": 0.0,
+            "format": "double",
+            "type": "number"
+          },
+          "quantity": {
+            "default": 0.0,
+            "format": "double",
+            "type": "number"
+          },
+          "sku": {
+            "default": "",
+            "type": "string"
+          },
+          "unit": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CiCurrentJob": {
+        "properties": {
+          "job": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repo": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "started_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "url": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflow": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CiHistory": {
+        "description": "`GET /v1/ci/history`.",
+        "properties": {
+          "job_windows": {
+            "items": {
+              "$ref": "#/components/schemas/CiJobWindow"
+            },
+            "type": "array"
+          },
+          "range": {
+            "type": "string"
+          },
+          "samples": {
+            "description": "Queue and runner counts, at most 360 points (bucket maximums past 6 h).",
+            "items": {
+              "$ref": "#/components/schemas/CiSample"
+            },
+            "type": "array"
+          },
+          "since_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "range",
+          "since_ms",
+          "samples",
+          "job_windows"
+        ],
+        "type": "object"
+      },
+      "CiInstallation": {
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/CiAvailability",
+            "default": "unknown"
+          },
+          "detail": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repos": {
+            "default": [],
+            "description": "Repositories the installation can read.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "repository_selection": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CiJobWindow": {
+        "description": "A job that ran on a factory host, for overlaying on its resource charts.",
+        "properties": {
+          "completed_ms": {
+            "description": "Null while it runs.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "conclusion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "local_runner": {
+            "description": "`factory-linux`, `factory-mac` or `black-mac`.",
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repo": {
+            "type": "string"
+          },
+          "runner_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "workflow": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "repo",
+          "local_runner",
+          "started_ms"
+        ],
+        "type": "object"
+      },
+      "CiLocal": {
+        "properties": {
+          "mac_runner": {
+            "default": null,
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GithubRunner",
+                "description": "factory-mac's runner from its devices agent; null when the Mac is not enrolled."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "podman": {
+            "$ref": "#/components/schemas/CiPodman",
+            "default": {
+              "availability": "unknown",
+              "containers_total": null,
+              "detail": null,
+              "df": null,
+              "df_observed_at_ms": null,
+              "job_containers": null,
+              "observed_at_ms": null,
+              "running": null
+            }
+          },
+          "units": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/CiUnit"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "CiMinutes": {
+        "description": "Self-hosted, GitHub-hosted and Blacksmith job time, from job start to completion.",
+        "properties": {
+          "blacksmith_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "github_hosted_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "jobs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "self_hosted_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "unknown_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "jobs",
+          "self_hosted_ms",
+          "github_hosted_ms",
+          "blacksmith_ms",
+          "unknown_ms"
+        ],
+        "type": "object"
+      },
+      "CiPodman": {
+        "description": "Rootless podman of the gha-runner user (the factory-linux job containers).",
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/CiAvailability",
+            "default": "unknown"
+          },
+          "containers_total": {
+            "default": null,
+            "description": "`podman ps -a`.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "detail": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "df": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CiPodmanDisk"
+            },
+            "default": null,
+            "description": "`podman system df` by type (`images`, `containers`, `volumes`), every 5 min.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "df_observed_at_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "job_containers": {
+            "default": null,
+            "description": "Containers labelled `factory-linux-runner=job`.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "observed_at_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "running": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CiPodmanDisk": {
+        "properties": {
+          "active": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "bytes": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reclaimable_bytes": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "total": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CiQueue": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/CiSection",
+            "default": {
+              "availability": "unknown",
+              "detail": null,
+              "missing_permission": null
+            }
+          },
+          {
+            "properties": {
+              "items": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/CiQueuedJob"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "CiQueuedJob": {
+        "description": "A queued or running job and who could take it.",
+        "properties": {
+          "candidate_groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "candidates": {
+            "default": [],
+            "description": "Self-hosted runners whose labels and group access match.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "created_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "default": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "idle_candidates": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "labels": {
+            "default": [],
+            "description": "The requested `runs-on` labels.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "no_runner": {
+            "default": false,
+            "description": "Queued over 15 min with no matching self-hosted runner online.",
+            "type": "boolean"
+          },
+          "repo": {
+            "default": "",
+            "type": "string"
+          },
+          "run_id": {
+            "default": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "runner_group": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runner_kind": {
+            "default": "",
+            "description": "`self_hosted`, `github_hosted`, `blacksmith` or `unknown`.",
+            "type": "string"
+          },
+          "runner_name": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "default": "",
+            "description": "`queued`, `in_progress`, `waiting`, `pending` or `requested`.",
+            "type": "string"
+          },
+          "stuck": {
+            "default": false,
+            "description": "Queued over 15 min while a matching self-hosted runner is online and idle.",
+            "type": "boolean"
+          },
+          "url": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wait_ms": {
+            "default": 0,
+            "description": "Queued: time waited so far, as of `observed_at_ms`. Running: time it waited.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "workflow": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CiRate": {
+        "properties": {
+          "backoff_reason": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "backoff_until_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "budget_per_hour": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "not_modified_this_poll": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "remaining": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "requests_last_hour": {
+            "default": null,
+            "description": "Requests GitHub counted in the collector's last hour (304s are free).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "requests_this_poll": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reset_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "used": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CiRepo": {
+        "properties": {
+          "actions_permissions": {
+            "$ref": "#/components/schemas/CiRepoPermissions",
+            "default": {
+              "allowed_actions": null,
+              "availability": "unknown",
+              "detail": null,
+              "enabled": null,
+              "missing_permission": null,
+              "sha_pinning_required": null
+            }
+          },
+          "groups": {
+            "default": [],
+            "description": "Runner groups whose repository access includes it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "installed": {
+            "default": false,
+            "description": "The factory-runners app is installed on it.",
+            "type": "boolean"
+          },
+          "name": {
+            "default": "",
+            "type": "string"
+          },
+          "private": {
+            "default": false,
+            "type": "boolean"
+          },
+          "routing": {
+            "$ref": "#/components/schemas/CiRouting",
+            "default": {
+              "linux": {
+                "detail": null,
+                "latest": null,
+                "mismatch": false,
+                "observed": [],
+                "target": null,
+                "variable": null,
+                "variable_target": null
+              },
+              "mac": {
+                "detail": null,
+                "latest": null,
+                "mismatch": false,
+                "observed": [],
+                "target": null,
+                "variable": null,
+                "variable_target": null
+              }
+            }
+          },
+          "runners": {
+            "$ref": "#/components/schemas/CiSection",
+            "default": {
+              "availability": "unknown",
+              "detail": null,
+              "missing_permission": null
+            },
+            "description": "Repository-level self-hosted runners (listed in `runners`)."
+          },
+          "runs": {
+            "$ref": "#/components/schemas/CiSection",
+            "default": {
+              "availability": "unknown",
+              "detail": null,
+              "missing_permission": null
+            }
+          },
+          "stats": {
+            "$ref": "#/components/schemas/CiRepoStats",
+            "default": {
+              "avg_duration_ms": null,
+              "runs": 0,
+              "success_rate": null
+            }
+          },
+          "variables": {
+            "$ref": "#/components/schemas/CiVariables",
+            "default": {
+              "availability": "unknown",
+              "detail": null,
+              "linux_runner": null,
+              "mac_runner": null,
+              "missing_permission": null
+            }
+          }
+        },
+        "type": "object"
+      },
+      "CiRepoMinutes": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/CiMinutes"
+          },
+          {
+            "properties": {
+              "repo": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "repo"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "CiRepoPermissions": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/CiSection",
+            "default": {
+              "availability": "unknown",
+              "detail": null,
+              "missing_permission": null
+            }
+          },
+          {
+            "properties": {
+              "allowed_actions": {
+                "default": null,
+                "description": "`all`, `local_only` or `selected`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "enabled": {
+                "default": null,
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "sha_pinning_required": {
+                "default": null,
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "CiRepoStats": {
+        "properties": {
+          "avg_duration_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "runs": {
+            "default": 0,
+            "description": "Runs shown (at most 10).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "success_rate": {
+            "default": null,
+            "description": "Successes over decided (success, failure, timed out, startup failure) completed runs.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CiRoute": {
+        "description": "Where one family of jobs (Linux or Mac) goes.",
+        "properties": {
+          "detail": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latest": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mismatch": {
+            "default": false,
+            "description": "The variable names one target but recent jobs ran on another.",
+            "type": "boolean"
+          },
+          "observed": {
+            "default": [],
+            "description": "Targets recent completed jobs ran on.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "target": {
+            "default": null,
+            "description": "The variable's target, else the latest observed one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "variable": {
+            "default": null,
+            "description": "The LINUX_RUNNER or MAC_RUNNER repository variable, verbatim.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "variable_target": {
+            "default": null,
+            "description": "`factory-linux`, `factory-mac`, `black-mac`, `github_hosted` or `other`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CiRouting": {
+        "properties": {
+          "linux": {
+            "$ref": "#/components/schemas/CiRoute",
+            "default": {
+              "detail": null,
+              "latest": null,
+              "mismatch": false,
+              "observed": [],
+              "target": null,
+              "variable": null,
+              "variable_target": null
+            }
+          },
+          "mac": {
+            "$ref": "#/components/schemas/CiRoute",
+            "default": {
+              "detail": null,
+              "latest": null,
+              "mismatch": false,
+              "observed": [],
+              "target": null,
+              "variable": null,
+              "variable_target": null
+            }
+          }
+        },
+        "type": "object"
+      },
+      "CiRun": {
+        "properties": {
+          "attempt": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "branch": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "conclusion": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "duration_ms": {
+            "default": null,
+            "description": "Completed runs: from run start to the last update.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "event": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "default": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "jobs_detail": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repo": {
+            "default": "",
+            "type": "string"
+          },
+          "runner_kind": {
+            "default": null,
+            "description": "`self_hosted`, `github_hosted`, `blacksmith`, `mixed`, or null before jobs are known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sha": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "url": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflow": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CiRunner": {
+        "description": "A self-hosted runner: organization-wide, or a repository's own.",
+        "properties": {
+          "busy": {
+            "default": false,
+            "type": "boolean"
+          },
+          "current_job": {
+            "default": null,
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CiCurrentJob",
+                "description": "For a busy runner, the in-progress job it runs, matched by runner name."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ephemeral": {
+            "default": false,
+            "type": "boolean"
+          },
+          "group": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "group_id": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "labels": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "local_runner": {
+            "default": null,
+            "description": "The factory host it belongs to: `factory-linux` (also every ephemeral\n`factory-linux-<timestamp>-<hex>`), `factory-mac` or `black-mac`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "default": "",
+            "type": "string"
+          },
+          "os": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repo": {
+            "default": null,
+            "description": "For a repository runner, its repository.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "default": null,
+            "description": "`org` or `repo`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "default": null,
+            "description": "`online` or `offline`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CiRunnerGroup": {
+        "properties": {
+          "allows_public_repositories": {
+            "default": false,
+            "type": "boolean"
+          },
+          "default": {
+            "default": false,
+            "type": "boolean"
+          },
+          "id": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repos": {
+            "default": null,
+            "description": "The repositories of a `selected` group; null when it is `all` or unreadable.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "repos_detail": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "restricted_to_workflows": {
+            "default": false,
+            "type": "boolean"
+          },
+          "runner_names": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "selected_workflows": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "visibility": {
+            "default": null,
+            "description": "`all`, `selected` or `private`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CiRunnerGroups": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/CiSection",
+            "default": {
+              "availability": "unknown",
+              "detail": null,
+              "missing_permission": null
+            }
+          },
+          {
+            "properties": {
+              "items": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/CiRunnerGroup"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "CiRunners": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/CiSection",
+            "default": {
+              "availability": "unknown",
+              "detail": null,
+              "missing_permission": null
+            }
+          },
+          {
+            "properties": {
+              "items": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/CiRunner"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "CiSample": {
+        "description": "One snapshot's queue counts.",
+        "properties": {
+          "in_progress": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "no_runner": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "queued": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "runners_busy": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "runners_online": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "stuck": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ts_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ts_ms",
+          "runners_online",
+          "runners_busy",
+          "queued",
+          "in_progress",
+          "stuck",
+          "no_runner"
+        ],
+        "type": "object"
+      },
+      "CiSection": {
+        "description": "A section's availability and, when GitHub refuses it, the permission it needs.",
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/CiAvailability",
+            "default": "unknown"
+          },
+          "detail": {
+            "default": null,
+            "description": "GitHub's answer, verbatim (status, message and accepted permissions).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "missing_permission": {
+            "default": null,
+            "description": "The GitHub App permission or installation access that would unblock it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CiUnit": {
+        "description": "One factory-gpu runner unit: systemd from the collector, status from host monitoring.",
+        "properties": {
+          "active_state": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "availability": {
+            "$ref": "#/components/schemas/CiAvailability",
+            "default": "unknown"
+          },
+          "detail": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "n_restarts": {
+            "default": null,
+            "description": "systemd's NRestarts since the unit was last started by hand.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "restarts_15m": {
+            "default": null,
+            "description": "Automatic restarts in the last 15 min (host monitoring).",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "since_ms": {
+            "default": null,
+            "description": "When the unit last became active.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "default": null,
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RunnerStatus",
+                "description": "Busy, idle, failing, standby or stopped (host monitoring)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sub_state": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unit": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "CiUsage": {
+        "description": "Job minutes computed from the jobs factory-api has recorded, not GitHub billing.",
+        "properties": {
+          "history_since_ms": {
+            "description": "The earliest job start recorded: totals cover only jobs seen since then, and\nonly repositories the app can read.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_30d": {
+            "$ref": "#/components/schemas/CiUsageWindow"
+          },
+          "month": {
+            "$ref": "#/components/schemas/CiUsageWindow",
+            "description": "The current calendar month (UTC)."
+          }
+        },
+        "required": [
+          "month",
+          "last_30d"
+        ],
+        "type": "object"
+      },
+      "CiUsageWindow": {
+        "properties": {
+          "end_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "repos": {
+            "items": {
+              "$ref": "#/components/schemas/CiRepoMinutes"
+            },
+            "type": "array"
+          },
+          "start_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "total": {
+            "$ref": "#/components/schemas/CiMinutes"
+          }
+        },
+        "required": [
+          "start_ms",
+          "end_ms",
+          "total",
+          "repos"
+        ],
+        "type": "object"
+      },
+      "CiVariables": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/CiSection",
+            "default": {
+              "availability": "unknown",
+              "detail": null,
+              "missing_permission": null
+            }
+          },
+          {
+            "properties": {
+              "linux_runner": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "mac_runner": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "CiView": {
+        "description": "`GET /v1/ci`: every CI section in one read.",
+        "properties": {
+          "auth": {
+            "$ref": "#/components/schemas/CiAuth"
+          },
+          "availability": {
+            "$ref": "#/components/schemas/CiAvailability",
+            "description": "The snapshot itself: available, not_published, stale, permission_denied or error."
+          },
+          "billing": {
+            "$ref": "#/components/schemas/CiBilling"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "errors": {
+            "description": "Collector errors this poll, verbatim.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "github_observed_at_ms": {
+            "description": "When GitHub was last read (older than `observed_at_ms` while backing off).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "groups": {
+            "$ref": "#/components/schemas/CiRunnerGroups"
+          },
+          "installation": {
+            "$ref": "#/components/schemas/CiInstallation"
+          },
+          "interval_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "local": {
+            "$ref": "#/components/schemas/CiLocal"
+          },
+          "observed_at_ms": {
+            "description": "When the collector last ran.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "org": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "queue": {
+            "$ref": "#/components/schemas/CiQueue"
+          },
+          "rate": {
+            "$ref": "#/components/schemas/CiRate"
+          },
+          "repos": {
+            "items": {
+              "$ref": "#/components/schemas/CiRepo"
+            },
+            "type": "array"
+          },
+          "runners": {
+            "$ref": "#/components/schemas/CiRunners"
+          },
+          "runs": {
+            "description": "The last 10 runs per repository, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/CiRun"
+            },
+            "type": "array"
+          },
+          "usage": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CiUsage",
+                "description": "Null when `ci.db` cannot be read."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "usage_detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "availability",
+          "interval_ms",
+          "auth",
+          "rate",
+          "installation",
+          "runners",
+          "groups",
+          "queue",
+          "runs",
+          "repos",
+          "billing",
+          "local",
+          "errors"
+        ],
+        "type": "object"
+      },
       "ClearedAlert": {
         "properties": {
           "cleared_at_ms": {
@@ -6466,6 +8147,75 @@
           }
         },
         "summary": "Active alerts and the last 20 cleared ones, as posted to Slack `#factory-alerts`.",
+        "tags": []
+      }
+    },
+    "/v1/ci": {
+      "get": {
+        "operationId": "ci",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CiView"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "summary": "Runners, runner groups, the job queue, recent runs, routing, billing or computed\njob minutes, and factory-gpu's runner units and job containers, from the latest\nsnapshot of the root CI collector. Each section carries its availability and, when\nGitHub refuses it, the GitHub App permission it needs.",
+        "tags": []
+      }
+    },
+    "/v1/ci/history": {
+      "get": {
+        "operationId": "ci_history",
+        "parameters": [
+          {
+            "description": "1h, 24h (default), 7d",
+            "in": "query",
+            "name": "range",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CiHistory"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Queue and runner counts per collector snapshot, and the windows of jobs that ran on\nfactory hosts, for overlaying on their resource charts.",
         "tags": []
       }
     },

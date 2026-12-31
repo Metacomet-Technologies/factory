@@ -97,6 +97,45 @@ class UpdateTest(unittest.TestCase):
         config.restore(snapshot)
         self.assertEqual((root / "usr/local/lib/factory-devices/kvm-snapshot.py").read_text(), "old")
 
+    def test_devices_installs_the_ci_collector_on_first_update_and_rollback_removes_it(self):
+        for kind in config.DEVICE_HELPERS:
+            self.write(f"usr/local/lib/factory-devices/{kind}-snapshot.py", "old")
+            for suffix in ("service", "timer"):
+                self.write(f"etc/systemd/system/factory-devices-{kind}.{suffix}", "old")
+        base = self.calls
+
+        def command(*args):
+            base.append(args)
+            if "LoadState" in args:
+                return "not-found" if args[2] == "factory-ci.timer" else "loaded"
+            if "ActiveState" in args:
+                return "active"
+            if args[:2] == ("systemctl", "start") and args[2] == "factory-ci.service":
+                raise config.subprocess.CalledProcessError(1, args)
+            return ""
+        config.command = command
+        config.update("devices")
+        root = config.ROOT
+        collector = root / "usr/local/lib/factory-devices/ci-snapshot.py"
+        self.assertEqual(collector.read_bytes(), (config.REPO / "deploy/devices/ci-snapshot.py").read_bytes())
+        self.assertEqual(collector.stat().st_mode & 0o777, 0o755)
+        self.assertEqual((root / "etc/systemd/system/factory-ci.timer").stat().st_mode & 0o777, 0o644)
+        self.assertIn(("systemctl", "enable", "--now", "factory-ci.timer"), self.calls)
+        # A failing first collector run warns; the other helpers' update stands.
+        self.assertIn(("systemctl", "start", "factory-ci.service"), self.calls)
+        self.assertNotIn(("systemctl", "stop", "factory-ci.timer"), self.calls)
+        self.assertEqual((root / "usr/local/lib/factory-devices/kvm-snapshot.py").read_bytes(),
+                         (config.REPO / "deploy/devices/kvm-snapshot.py").read_bytes())
+        snapshot = next((root / "var/backups/factory-config").iterdir())
+        self.assertEqual(sorted(json.loads((snapshot / "state.json").read_text())["new"]),
+                         sorted(config.DEVICE_ADDITIONS))
+        self.calls.clear()
+        config.restore(snapshot)
+        self.assertEqual(self.calls[0], ("systemctl", "disable", "--now", "factory-ci.timer"))
+        for path in config.DEVICE_ADDITIONS:
+            self.assertFalse((root / path).exists(), path)
+        self.assertEqual((root / "usr/local/lib/factory-devices/kvm-snapshot.py").read_text(), "old")
+
     def test_reboot_preserves_enforce_mode_and_only_probes_observe(self):
         policy = {"node": "factory-gpu", "mode": "enforce", "calendar": "*-*-* 06:00 America/New_York"}
         path = self.write("etc/factory-reboot/node.conf", json.dumps(policy))

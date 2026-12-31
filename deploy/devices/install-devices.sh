@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Install read-only device snapshot helpers, then publish the first snapshots once.
+# Install read-only device snapshot helpers and the GitHub CI collector, then publish the
+# first snapshots once.
 set -Eeuo pipefail
 umask 0027
 here=$(dirname "$(realpath "$0")")
@@ -26,7 +27,7 @@ lib=$root/usr/local/lib/factory-devices
 state=$root/var/lib/factory-devices
 units=$root/etc/systemd/system
 reboot=$root/var/lib/factory-reboot-status/status.json
-artifacts=(smart-snapshot.py maintenance-snapshot.py kvm-snapshot.py factory-devices-smart.service factory-devices-smart.timer factory-devices-maintenance.service factory-devices-maintenance.timer factory-devices-kvm.service factory-devices-kvm.timer)
+artifacts=(smart-snapshot.py maintenance-snapshot.py kvm-snapshot.py ci-snapshot.py factory-devices-smart.service factory-devices-smart.timer factory-devices-maintenance.service factory-devices-maintenance.timer factory-devices-kvm.service factory-devices-kvm.timer factory-ci.service factory-ci.timer)
 
 for name in "${artifacts[@]}"; do
     [[ -f $here/$name && -r $here/$name ]] || { echo "ERROR: missing artifact: $name" >&2; exit 1; }
@@ -76,7 +77,8 @@ if [[ -n $group ]]; then
     getent group "$group" >/dev/null || { echo "ERROR: group $group is missing." >&2; exit 1; }
     chgrp -- "$group" "$state"
     chmod 2750 "$state"
-    for file in smart.json maintenance.json kvm.json kvm_known_hosts; do
+    # ci-cache.json stays root-only (0600): factory-api reads ci.json alone.
+    for file in smart.json maintenance.json kvm.json kvm_known_hosts ci.json; do
         if [[ -f $state/$file && ! -L $state/$file ]]; then
             chgrp -- "$group" "$state/$file"
             chmod 0640 "$state/$file"
@@ -89,6 +91,7 @@ systemctl daemon-reload
 systemctl enable --now factory-devices-smart.timer
 systemctl enable --now factory-devices-maintenance.timer
 systemctl enable --now factory-devices-kvm.timer
+systemctl enable --now factory-ci.timer
 # Oneshot units: start blocks until the first snapshot is written or fails. An
 # unreachable factory-kvm is recorded in kvm.json, not a failure.
 for kind in maintenance smart kvm; do
@@ -98,5 +101,8 @@ for kind in maintenance smart kvm; do
         exit 1
     }
 done
+# The CI collector records GitHub and podman failures in ci.json and exits 0; even if it
+# fails outright, the other helpers' snapshots stand, so this only warns.
+systemctl start factory-ci.service || echo "WARNING: first CI snapshot ($state/ci.json) failed: factory-ci.service exited non-zero. See: journalctl -u factory-ci.service" >&2
 echo "Installed factory device snapshot helpers. Snapshot directory $state"
 echo "Rollback: sudo bash $here/rollback-devices.sh $snapshot"

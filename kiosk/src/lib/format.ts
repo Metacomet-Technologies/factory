@@ -34,3 +34,18 @@ export const time = (value: number) =>
     second: "2-digit",
     hour12: false,
   });
+/** Decimal bytes, as podman and GitHub report sizes: 6.4 GB, 210 MB. */
+export const bytes = (value: number | null | undefined) => {
+  if (value == null) return "—";
+  const units = ["B", "kB", "MB", "GB", "TB"];
+  let scaled = value;
+  let unit = 0;
+  while (Math.abs(scaled) >= 1000 && unit < units.length - 1) {
+    scaled /= 1000;
+    unit += 1;
+  }
+  return `${new Intl.NumberFormat("en-US", { maximumFractionDigits: unit ? 1 : 0 }).format(scaled)} ${units[unit]}`;
+};
+/** Job time as whole minutes (GitHub bills Actions in minutes). */
+export const minutes = (value: number | null | undefined) =>
+  value == null ? "—" : `${new Intl.NumberFormat("en-US").format(Math.round(value / 60_000))} min`;

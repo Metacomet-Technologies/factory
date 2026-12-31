@@ -117,7 +117,7 @@ const BACKUP_RUN_MS: i64 = 2 * 3_600_000;
 const DEPLOY_STALE_MS: i64 = 15 * 60_000;
 const MAX_BACKOFF_MS: i64 = 15 * 60_000;
 const MAX_RECOVERY_ATTEMPTS: u32 = 12;
-const SOURCES: [&str; 14] = [
+const SOURCES: [&str; 15] = [
     "node",
     "service",
     "gpu",
@@ -132,7 +132,11 @@ const SOURCES: [&str; 14] = [
     "devices",
     "network",
     "retention",
+    "ci",
 ];
+/// The only CI alert: a job queued over 15 min while a matching self-hosted runner is
+/// online and idle. Failures, offline runners and everything else on /ci are display only.
+const CI_STUCK: &str = "ci:stuck_queue";
 const NETWORK_DOWN_MS: i64 = 2 * 60_000;
 const NETWORK_SPEED_TESTS: usize = crate::network_history::ALERT_SPEED_TESTS as usize;
 const DEVICE_STALE_MS: i64 = 120_000;
@@ -300,6 +304,9 @@ pub struct Signals {
     pub kvm: Option<crate::kvm::KvmAlertInput>,
     /// None when network storage cannot be read.
     pub network: Option<NetworkAlertInput>,
+    /// The fresh CI snapshot's stuck queued jobs; None (holds) while it is missing,
+    /// stale, backing off a rate limit or cannot read any repository's queue.
+    pub ci: Option<crate::ci::AlertInput>,
     /// Request retention per side ("api", "meter"); None when unreadable.
     pub retention: Vec<(&'static str, Option<crate::types::RequestRetention>)>,
 }
@@ -724,6 +731,7 @@ impl Message {
                     };
                     (platform_title.as_str(), summary)
                 }
+                CI_STUCK => ("CI job stuck in queue", summary),
                 KVM_TEMPERATURE => ("factory-kvm over temperature", summary),
                 KVM_THROTTLING => ("factory-kvm throttling", summary),
                 MAC_LOW_DISK => (
@@ -805,6 +813,8 @@ impl Message {
             ("/ups".into(), "UPS page")
         } else if key.starts_with("network:") {
             ("/network".into(), "network page")
+        } else if key.starts_with("ci:") {
+            ("/ci".into(), "CI page")
         } else if key == "meter:sync" || key.starts_with("pricing:") {
             ("/llm".into(), "LLM page")
         } else {
@@ -2411,6 +2421,41 @@ impl Engine {
     fn findings(&mut self, source: &str, now: i64, signals: &Signals) -> Option<Findings> {
         let mut out = Findings::new();
         match source {
+            "ci" => {
+                let input = signals.ci.as_ref()?;
+                if !input.stuck.is_empty() {
+                    let jobs = input
+                        .stuck
+                        .iter()
+                        .take(3)
+                        .map(|job| {
+                            format!(
+                                "{} · {} / {} ({} min; idle: {})",
+                                job.repo,
+                                job.workflow.as_deref().unwrap_or("?"),
+                                job.name.as_deref().unwrap_or("?"),
+                                minutes(job.wait_ms),
+                                job.idle_candidates.join(", ")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let more = input.stuck.len().saturating_sub(3);
+                    out.insert(
+                        CI_STUCK.into(),
+                        Verdict::Fire(
+                            AlertSeverity::Warning,
+                            format!(
+                                "{} CI job{} queued over {} min while a matching self-hosted runner is online and idle: {jobs}{}",
+                                input.stuck.len(),
+                                if input.stuck.len() == 1 { "" } else { "s" },
+                                crate::ci::STUCK_MS / 60_000,
+                                if more > 0 { format!("; {more} more") } else { String::new() }
+                            ),
+                        ),
+                    );
+                }
+            }
             "network" => {
                 out = self.network_findings(now, signals.network.as_ref()?);
             }
@@ -3296,6 +3341,7 @@ impl AppState {
                     );
                     signals.remote_devices = state.remote_alert_inputs(now).await;
                     signals.kvm = state.kvm_alert_input(now);
+                    signals.ci = state.ci_alert_input(now);
                     engine.tick(now, &signals).await;
                     *state.alerts.view.write().await = engine.view();
                 };
@@ -7531,5 +7577,120 @@ mod tests {
         // The phase-1 console keys keep their messages.
         assert_eq!(platform_alert("devices:factory-console:telemetry"), None);
         assert_eq!(platform_alert("devices:fan:applesmc fan1"), None);
+    }
+
+    /// A CI snapshot with an offline runner, a failed run and a job no runner can take:
+    /// all display only. `stuck` adds a job queued 20 min beside an idle matching runner.
+    fn ci_snapshot(at: i64, stuck: bool) -> crate::ci::Snapshot {
+        use crate::ci::*;
+        let queued = |id: i64, stuck: bool, no_runner: bool| CiQueuedJob {
+            id,
+            run_id: id,
+            repo: "factory".into(),
+            workflow: Some("CI".into()),
+            name: Some(format!("job {id}")),
+            status: "queued".into(),
+            labels: vec!["self-hosted".into(), "factory-linux".into()],
+            wait_ms: 20 * MIN,
+            idle_candidates: if stuck {
+                vec!["factory-linux-20261231170000-ab12cd".into()]
+            } else {
+                vec![]
+            },
+            stuck,
+            no_runner,
+            ..Default::default()
+        };
+        let mut items = vec![queued(1, false, true)];
+        if stuck {
+            items.push(queued(2, true, false));
+        }
+        Snapshot {
+            schema: 1,
+            observed_at_ms: at,
+            github_observed_at_ms: Some(at),
+            runners: CiRunners {
+                section: CiSection {
+                    availability: CiAvailability::Available,
+                    ..Default::default()
+                },
+                items: vec![CiRunner {
+                    name: "factory-mac".into(),
+                    status: Some("offline".into()),
+                    ..Default::default()
+                }],
+            },
+            queue: CiQueue {
+                section: CiSection {
+                    availability: CiAvailability::Partial,
+                    ..Default::default()
+                },
+                items,
+            },
+            runs: vec![CiRun {
+                id: 9,
+                repo: "factory".into(),
+                status: Some("completed".into()),
+                conclusion: Some("failure".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn ci_stuck_queue_is_the_only_ci_alert_and_holds_without_a_fresh_queue() {
+        let (slack, url) = fake_slack().await;
+        let mut engine = Engine::load(config(&url, None, true));
+        let mut store = crate::ci::Store::default();
+        let mut tick = |at: i64, snapshot: Option<crate::ci::Snapshot>| {
+            if let Some(snapshot) = snapshot {
+                store.apply(crate::ci::Read::Snapshot(Box::new(snapshot)));
+            }
+            Signals {
+                ci: store.alert_input(at),
+                ..Default::default()
+            }
+        };
+        let keys = |engine: &Engine| active(engine).into_iter().map(|a| a.0).collect::<Vec<_>>();
+        // Failures, an offline runner and a job with no runner online open nothing.
+        for minute in 0..3 {
+            let at = T0 + minute * MIN;
+            let signals = tick(at, Some(ci_snapshot(at, false)));
+            engine.tick(at, &signals).await;
+        }
+        assert!(keys(&engine).is_empty());
+        assert!(slack.posts.lock().unwrap().is_empty());
+        // A stuck job opens ci:stuck_queue once.
+        for minute in 3..5 {
+            let at = T0 + minute * MIN;
+            let signals = tick(at, Some(ci_snapshot(at, true)));
+            engine.tick(at, &signals).await;
+        }
+        assert_eq!(keys(&engine), [CI_STUCK]);
+        let (_, severity, summary, _) = active(&engine).remove(0);
+        assert_eq!(severity, AlertSeverity::Warning);
+        assert!(
+            summary.starts_with("1 CI job queued over 15 min while a matching self-hosted runner is online and idle: factory · CI / job 2 (20 min; idle: factory-linux-20261231170000-ab12cd)"),
+            "{summary}"
+        );
+        let opening = slack.posts.lock().unwrap()[0].to_string();
+        assert!(opening.contains("CI job stuck in queue"), "{opening}");
+        assert!(opening.contains("/ci|Open CI page"), "{opening}");
+        // No fresh snapshot (collector stopped): the alert holds, nothing is posted.
+        let at = T0 + 9 * MIN;
+        let signals = tick(at, None);
+        assert!(signals.ci.is_none());
+        engine.tick(at, &signals).await;
+        assert_eq!(keys(&engine), [CI_STUCK]);
+        assert_eq!(slack.posts.lock().unwrap().len(), 1);
+        // A fresh queue without stuck jobs clears it with a recovery reply.
+        let at = T0 + 10 * MIN;
+        let signals = tick(at, Some(ci_snapshot(at, false)));
+        engine.tick(at, &signals).await;
+        assert!(keys(&engine).is_empty());
+        let posts = slack.posts.lock().unwrap();
+        assert!(posts.iter().any(|p| p.get("thread_ts").is_some()));
+        assert!(posts.iter().all(|p| !p.to_string().contains("factory-mac")));
     }
 }

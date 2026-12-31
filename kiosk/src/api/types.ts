@@ -46,6 +46,20 @@ export type NetworkEvent = components["schemas"]["NetworkEvent"];
 export type NetworkSeries = components["schemas"]["NetworkSeries"];
 export type NetworkSpeedTest = components["schemas"]["NetworkSpeedTest"];
 export type NetworkRange = "1h" | "24h" | "7d" | "30d";
+export type CiView = components["schemas"]["CiView"];
+export type CiAvailability = components["schemas"]["CiAvailability"];
+export type CiSection = components["schemas"]["CiSection"];
+export type CiRunner = components["schemas"]["CiRunner"];
+export type CiRunnerGroup = components["schemas"]["CiRunnerGroup"];
+export type CiQueuedJob = components["schemas"]["CiQueuedJob"];
+export type CiRun = components["schemas"]["CiRun"];
+export type CiRepo = components["schemas"]["CiRepo"];
+export type CiRoute = components["schemas"]["CiRoute"];
+export type CiUsageWindow = components["schemas"]["CiUsageWindow"];
+export type CiMinutes = components["schemas"]["CiMinutes"];
+export type CiHistory = components["schemas"]["CiHistory"];
+export type CiJobWindow = components["schemas"]["CiJobWindow"];
+export type CiRange = "1h" | "24h" | "7d";
 
 // OpenAPI exposes an untyped SSE envelope. Payloads still come from its schemas;
 // event names and the nullable GPU payload are the documented transport contract.

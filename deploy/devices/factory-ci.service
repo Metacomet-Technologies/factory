@@ -1,0 +1,14 @@
+[Unit]
+Description=Write the GitHub Actions CI snapshot for factory-api (read-only on GitHub)
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/factory-devices/ci-snapshot.py
+TimeoutStartSec=55
+# Root reads the GitHub App key in /etc/factory-linux-runner; factory-api never can.
+# Rootless podman, run as gha-runner through runuser, needs newuidmap (setuid) and
+# writes its lock files under the runner's home and runtime directory.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/factory-devices -/var/lib/gha-runner -/run/user
+PrivateTmp=yes
+UMask=0027

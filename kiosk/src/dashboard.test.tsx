@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vite-plus/test";
 import App from "./App";
 import { fixtures } from "../mock/fixtures";
 import { networkFixtures, siteFixtures } from "../mock/site-fixtures";
+import { ciFixtures } from "../mock/ci-fixtures";
 import { streamReducer, initialLiveState, parseEvent, STREAM_SILENCE_MS } from "./api/stream";
 import type { StreamEvent, UpsCurrent } from "./api/types";
 import { UpsBadge, UpsSection } from "./components/ups";
@@ -109,6 +110,7 @@ function api(outage = false, failing = "", empty = false) {
       },
       "/v1/settings/ups": { electricity_rate_micro_usd_per_kwh: null, battery_installed_ms: null },
       "/v1/pricing": data.pricing,
+      "/v1/ci": ciFixtures(outage).view,
     };
     return Promise.resolve(
       new Response(JSON.stringify(routes[url.pathname]), {
