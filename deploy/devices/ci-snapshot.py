@@ -543,15 +543,74 @@ def run_entry(repo, run):
         "created_ms": iso_ms(run.get("created_at")),
         "started_ms": started,
         "updated_ms": updated,
-        "duration_ms": (updated - started) if run.get("status") == "completed" and started and updated and updated >= started else None,
+        # Set from the run's jobs once they are known (run_duration).
+        "duration_ms": None,
         "runner_kind": None,
     }
+
+
+def run_duration(run, jobs):
+    """How long a completed run took, from its jobs; None when that is not known.
+
+    GitHub moves a run's updated_at long after it finished (months later for some runs),
+    so the run's own timestamps cannot say when it ended. A run lasts from its start
+    (run_started_at, which a re-run resets; else its earliest job start) to the latest
+    completion among the latest attempt's jobs that ran. Skipped jobs and jobs never given
+    a runner do not count. Unfinished runs, unknown or partial job lists and runs with no
+    usable completion time have no duration and stay out of averages.
+    """
+    if run.get("status") != "completed" or jobs is None:
+        return None
+    attempt = run.get("attempt")
+    latest = [j for j in jobs if not isinstance(attempt, int) or j.get("run_attempt") in (None, attempt)]
+    if any(j.get("status") != "completed" for j in latest):
+        return None
+    ran = [j for j in latest if j.get("conclusion") != "skipped" and j.get("runner_name")
+           and isinstance(j.get("started_ms"), int) and isinstance(j.get("completed_ms"), int)]
+    if not ran:
+        return None
+    end = max(j["completed_ms"] for j in ran)
+    start = run.get("started_ms")
+    if not isinstance(start, int):
+        start = min(j["started_ms"] for j in ran)
+    return end - start if end >= start else None
+
+
+def average_duration(runs):
+    durations = [r["duration_ms"] for r in runs if r.get("status") == "completed" and r.get("duration_ms") is not None]
+    return int(sum(durations) / len(durations)) if durations else None
+
+
+def whole(entry):
+    """True when a cached job list holds all of the run's latest jobs (one page is 100)."""
+    total = entry.get("total")
+    return len(entry["jobs"]) >= total if isinstance(total, int) else len(entry["jobs"]) < 100
+
+
+def recompute_durations(snapshot):
+    """Durations and averages of a republished reading, from its own jobs.
+
+    A reading written before durations came from jobs carries updated_at-based values;
+    one written since recomputes to the same values. None stays None, and 100 jobs or more
+    may be one page of a longer list: neither is timed from the reading's jobs."""
+    jobs = {}
+    for job in snapshot.get("jobs") or []:
+        jobs.setdefault(job.get("run_id"), []).append(job)
+    runs = snapshot.get("runs") or []
+    for run in runs:
+        if run.get("duration_ms") is not None:
+            listed = jobs.get(run.get("id"))
+            run["duration_ms"] = run_duration(run, listed if listed is not None and len(listed) < 100 else None)
+    for row in snapshot.get("repos") or []:
+        if isinstance(row.get("stats"), dict):
+            row["stats"]["avg_duration_ms"] = average_duration([r for r in runs if r.get("repo") == row.get("name")])
 
 
 def job_entry(repo, run, job):
     return {
         "id": job.get("id"),
         "run_id": job.get("run_id"),
+        "run_attempt": job.get("run_attempt"),
         "repo": repo,
         "workflow": run.get("workflow"),
         "name": job.get("name"),
@@ -715,19 +774,28 @@ def collect(client: Client, cache: dict, credentials: Path) -> dict:
             key = str(run["id"])
             stamp = [raw.get("updated_at"), raw.get("run_attempt"), raw.get("status")]
             cached = job_cache.get(key)
-            jobs = cached["jobs"] if cached and cached.get("stamp") == stamp and run["status"] == "completed" else None
-            if jobs is None and client.low():
-                jobs = cached["jobs"] if cached else None
-            elif jobs is None:
+            # Entries cached before totals were kept are refetched once when they may be partial.
+            reuse = (cached and cached.get("stamp") == stamp and run["status"] == "completed"
+                     and ("total" in cached or whole(cached)))
+            current = cached if reuse else None
+            if current is None and client.low():
+                current = cached
+            elif current is None:
                 try:
                     body = client.get(f"{base}/actions/runs/{run['id']}/jobs?per_page=100&filter=latest")
                     jobs = [j for j in (body.get("jobs") or []) if isinstance(j, dict)]
-                    job_cache[key] = {"stamp": stamp, "jobs": jobs, "at_ms": now_ms()}
+                    total = body.get("total_count")
+                    current = job_cache[key] = {"stamp": stamp, "jobs": jobs, "at_ms": now_ms(),
+                                                "total": total if isinstance(total, int) else None}
                 except (Blocked, Limited, OutOfBudget) as error:
                     run["jobs_detail"] = refused(error, NEEDS["jobs"])["detail"]
-                    jobs = cached["jobs"] if cached else None
+                    current = cached
+            jobs = current["jobs"] if current else None
             live_runs.add(key)
             entries = [job_entry(name, run, job) for job in jobs or []]
+            # A list fetched for an older stamp is shown but never times a run.
+            timed = current is not None and current.get("stamp") == stamp and whole(current)
+            run["duration_ms"] = run_duration(run, entries if timed else None)
             kinds = {job["runner_kind"] for job in entries if job["runner_kind"] != "unknown"}
             run["runner_kind"] = kinds.pop() if len(kinds) == 1 else ("mixed" if kinds else None)
             all_runs.append(run)
@@ -810,11 +878,10 @@ def collect(client: Client, cache: dict, credentials: Path) -> dict:
         done_runs = [r for r in shown if r["status"] == "completed"]
         good = [r for r in done_runs if r["conclusion"] == "success"]
         decided = [r for r in done_runs if r["conclusion"] in ("success", "failure", "timed_out", "startup_failure")]
-        durations = [r["duration_ms"] for r in done_runs if r["duration_ms"] is not None]
         row["stats"] = {
             "runs": len(shown),
             "success_rate": round(len(good) / len(decided), 4) if decided else None,
-            "avg_duration_ms": int(sum(durations) / len(durations)) if durations else None,
+            "avg_duration_ms": average_duration(shown),
         }
         row["routing"] = routing(row, [j for j in all_jobs if j["repo"] == row["name"]])
     keep = {r["id"] for r in recent} | {q["run_id"] for q in queue}
@@ -958,6 +1025,7 @@ def main() -> None:
             snapshot = {k: v for k, v in previous.items()
                         if k not in ("local", "observed_at_ms", "duration_ms", "rate", "errors")}
             snapshot["errors"] = [f"GitHub rate limit: no requests until the backoff ends ({cache.get('backoff_reason')})"]
+            recompute_durations(snapshot)
             snapshot["rate"] = rate(client, cache)
         else:
             snapshot = collect(client, cache, credentials)

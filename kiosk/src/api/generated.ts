@@ -1136,7 +1136,8 @@ export interface components {
       created_ms: number | null;
       /**
        * Format: int64
-       * @description Completed runs: from run start to the last update.
+       * @description Completed runs: from run start to the latest job completion of the latest attempt;
+       *     null while running or when its jobs are not known.
        * @default null
        */
       duration_ms: number | null;

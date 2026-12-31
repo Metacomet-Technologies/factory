@@ -1351,7 +1351,7 @@
           },
           "duration_ms": {
             "default": null,
-            "description": "Completed runs: from run start to the last update.",
+            "description": "Completed runs: from run start to the latest job completion of the latest attempt;\nnull while running or when its jobs are not known.",
             "format": "int64",
             "type": [
               "integer",

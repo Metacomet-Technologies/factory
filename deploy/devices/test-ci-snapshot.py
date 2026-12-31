@@ -42,6 +42,8 @@ class GitHub:
         self.requests = []
         self.etag_hits = 0
         self.limit_runners = False
+        # Extra runs for the factory repository, their jobs and jobs-list totals by run id.
+        self.extra_runs, self.extra_jobs, self.totals = [], {}, {}
         server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
         self.server = server
         self.url = f"http://127.0.0.1:{server.server_address[1]}"
@@ -94,9 +96,11 @@ class GitHub:
             done.append({**queued, "id": 90 + i, "status": "completed", "conclusion": conclusion,
                          "created_at": iso(start), "run_started_at": iso(start),
                          "updated_at": iso(start + (4 + i) * MIN), "head_sha": f"{i}" * 40})
-        return [queued, *done]
+        return [queued, *done, *self.extra_runs]
 
     def jobs(self, run_id):
+        if run_id in self.extra_jobs:
+            return self.extra_jobs[run_id]
         if run_id == 101:
             return [{"id": 1001, "run_id": 101, "name": "check", "status": "queued", "conclusion": None,
                      "labels": ["self-hosted", "factory-linux"], "runner_name": None, "runner_group_name": None,
@@ -181,8 +185,9 @@ class GitHub:
             if rest.startswith("actions/runs/") and rest.endswith("/jobs"):
                 if not readable:
                     return 404, {}, missing
-                jobs = self.jobs(int(rest.split("/")[2]))
-                return 200, {}, {"total_count": len(jobs), "jobs": jobs}
+                run_id = int(rest.split("/")[2])
+                jobs = self.jobs(run_id)
+                return 200, {}, {"total_count": self.totals.get(run_id, len(jobs)), "jobs": jobs[:100]}
             if rest == "actions/variables":
                 if not self.granted:
                     return (403 if repo == "factory" else 404), {"x-accepted-github-permissions": "actions_variables=read"}, denied
@@ -320,7 +325,9 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(len(runs), 4)
         stats = repos["factory"]["stats"]
         self.assertEqual(stats["success_rate"], round(2 / 3, 4))
-        self.assertEqual(stats["avg_duration_ms"], 5 * MIN)
+        # Each run's job finishes 4 min after the run starts; updated_at (4-6 min) is not the end.
+        self.assertEqual({r["id"]: r["duration_ms"] for r in runs}, {101: None, 90: 4 * MIN, 91: 4 * MIN, 92: 4 * MIN})
+        self.assertEqual(stats["avg_duration_ms"], 4 * MIN)
         kinds = {r["id"]: r["runner_kind"] for r in runs}
         self.assertEqual((kinds[90], kinds[91]), ("self_hosted", "github_hosted"))
         routing = repos["factory"]["routing"]["linux"]
@@ -395,6 +402,88 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(after["github_observed_at_ms"], NOW + 4 * MIN)
         self.assertEqual(len(after["runners"]["items"]), len(first["runners"]["items"]))
 
+    def add_late_updated_runs(self):
+        """env-sync run 32183762801: started 2026-08-18T20:42:28Z, updated_at moved to 2026-12-14."""
+        base = self.github.runs()[1]
+        started, updated = "2026-08-18T20:42:28Z", "2026-12-14T11:22:43Z"
+        job = {"run_id": 80, "run_attempt": 1, "name": "sync", "status": "completed", "conclusion": "success",
+               "labels": ["ubuntu-latest"], "runner_name": "GitHub Actions 3", "runner_group_name": "GitHub Actions",
+               "created_at": started, "started_at": "2026-08-18T20:42:31Z", "completed_at": "2026-08-18T20:44:28Z"}
+        self.github.extra_runs = [
+            {**base, "id": 80, "created_at": started, "run_started_at": started, "updated_at": updated},
+            # A run with 150 jobs, of which one page of 100 is returned.
+            {**base, "id": 81, "created_at": iso(NOW - 9 * 60 * MIN), "run_started_at": iso(NOW - 9 * 60 * MIN),
+             "updated_at": iso(NOW - 60 * MIN)},
+            # Every job skipped: nothing ran.
+            {**base, "id": 82, "created_at": iso(NOW - 10 * 60 * MIN), "run_started_at": iso(NOW - 10 * 60 * MIN),
+             "updated_at": iso(NOW - 10 * 60 * MIN + MIN)},
+        ]
+        self.github.extra_jobs = {
+            80: [{**job, "id": 800},
+                 # Skipped and never-run jobs finish "later" but do not end the run.
+                 {**job, "id": 801, "conclusion": "skipped", "runner_name": None,
+                  "started_at": "2026-12-14T11:22:43Z", "completed_at": "2026-12-14T11:22:43Z"},
+                 {**job, "id": 802, "conclusion": "cancelled", "runner_name": None,
+                  "started_at": "2026-08-18T20:42:29Z", "completed_at": "2026-08-18T21:30:00Z"}],
+            81: [{**job, "id": 8100 + i, "run_id": 81, "started_at": iso(NOW - 9 * 60 * MIN),
+                  "completed_at": iso(NOW - 9 * 60 * MIN + 2 * MIN)} for i in range(100)],
+            82: [{**job, "id": 820, "run_id": 82, "conclusion": "skipped", "runner_name": None,
+                  "started_at": iso(NOW - 10 * 60 * MIN), "completed_at": iso(NOW - 10 * 60 * MIN)}],
+        }
+        self.github.totals = {81: 150}
+
+    def test_run_duration_comes_from_jobs_not_updated_at(self):
+        self.add_late_updated_runs()
+        snapshot = self.poll()
+        durations = {r["id"]: r["duration_ms"] for r in snapshot["runs"]}
+        # 20:42:28 to 20:44:28, not 117.6 days to updated_at.
+        self.assertEqual(durations[80], 2 * MIN)
+        self.assertIsNone(durations[81])  # partial job list
+        self.assertIsNone(durations[82])  # no job ran
+        stats = {r["name"]: r for r in snapshot["repos"]}["factory"]["stats"]
+        self.assertEqual(stats["avg_duration_ms"], (3 * 4 * MIN + 2 * MIN) // 4)
+
+    def test_stored_readings_are_recomputed(self):
+        self.add_late_updated_runs()
+        self.poll()
+        state = self.root / "var/lib/factory-devices"
+        cache_path = state / "ci-cache.json"
+        # The cache as the previous collector left it: no totals.
+        cache = json.loads(cache_path.read_text())
+        for entry in cache["jobs"].values():
+            entry.pop("total")
+        cache_path.write_text(json.dumps(cache))
+        self.github.requests.clear()
+        refreshed = self.poll(NOW + MIN)
+        fetched = {p.split("/")[6] for _, p, _ in self.github.requests if p.endswith("/jobs?per_page=100&filter=latest")}
+        # Only the list that may be partial (100 jobs) and the unfinished run are fetched again.
+        self.assertEqual(fetched, {"81", "101"})
+        self.assertEqual({r["id"]: r["duration_ms"] for r in refreshed["runs"]}[80], 2 * MIN)
+        self.assertIsNone({r["id"]: r["duration_ms"] for r in refreshed["runs"]}[81])
+
+        # ci.json as the previous collector wrote it: durations to updated_at, jobs without attempts.
+        published = json.loads((state / "ci.json").read_text())
+        for run in published["runs"]:
+            if run["status"] == "completed":
+                run["duration_ms"] = run["updated_ms"] - run["started_ms"]
+        for job in published["jobs"]:
+            job.pop("run_attempt")
+        factory = {r["name"]: r for r in published["repos"]}["factory"]
+        factory["stats"]["avg_duration_ms"] = 12_345_678_901
+        (state / "ci.json").write_text(json.dumps(published))
+        # A rate-limit backoff republishes that reading: its durations are recomputed from its jobs.
+        cache = json.loads(cache_path.read_text())
+        cache.update(backoff_until_ms=NOW + 30 * MIN, backoff_reason="test")
+        cache_path.write_text(json.dumps(cache))
+        self.github.requests.clear()
+        held = self.poll(NOW + 2 * MIN)
+        self.assertEqual(self.github.requests, [])
+        durations = {r["id"]: r["duration_ms"] for r in held["runs"]}
+        # Run 81's stored value cannot be checked against one page of its jobs: cleared, not guessed.
+        self.assertEqual((durations[80], durations[90], durations[81], durations[82]), (2 * MIN, 4 * MIN, None, None))
+        self.assertEqual({r["name"]: r for r in held["repos"]}["factory"]["stats"]["avg_duration_ms"],
+                         (3 * 4 * MIN + 2 * MIN) // 4)
+
     def test_missing_credentials_and_unreachable_github_still_publish(self):
         for name in ("github-app.pem", "github-app-id", "github-app-installation-id"):
             (self.credentials / name).unlink()
@@ -430,6 +519,26 @@ class HelperTest(unittest.TestCase):
         self.assertIsNone(ci.iso_ms("yesterday"))
         self.assertEqual(ci.iso_ms("2026-12-31T17:20:00Z"), NOW)
         self.assertEqual(ci.iso_ms("2026-12-31T17:20:00.000+00:00"), NOW)
+
+    def test_run_duration_uses_the_latest_attempts_jobs_that_ran(self):
+        ci = self.ci
+        job = lambda attempt, start, end, **extra: {"run_attempt": attempt, "status": "completed", "conclusion": "success",
+                                                    "runner_name": "r", "started_ms": start, "completed_ms": end, **extra}
+        # Re-run of failed jobs: attempt 1's passing job stays in the latest list but is not this attempt.
+        rerun = [job(1, 0, 10 * MIN), job(2, 60 * MIN, 65 * MIN)]
+        self.assertEqual(ci.run_duration({"status": "completed", "attempt": 2, "started_ms": 59 * MIN}, rerun), 6 * MIN)
+        self.assertEqual(ci.run_duration({"status": "completed", "attempt": 2, "started_ms": None}, rerun), 5 * MIN)
+        self.assertEqual(ci.run_duration({"status": "completed", "attempt": None, "started_ms": None}, rerun), 65 * MIN)
+        done = {"status": "completed", "attempt": 1, "started_ms": 0}
+        self.assertIsNone(ci.run_duration({**done, "status": "in_progress"}, [job(1, 0, MIN)]))
+        self.assertIsNone(ci.run_duration(done, None))
+        self.assertIsNone(ci.run_duration(done, []))
+        self.assertIsNone(ci.run_duration(done, [job(1, 0, MIN), job(1, MIN, None, status="in_progress")]))
+        self.assertIsNone(ci.run_duration(done, [job(1, 0, None)]))
+        self.assertIsNone(ci.run_duration({**done, "started_ms": 2 * MIN}, [job(1, 0, MIN)]))
+        self.assertEqual(ci.run_duration(done, [job(1, 0, MIN), job(1, 0, 9 * MIN, conclusion="skipped")]), MIN)
+        self.assertEqual(ci.average_duration([{**done, "duration_ms": MIN}, {**done, "duration_ms": None},
+                                              {**done, "status": "in_progress", "duration_ms": 9 * MIN}]), MIN)
 
     def test_candidates_respect_labels_groups_public_repos_and_workflows(self):
         ci = self.ci

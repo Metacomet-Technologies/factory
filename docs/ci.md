@@ -25,10 +25,27 @@ Slack alert, `ci:stuck_queue` ([alerts](alerts.md#alerts)).
 
 factory-api never reads the GitHub App key.
 
+## Run duration
+
+A completed run's `duration_ms` runs from its `run_started_at` (which a re-run
+resets) to the latest `completed_at` among the latest attempt's jobs. Without
+`run_started_at`, the earliest job start is used. Skipped jobs and jobs never
+given a runner don't count. GitHub moves a run's `updated_at` long after the run
+ends (env-sync run 32183762801 started 2026-08-18 and was updated on
+2026-12-14), so `updated_at` never ends a run. A run that is unfinished, has no
+known or only a partial job list (over 100 jobs), or has no usable job
+completion gets `null`, shown as "—". Such runs stay out of `avg_duration_ms`.
+
+Durations are not stored anywhere: the collector recomputes them every poll
+from the job lists in `ci-cache.json`, and `ci.db` holds jobs and queue
+samples, never run durations. A reading republished during a rate-limit backoff
+is recomputed from its own jobs. A cached job list that may be partial
+(exactly 100 jobs, saved before totals were kept) is fetched again once.
+
 ## Request budget
 
 Run lists use `If-None-Match`, so unchanged lists cost no rate limit. Jobs are
-refetched only for runs whose `updated_at` changed. The collector stops at
+refetched only for runs whose `updated_at`, attempt or status changed. The collector stops at
 2400 counted requests in a rolling hour and, below 300 remaining, refreshes
 only runners and groups. A primary or secondary rate limit backs off until the
 reset or `Retry-After`, and the snapshot republishes the last reading with

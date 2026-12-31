@@ -232,7 +232,8 @@ pub struct CiRun {
     pub created_ms: Option<i64>,
     pub started_ms: Option<i64>,
     pub updated_ms: Option<i64>,
-    /// Completed runs: from run start to the last update.
+    /// Completed runs: from run start to the latest job completion of the latest attempt;
+    /// null while running or when its jobs are not known.
     pub duration_ms: Option<i64>,
     /// `self_hosted`, `github_hosted`, `blacksmith`, `mixed`, or null before jobs are known.
     pub runner_kind: Option<String>,
