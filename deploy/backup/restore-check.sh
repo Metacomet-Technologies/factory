@@ -11,8 +11,8 @@ temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT
 check() {
     local directory=$1 name=$2 latest
-    if [[ ${name##*/} == atuin && ! -e "$directory" && ! -L "$directory" ]]; then
-        printf 'Skipping atuin: no archive tree yet: %s\n' "$directory"
+    if [[ " ${OPTIONAL_DBS[*]-} " == *" ${name##*/} "* && ! -e "$directory" && ! -L "$directory" ]]; then
+        printf 'Skipping %s: no archive tree yet: %s\n' "${name##*/}" "$directory"
         return 0
     fi
     latest=$(find "$directory" -maxdepth 1 -type f -name '*.db.zst' -printf '%f\n' | LC_ALL=C sort | tail -n 1)

@@ -92,6 +92,10 @@ def status(path, operation, args):
     publish(path)
 
 
+# nodes.conf OPTIONAL_DBS: created at runtime, so their archive tree may not exist yet.
+OPTIONAL = ("atuin", "ci")
+
+
 def prune(root, names):
     today = dt.datetime.now(dt.timezone.utc).date()
     trees = []
@@ -99,8 +103,8 @@ def prune(root, names):
         directory = root / name
         if root.is_symlink() or directory.is_symlink():
             raise ValueError(f"Refusing symlink tree: {directory}")
-        if name == "atuin" and not directory.exists():
-            print("Skipping atuin: no archive tree yet")
+        if name in OPTIONAL and not directory.exists():
+            print(f"Skipping {name}: no archive tree yet")
             continue
         copies = []
         for path in directory.glob("*.db.zst"):

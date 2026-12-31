@@ -76,3 +76,14 @@ curl -fsS http://127.0.0.1:8080/v1/ci | python3 -m json.tool | head -40
 
 Rollback with the devices snapshot removes the CI files and disables the timer;
 `ci.json`, `ci-cache.json` and `ci.db` can remain as data.
+
+## Backup
+
+The nightly [SQLite backup](backups.md) on factory-gpu includes `ci.db` as
+`ci`, like `requests.db`: a verified local snapshot in
+`/var/backups/factory-db/factory-gpu/ci/`, the age-encrypted R2 copy at
+`v1/daily/factory-gpu/ci/`, the optional factory-console replica, and
+restore checks. Until factory-api has created `ci.db`, the backup logs
+`Skipping ci` and backs up everything else; the next run after it exists
+includes it. `ci.json` and `ci-cache.json` are not backed up: the collector
+rebuilds them from GitHub within a few polls.

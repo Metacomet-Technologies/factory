@@ -137,7 +137,7 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
     threads = []
     environments = {}
     try:
-        for host, names in (("factory-gpu", ["meter", "requests", "pricing", "ups-control", "atuin"]),):
+        for host, names in (("factory-gpu", ["meter", "requests", "pricing", "ups-control", "atuin", "ci"]),):
             peer = "factory-console" if host == "factory-gpu" else "factory-gpu"
             env = dict(os.environ, BACKUP_HOST=host, BACKUP_TRANSPORT="local",
                        LOCAL_ROOT=str(root / "local"),
@@ -236,7 +236,7 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
         fresh_directory = Path(ssh_snapshot["LOCAL_ROOT"]) / "factory-gpu" / "freshly-added"
         assert fresh_directory.stat().st_mode & 0o777 == 0o750
         assert grp.getgrgid(fresh_directory.stat().st_gid).gr_name == PRIMARY_GROUP
-        print("PASS: five live WAL snapshots including Atuin, integrity, zstd, checksum, local/replica retention; retired relay-pull archives untouched")
+        print("PASS: six live WAL snapshots including Atuin and CI history, integrity, zstd, checksum, local/replica retention; retired relay-pull archives untouched")
     finally:
         stop.set()
         for thread in threads:
@@ -277,17 +277,17 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
     live_files = {path: hashlib.sha256(path.read_bytes()).digest() for path in root.glob("*.db*")}
     for env in environments.values():
         output = run("restore-check.sh", env, "all")
-        assert output.count("integrity_check=ok") == 5, output
-        assert output.count('odd"table: 3 rows') == 5, output
+        assert output.count("integrity_check=ok") == 6, output
+        assert output.count('odd"table: 3 rows') == 6, output
         assert "relay-pull" not in output, output
     assert all(hashlib.sha256(path.read_bytes()).digest() == digest for path, digest in live_files.items())
     assert all(path.read_bytes() == data for path, data in retired_relay.items())
     print("PASS: restore-check reports every table, ignores retired relay-pull archives, and never changes live databases")
 
-    # Before activation, Atuin has neither a live DB nor an archive tree.
-    with tempfile.TemporaryDirectory(prefix="backup-before-atuin-") as missing_temp:
+    # Before their services create them, Atuin and ci.db have neither a live DB nor an archive tree.
+    with tempfile.TemporaryDirectory(prefix="backup-before-optional-") as missing_temp:
         missing = Path(missing_temp)
-        pending = dict(gpu, ATUIN_DB=str(missing / "not-created.db"),
+        pending = dict(gpu, ATUIN_DB=str(missing / "not-created.db"), CI_DB=str(missing / "ci-not-created.db"),
                        LOCAL_ROOT=str(missing / "local"),
                        PEER_REPLICA_ROOT=str(missing / "replica"),
                        STATUS_FILE=str(missing / "status.json"))
@@ -296,31 +296,41 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
             for name in names:
                 seed(tree / name)
         output = run("factory-backup.sh", pending)
-        assert "Skipping atuin" in output, output
-        assert not Path(pending["ATUIN_DB"]).exists()
+        assert "Skipping atuin: database not created yet" in output, output
+        assert "Skipping ci: database not created yet" in output, output
+        assert not Path(pending["ATUIN_DB"]).exists() and not Path(pending["CI_DB"]).exists()
         status = json.loads(Path(pending["STATUS_FILE"]).read_text())
         assert set(status) == set(names) | {"peer"}
         assert all(value["error"] is None for value in status.values())
         receiver = dict(console, REPLICA_ROOT=pending["PEER_REPLICA_ROOT"])
-        # Re-seed expired replicas: receiver retention must not stall on Atuin.
+        # Re-seed expired replicas: receiver retention must not stall on Atuin or ci.
         for name in names:
             seed(missing / "replica" / "factory-gpu" / name)
-        run("factory-backup.sh", receiver, "--prune-replica")
+        output = run("factory-backup.sh", receiver, "--prune-replica")
+        assert "Skipping ci: no archive tree yet" in output, output
         for tree in (missing / "local" / "factory-gpu", missing / "replica" / "factory-gpu"):
-            assert not (tree / "atuin").exists()
+            assert not (tree / "atuin").exists() and not (tree / "ci").exists()
             for name in names:
                 assert len(list((tree / name).glob("*.db.zst"))) == len(expected_days)
         assert run("restore-check.sh", pending, "local").count("integrity_check=ok") == 4
         assert run("restore-check.sh", receiver, "replica").count("integrity_check=ok") == 4
-        corrupt = missing / "corrupt-atuin.db"
+        corrupt = missing / "corrupt.db"
         corrupt.write_text("not sqlite")
-        run("factory-backup.sh", dict(pending, ATUIN_DB=str(corrupt)), success=False)
-        # Activation is picked up on the next backup without changing config.
-        pending["ATUIN_DB"] = gpu["ATUIN_DB"]
-        run("factory-backup.sh", pending)
+        # Once a file exists it must back up: a corrupt one fails the whole run.
+        run("factory-backup.sh", dict(pending, CI_DB=str(corrupt)), success=False)
+        # factory-api creating ci.db is picked up on the next backup without changing config.
+        pending["CI_DB"] = gpu["CI_DB"]
+        output = run("factory-backup.sh", pending)
+        assert "Skipping ci" not in output and "Skipping atuin" in output, output
+        assert set(json.loads(Path(pending["STATUS_FILE"]).read_text())) == set(names) | {"ci", "peer"}
         assert run("restore-check.sh", pending, "local").count("integrity_check=ok") == 5
         assert run("restore-check.sh", receiver, "replica").count("integrity_check=ok") == 5
-    print("PASS: absent Atuin is logged and skipped; other backups and both retention paths continue; activation resumes automatically")
+        run("factory-backup.sh", dict(pending, ATUIN_DB=str(corrupt)), success=False)
+        pending["ATUIN_DB"] = gpu["ATUIN_DB"]
+        run("factory-backup.sh", pending)
+        assert run("restore-check.sh", pending, "local").count("integrity_check=ok") == 6
+        assert run("restore-check.sh", receiver, "replica").count("integrity_check=ok") == 6
+    print("PASS: absent Atuin and ci.db are logged and skipped; other backups and both retention paths continue; each joins automatically once created")
 
     env = environments["factory-gpu"]
     trees = [root / "local" / "factory-gpu", root / "factory-console" / "replica" / "factory-gpu"]
@@ -350,7 +360,7 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
     assert "ERROR: Peer push to factory-console failed" in output, output
     assert all(path.exists() for path in replica_files)
     status = json.loads(Path(env["STATUS_FILE"]).read_text())
-    for name in ("meter", "requests", "pricing", "ups-control", "atuin"):
+    for name in ("meter", "requests", "pricing", "ups-control", "atuin", "ci"):
         copies = sorted((trees[0] / name).glob("*.db.zst"))
         assert len(copies) == len(expected_days), copies
         assert copies[-1].name.startswith(today.strftime("%Y%m%d")), copies[-1]
@@ -387,11 +397,11 @@ with tempfile.TemporaryDirectory(prefix="factory-backup-test ' ") as temp:
         assert not (alone / "peer-contact").exists()
         assert not any((alone / name).exists() for name in ("home", "replica", "peer-replica"))
         status = json.loads((alone / "status.json").read_text())
-        assert set(status) == {"meter", "requests", "pricing", "ups-control", "atuin"}
+        assert set(status) == {"meter", "requests", "pricing", "ups-control", "atuin", "ci"}
         assert all(value["error"] is None and value["integrity"] == "ok" for value in status.values())
-        assert run("restore-check.sh", solo, "local").count("integrity_check=ok") == 5
+        assert run("restore-check.sh", solo, "local").count("integrity_check=ok") == 6
         output = run("restore-check.sh", solo, "all")
-        assert output.count("integrity_check=ok") == 5 and "Peer replication disabled" in output
+        assert output.count("integrity_check=ok") == 6 and "Peer replication disabled" in output
         assert not (alone / "peer-contact").exists()
     print("PASS: default no-peer run makes verified, retained local snapshots with no ssh/runuser, replica or known_hosts; restore-check passes")
 
@@ -734,9 +744,9 @@ chmod 0755 "$python"
         (fixture / "etc/systemd/system").mkdir(parents=True)
         databases = ("srv/factory/meter/meter.db", "var/lib/factory-api/requests.db",
                      "var/lib/factory-api/pricing.db", "var/lib/factory-ups-control/audit.db",
-                     "var/lib/atuin/atuin.db")
+                     "var/lib/atuin/atuin.db", "var/lib/factory-api/ci.db")
         for path in databases:
-            if scenario == "missing-atuin" and path == "var/lib/atuin/atuin.db":
+            if scenario == "missing-optional" and path in ("var/lib/atuin/atuin.db", "var/lib/factory-api/ci.db"):
                 continue
             db = fixture / path
             db.parent.mkdir(parents=True, exist_ok=True)
@@ -749,7 +759,7 @@ chmod 0755 "$python"
                 db.commit()
             name = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S.000000000Z.db.zst")
             # The retired relay-pull archive stays on disk; nothing checks or needs its DB.
-            for db in ("meter", "requests", "pricing", "ups-control", "atuin", "relay-pull"):
+            for db in ("meter", "requests", "pricing", "ups-control", "atuin", "ci", "relay-pull"):
                 directory = fixture / "var/backups/factory-db/factory-gpu" / db
                 directory.mkdir(parents=True)
                 subprocess.run(["zstd", "-q", str(sample), "-o", str(directory / name)], check=True)
@@ -813,7 +823,7 @@ chmod 0755 "$python"
         return all(call.split()[0] in ("show", "is-enabled", "is-active") for call in calls)
 
     with tempfile.TemporaryDirectory(prefix="backup-installer-") as install_temp:
-        for scenario in ("new", "existing", "missing-group", "console", "symlink", "missing-atuin", "r2-enabled"):
+        for scenario in ("new", "existing", "missing-group", "console", "symlink", "missing-optional", "r2-enabled"):
             host = "factory-console" if scenario == "console" else "factory-gpu"
             fixture, artifact, env = make_fixture(Path(install_temp), scenario, host=host,
                                                   peer_tools=scenario == "console")
@@ -848,7 +858,7 @@ chmod 0755 "$python"
                 snapshots.append(snapshot)
                 enabled = scenario not in ("missing-group", "console")
                 assert published.exists() == enabled
-                assert (snapshot / "published-status.created").exists() == (scenario in ("new", "missing-atuin", "r2-enabled") and attempt == 0)
+                assert (snapshot / "published-status.created").exists() == (scenario in ("new", "missing-optional", "r2-enabled") and attempt == 0)
                 if enabled:
                     assert published.read_bytes() == status.read_bytes()
                     assert published.stat().st_mode & 0o777 == 0o640
@@ -856,8 +866,9 @@ chmod 0755 "$python"
                     assert f"root\tfactory-api\t{published.parent}\n" in (fixture / "owners").read_text()
                 if scenario == "missing-group":
                     assert "factory-api group is missing" in output
-                if scenario == "missing-atuin":
+                if scenario == "missing-optional":
                     assert "Skipping atuin: database not created yet" in output
+                    assert "Skipping ci: database not created yet" in output
                 if scenario == "r2-enabled":
                     assert r2_config.read_text() == r2_contents
                     assert r2_config.stat().st_mode & 0o777 == 0o644
@@ -894,7 +905,7 @@ chmod 0755 "$python"
                 assert (published.parent / "keep").read_text() == "administrator file"
             assert status.read_text() == '{"meter":{"error":"current status"}}\n'
             assert home.stat().st_mode & 0o777 == 0o700
-        print("PASS: installer publishes immediately, permits absent Atuin, reruns safely, preserves enabled r2.conf, skips missing groups, refuses symlinks; gpu needs no ssh/tailscale/replica/known_hosts; console stays a receiver; rollback preserves r2.conf and removes only newly created directory")
+        print("PASS: installer publishes immediately, permits absent Atuin and ci.db, reruns safely, preserves enabled r2.conf, skips missing groups, refuses symlinks; gpu needs no ssh/tailscale/replica/known_hosts; console stays a receiver; rollback preserves r2.conf and removes only newly created directory")
 
         # --check-only is read-only, including with an active timer and a failed service.
         fixture, artifact, env = make_fixture(Path(install_temp), "check-only")
@@ -944,7 +955,7 @@ chmod 0755 "$python"
         fixture, artifact, env = make_fixture(Path(install_temp), "full", runtime=False, snapshots=True)
         output = install(dict(env, FAKE_SERVICE_ACTIVE="failed"), "")
         assert "Immediate backup and local restore-check passed; factory-backup.timer is enabled and started." in output, output
-        assert output.count("integrity_check=ok") == 5
+        assert output.count("integrity_check=ok") == 6
         assert (fixture / "runtime.log").read_text() == "install\n"
         writes = [call for call in systemctl_calls(fixture)
                   if call.split()[0] not in ("show", "is-enabled", "is-active", "list-timers")]

@@ -76,8 +76,8 @@ names=()
 for index in "${!DBS[@]}"; do
     entry=${DBS[index]}
     name=${entry%%:*} db=${entry#*:}
-    if [[ $name == atuin && ! -e "$db" && ! -L "$db" ]]; then
-        printf 'Skipping atuin: database not created yet: %s\n' "$db"
+    if [[ " ${OPTIONAL_DBS[*]-} " == *" $name "* && ! -e "$db" && ! -L "$db" ]]; then
+        printf 'Skipping %s: database not created yet: %s\n' "$name" "$db"
         unset 'DBS[index]'
         continue
     fi

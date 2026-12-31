@@ -15,9 +15,14 @@ sidecar. Failed snapshots never become successful status entries. The databases 
 - factory-gpu: `meter`, `/srv/factory/meter/meter.db`; `requests`,
   `/var/lib/factory-api/requests.db`; `pricing`,
   `/var/lib/factory-api/pricing.db`; `ups-control`,
-  `/var/lib/factory-ups-control/audit.db`; and `atuin`,
-  `/var/lib/atuin/atuin.db`. Follow the [Atuin handoff](agent-host-handoff.md)
-  before updating backup configuration. The Atuin DB must exist first.
+  `/var/lib/factory-ups-control/audit.db`; `atuin`,
+  `/var/lib/atuin/atuin.db`; and `ci`, `/var/lib/factory-api/ci.db` (CI
+  history, see [CI](ci.md#backup)). Follow the [Atuin handoff](agent-host-handoff.md)
+  before updating backup configuration. `atuin` and `ci` are `OPTIONAL_DBS`:
+  their services create them at runtime, so until the file exists the run logs
+  `Skipping <name>` and backs up the rest; restore checks and retention skip
+  them until their archive tree exists. Once the file exists it is backed up
+  like any other DB, and a failed snapshot fails the run.
   relay-pull was retired on Dec 30, 2026 and is no longer backed up. Its old
   archive tree, `<host>/relay-pull/` with its `media/` mirror, stays on disk
   and in R2 until its normal expiry: no run snapshots, prunes or

@@ -23,7 +23,7 @@ on_error() {
 }
 trap 'on_error $LINENO' ERR
 # Ignore development overrides during installation; r2.conf still applies.
-unset BACKUP_CONFIG BACKUP_HOST BACKUP_HOME LOCAL_ROOT STATUS_FILE PUBLISHED_STATUS REPLICA_ROOT PEER_REPLICA_ROOT METER_DB REQUESTS_DB PRICING_DB UPS_CONTROL_DB ATUIN_DB BACKUP_TRANSPORT \
+unset BACKUP_CONFIG BACKUP_HOST BACKUP_HOME LOCAL_ROOT STATUS_FILE PUBLISHED_STATUS REPLICA_ROOT PEER_REPLICA_ROOT METER_DB REQUESTS_DB PRICING_DB UPS_CONTROL_DB ATUIN_DB CI_DB BACKUP_TRANSPORT \
     R2_ENABLED R2_ENDPOINT R2_BUCKET R2_PYTHON R2_RECIPIENT_FILE PEER_PUSH_ENABLED
 # shellcheck source=deploy/backup/nodes.conf
 source "$here/nodes.conf"
@@ -55,8 +55,8 @@ if (( peer )); then
         problems+=('tailscaled.service is not active (PEER_PUSH_ENABLED=1); fix: sudo systemctl enable --now tailscaled.service, or set PEER_PUSH_ENABLED=0 in /etc/factory-backup/r2.conf')
 fi
 for entry in "${DBS[@]}"; do
-    if [[ ${entry%%:*} == atuin && ! -e ${entry#*:} && ! -L ${entry#*:} ]]; then
-        printf 'Skipping atuin: database not created yet: %s\n' "${entry#*:}"
+    if [[ " ${OPTIONAL_DBS[*]-} " == *" ${entry%%:*} "* && ! -e ${entry#*:} && ! -L ${entry#*:} ]]; then
+        printf 'Skipping %s: database not created yet: %s\n' "${entry%%:*}" "${entry#*:}"
         continue
     fi
     [[ -f ${entry#*:} ]] || problems+=("Database missing: ${entry#*:}; deploy its service first.")
