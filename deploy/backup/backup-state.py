@@ -93,7 +93,7 @@ def status(path, operation, args):
 
 
 # nodes.conf OPTIONAL_DBS: created at runtime, so their archive tree may not exist yet.
-OPTIONAL = ("atuin", "ci")
+OPTIONAL = ("atuin", "ci", "history")
 
 
 def prune(root, names):

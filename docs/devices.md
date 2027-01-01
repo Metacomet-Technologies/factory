@@ -87,8 +87,8 @@ batches of 1000 only after their hour's rollup is committed; hourly rows stay.
 At startup factory-api reloads the last 24 h into memory before any collector
 runs, so `1h` and `24h` resume after a restart. `7d` and `30d` read the hourly
 rollups. Each `*_since_ms` is the oldest stored sample, or the oldest stored hour
-once raw rows of that hour are gone. The nightly backup includes `history.db`
-as `history`.
+once raw rows of that hour are gone. The nightly
+[SQLite backup](backups.md) includes `history.db` as `history`.
 
 ## Schema
 

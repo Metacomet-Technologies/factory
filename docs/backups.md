@@ -16,9 +16,12 @@ sidecar. Failed snapshots never become successful status entries. The databases 
   `/var/lib/factory-api/requests.db`; `pricing`,
   `/var/lib/factory-api/pricing.db`; `ups-control`,
   `/var/lib/factory-ups-control/audit.db`; `atuin`,
-  `/var/lib/atuin/atuin.db`; and `ci`, `/var/lib/factory-api/ci.db` (CI
-  history, see [CI](ci.md#backup)). Follow the [Atuin handoff](agent-host-handoff.md)
-  before updating backup configuration. `atuin` and `ci` are `OPTIONAL_DBS`:
+  `/var/lib/atuin/atuin.db`; `ci`, `/var/lib/factory-api/ci.db` (CI
+  history, see [CI](ci.md#backup)); and `history`,
+  `/var/lib/factory-api/history.db` (per-node series, filesystem use and deploy
+  events, see [devices](devices.md#persisted-series)). Follow the
+  [Atuin handoff](agent-host-handoff.md) before updating backup configuration.
+  `atuin`, `ci` and `history` are `OPTIONAL_DBS`:
   their services create them at runtime, so until the file exists the run logs
   `Skipping <name>` and backs up the rest; restore checks and retention skip
   them until their archive tree exists. Once the file exists it is backed up

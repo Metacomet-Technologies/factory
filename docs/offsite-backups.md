@@ -29,6 +29,7 @@ or a separately evaluated Litestream deployment.
 | ups-control | factory-gpu | `/var/lib/factory-ups-control/audit.db` | yes | yes: action audit, confirmations, cooldowns and notification state | 26 h for history; daily snapshots | snapshot-to-R2 | Restore with control disabled and reconcile physical actions first. A fresher asynchronous copy alone cannot make physical-action replay safe. |
 | atuin | factory-gpu, conditional on activation | `/var/lib/atuin/atuin.db` | yes in config; skipped if not created | no for history, assuming clients retain full encrypted history; yes for account/sync metadata | 26 h for server state; daily snapshots | snapshot-to-R2 | Cheap server recovery; no continuous replication needed for a client-encrypted sync hub. Client retention is an assumption to confirm in the drill. |
 | ci | factory-gpu | `/var/lib/factory-api/ci.db` | yes; skipped until factory-api creates it | yes: GitHub Actions job history (400 days) and queue samples (30 days) behind /ci usage and history | 26 h; daily snapshots | snapshot-to-R2 | The collector reads only each repository's latest 20 runs, so older job history cannot be recollected from GitHub. |
+| history | factory-gpu | `/var/lib/factory-api/history.db` | yes; skipped until factory-api creates it | yes: per-node series (PiKVM, Mac mini, console platform, factory-gpu monitoring), filesystem use and deploy events; raw 7 days, hourly kept | 26 h; daily snapshots | snapshot-to-R2 | Past readings cannot be recollected; losing a day only shortens charts. |
 | meter-v0 | factory-gpu | `/var/backups/factory-db/factory-gpu/meter-v0/` | no; separate later ticket, outside `DBS`, pruning and restore checks | yes: immutable historical archive | zero further loss after a verified one-time copy | snapshot-to-R2 | Upload every approved archive generation once, keep indefinitely, and include in restore drills after that import. |
 
 The live inventory comes from [nodes.conf](../deploy/backup/nodes.conf), not
@@ -126,8 +127,8 @@ for daily peak/expiry overlap and 5 GB total for the immutable archive:
 an archive above that limit needs a separately reviewed multipart design, not
 silent truncation. Measure aggregate archive size before accepting this estimate.
 This estimate includes dispatch and meter-v0 from the later tickets. This
-activation covers at most six daily DBs: ci (small) in place of the
-estimate's dispatch.
+activation covers at most seven daily DBs: ci and history (both small) in
+place of the estimate's dispatch.
 
 [R2 pricing](https://developers.cloudflare.com/r2/pricing/), retrieved
 **2026-10-25**: Standard storage USD 0.015/GB-month, Class A USD 4.50/million,
@@ -594,7 +595,7 @@ gpu-ssh 'sudo test ! -e /run/factory-r2-drill/identity.txt' </dev/null
 Check that each selected stamp matches a successful upload from step 4. Avoid a
 scheduled backup during this drill. Require both checksum checks and
 `factory-gpu/<db>: integrity_check=ok` for meter, requests, pricing, ups-control,
-and atuin and ci if present. Record keys, checksums, versions, and results without DB
+and atuin, ci and history if present. Record keys, checksums, versions, and results without DB
 contents. If delivery fails before the trap is installed, delete the tmpfs
 identity immediately. This GPU drill is authorized for activation. Use a clean
 recovery workstation for a compromise investigation.
