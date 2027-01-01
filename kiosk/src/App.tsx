@@ -29,7 +29,7 @@ import { CiSection } from "./components/ci";
 import { parseAmbient } from "./ambient/mode";
 import { startAmbientPerf } from "./ambient/perf";
 import { AmbientScene } from "./ambient/scene";
-import { ciStatus, passRate, runsToday } from "./lib/ci";
+import { ciStatus, dailyQuery, passRate, runsToday } from "./lib/ci";
 import { machineStatus } from "./lib/devices";
 import { pulse } from "./lib/motion";
 import { freshStatus, networkBadge } from "./lib/network";
@@ -230,6 +230,10 @@ export default function App() {
   const pricing = useApi("/v1/pricing", "", live.pricingRevision + live.snapshotRevision);
   // The overview's CI tile; /ci reads its own copy.
   const ci = useApi("/v1/ci", "", live.snapshotRevision, { enabled: path === "/" });
+  // The true 7-day pass rate from ci.db, for the CI card, the banner and the insight.
+  const ciDaily = useApi("/v1/ci/daily", dailyQuery("7d"), live.snapshotRevision, {
+    enabled: path === "/",
+  });
   const deviceRevision = live.devicesRevision + live.snapshotRevision;
   const devices = useApi("/v1/devices", "", deviceRevision);
   // Remote devices use the templated OpenAPI paths; factory-gpu keeps its literal ones.
@@ -348,7 +352,11 @@ export default function App() {
   const overview = (now: number) => {
     const fleetMachines = machines(now);
     const gpuAssessment = gpuStatus(gpu, live.gpu, alerts.data, now);
-    const ciAssessment = ci.data ? ciStatus(ci.data, now) : ci.error ? ciStatus(null, now) : null;
+    const ciAssessment = ci.data
+      ? ciStatus(ci.data, now, ciDaily.data)
+      : ci.error
+        ? ciStatus(null, now, null)
+        : null;
     const upsLabel = upsState({ current: upsCurrent, now });
     const upsAssessment = upsStatus(upsLabel, upsCurrent);
     const badge = networkBadge(freshStatus(network.data, now));
@@ -374,7 +382,7 @@ export default function App() {
         assessment ? [{ name, href, assessment, machine: false }] : [],
       ),
     ];
-    const rate = ci.data ? passRate(ci.data.runs, now).percent : null;
+    const rate = passRate(ciDaily.data).percent;
     return {
       fleetMachines,
       gpuAssessment,
@@ -388,7 +396,7 @@ export default function App() {
       banner: rollup(items),
       insight: insight({
         machines: fleetMachines.map((machine) => machine.assessment),
-        ciRunsToday: ci.data ? runsToday(ci.data.runs, now) : null,
+        ciRunsToday: ciDaily.data ? runsToday(ciDaily.data, now) : null,
         ciPass: rate,
         requests: usageDay.data ? usageDay.data.totals.requests : null,
       }),
@@ -594,7 +602,13 @@ export default function App() {
                       icon={<Cpu />}
                       index={1}
                     />
-                    <CiSection resource={ci} assessment={view.ciAssessment} now={now} index={2} />
+                    <CiSection
+                      resource={ci}
+                      daily={ciDaily.data}
+                      assessment={view.ciAssessment}
+                      now={now}
+                      index={2}
+                    />
                     <RequestsSection
                       day={usageDay}
                       week={usageWeek}

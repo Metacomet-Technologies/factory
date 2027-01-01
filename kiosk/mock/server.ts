@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { ciFixtures } from "./ci-fixtures.ts";
+import { ciDailyFixture, ciFixtures } from "./ci-fixtures.ts";
 import { fixtures } from "./fixtures.ts";
 import { networkFixtures, siteFixtures, type NetworkMode } from "./site-fixtures.ts";
 import type {
@@ -126,6 +126,7 @@ createServer((request, response) => {
     (url.pathname === "/v1/ci/history" &&
       range !== null &&
       !["1h", "24h", "7d", "30d"].includes(range)) ||
+    (url.pathname === "/v1/ci/daily" && range !== null && !["24h", "7d", "30d"].includes(range)) ||
     (url.pathname === "/v1/network/speed-tests" &&
       range !== null &&
       !["24h", "7d", "30d"].includes(range))
@@ -175,6 +176,7 @@ createServer((request, response) => {
     },
     "/v1/ci": ci.view,
     "/v1/ci/history": ci.history,
+    "/v1/ci/daily": ciDailyFixture((range ?? "7d") as "24h" | "7d" | "30d"),
     "/control/v1/state": site.control,
     "/control/v1/audit": { rows: site.control.audit },
   };

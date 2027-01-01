@@ -1,6 +1,6 @@
 import { ArrowUpRight, Workflow } from "lucide-react";
 import type { Resource } from "../api/client";
-import type { CiView } from "../api/types";
+import type { CiDaily, CiView } from "../api/types";
 import { passRate, runsPerDay, waitingJobs } from "../lib/ci";
 import { ms } from "../lib/format";
 import type { Assessment } from "../lib/status";
@@ -58,25 +58,27 @@ export function RunsPerDay({ days }: { days: ReturnType<typeof runsPerDay> }) {
 }
 
 /**
- * Overview card: CI's status, the 7-day pass rate, what is waiting for a runner and runs per
- * day. Computed from the snapshot's latest 10 runs per repository. Links to /ci.
+ * Overview card: CI's status, the 7-day pass rate and runs per day from `/v1/ci/daily` (every
+ * run ci.db holds), and what is waiting for a runner from the snapshot. Links to /ci.
  */
 export function CiSection({
   resource,
+  daily,
   assessment,
   now,
   index,
 }: {
   resource: Resource<CiView>;
+  daily: CiDaily | null;
   assessment: Assessment | null;
   now: number;
   index?: number;
 }) {
   const view = resource.data;
-  const rate = view ? passRate(view.runs, now) : null;
+  const rate = view ? passRate(daily) : null;
   const waiting = view ? waitingJobs(view) : [];
   const oldest = Math.max(0, ...waiting.map((job) => job.wait_ms));
-  const days = view ? runsPerDay(view.runs, now) : [];
+  const days = runsPerDay(daily);
   return (
     <a href="/ci" className="panel-link ci-card" aria-label="CI runners, queue and runs">
       <Panel

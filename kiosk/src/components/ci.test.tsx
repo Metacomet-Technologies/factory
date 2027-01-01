@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import App from "../App";
-import { ciFixtures } from "../../mock/ci-fixtures";
+import { ciDailyFixture, ciFixtures } from "../../mock/ci-fixtures";
 import { fixtures } from "../../mock/fixtures";
 import { siteFixtures } from "../../mock/site-fixtures";
 import type { CiView } from "../api/types";
@@ -48,6 +48,12 @@ function serve(view: CiView) {
   };
   const fetch = vi.fn((path: string) => {
     const url = new URL(path, "http://localhost");
+    if (url.pathname === "/v1/ci/daily")
+      return Promise.resolve(
+        new Response(
+          JSON.stringify(ciDailyFixture(url.searchParams.get("range") as "24h" | "7d" | "30d")),
+        ),
+      );
     return Promise.resolve(new Response(JSON.stringify(routes[url.pathname] ?? null)));
   });
   vi.stubGlobal("fetch", fetch);
@@ -132,12 +138,17 @@ describe("/ci", () => {
     await open("/ci", ciFixtures(false).view);
     const heading = await screen.findByRole("heading", { level: 2, name: "CI" });
     const header = heading.closest<HTMLElement>("[data-slot='page-header']")!;
-    // 7 passed and 2 failed in 7 days (the running one does not count): 78%, under 90%.
+    // ci.db's 7 days: 41 passed and 9 failed, cancelled left out: 82%, under 90%. The
+    // snapshot's latest runs alone would say 78%.
     expect(header).toHaveTextContent(
-      "CI 78% pass over 7 days · 2 of 2 runners online · 1 job queued, oldest 4 min",
+      "CI 82% pass over 7 days · 2 of 2 runners online · 1 job queued, oldest 4 min",
     );
     expect(screen.getByRole("article", { name: "Pass rate 7 d" })).toHaveTextContent(
-      "78%Degraded · 2 failed · 7 passed",
+      "82%Degraded · 9 failed · 41 passed",
+    );
+    // Today alone: 8 passed and 2 failed.
+    expect(screen.getByRole("article", { name: "Pass rate 24 h" })).toHaveTextContent(
+      "80%Degraded · 2 failed · 8 passed",
     );
     expect(screen.getByRole("article", { name: "Queue" })).toHaveTextContent(
       "1 jobHealthy · oldest 4 min · not stuck",

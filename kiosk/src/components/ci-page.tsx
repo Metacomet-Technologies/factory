@@ -23,6 +23,7 @@ import {
   abandonedJobs,
   availabilityChip,
   ciInsight,
+  dailyQuery,
   ciStatus,
   kindLabel,
   medianDuration,
@@ -895,10 +896,20 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
   const [range, setRange] = useState<CiRange>("24h");
   const [dayRange, setDayRange] = useState<(typeof DAY_RANGES)[number]>("7d");
   const history = useApi("/v1/ci/history", `?range=${range}`, revision);
+  const week = useApi("/v1/ci/daily", dailyQuery("7d"), revision);
+  const today = useApi("/v1/ci/daily", dailyQuery("24h"), revision);
+  const month = useApi("/v1/ci/daily", dailyQuery("30d"), revision, {
+    enabled: dayRange === "30d",
+  });
   const view = ci.data;
-  const assessment = view ? ciStatus(view, now) : ci.error ? ciStatus(null, now) : null;
-  const rate = view ? passRate(view.runs, now) : null;
-  const day = view ? passRate(view.runs, now, 1) : null;
+  const assessment = view
+    ? ciStatus(view, now, week.data)
+    : ci.error
+      ? ciStatus(null, now, null)
+      : null;
+  const rate = passRate(week.data);
+  const day = passRate(today.data);
+  const shown = dayRange === "7d" ? week : month;
   const waiting = view ? waitingJobs(view) : [];
   const stuck = view ? (view.queue.items ?? []).filter((job) => job.stuck).length : 0;
   const oldest = Math.max(0, ...waiting.map((job) => job.wait_ms));
@@ -907,12 +918,7 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
   const busy = runners.filter((runner) => runner.busy).length;
   const median = view ? medianDuration(view.runs, now) : null;
   const left = view ? abandonedJobs(view) : [];
-  const days = useMemo(
-    () => (view ? runsPerDay(view.runs, now, dayRange === "7d" ? 7 : 30) : []),
-    // A new day or snapshot redraws the bars; the one-second clock does not.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [view, dayRange, new Date(now).toDateString()],
-  );
+  const days = useMemo(() => runsPerDay(shown.data), [shown.data]);
   const queue = useMemo(
     () =>
       history.data?.samples.map((sample) => ({
@@ -933,7 +939,7 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
             <StatusBadge assessment={assessment} now={now} subject="CI" brief />
           ) : undefined
         }
-        insight={view ? ciInsight(view, now) : undefined}
+        insight={view ? ciInsight(view, week.data) : undefined}
         aside={
           <span>
             Collected every 60 s on factory-gpu
@@ -1024,7 +1030,12 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
           <div className="trend-pair">
             <Panel
               title="Runs per day"
-              subtitle={`Passed and failed · last ${dayRange === "7d" ? "7" : "30"} days · from the latest 10 runs per repository`}
+              subtitle={`Passed and failed · last ${dayRange === "7d" ? "7" : "30"} days${
+                shown.data?.history_since_ms != null &&
+                shown.data.history_since_ms > shown.data.since_ms
+                  ? ` · history since ${new Date(shown.data.history_since_ms).toLocaleDateString()}`
+                  : ""
+              }`}
               icon={<Activity />}
               action={
                 <RangeToggle
@@ -1035,7 +1046,11 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
                 />
               }
             >
-              <RunsPerDay days={days} />
+              {shown.loading || shown.error ? (
+                <ResourceState resource={shown} />
+              ) : (
+                <RunsPerDay days={days} />
+              )}
             </Panel>
             <TrendCard
               title="Queue depth"

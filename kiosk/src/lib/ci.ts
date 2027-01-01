@@ -1,4 +1,4 @@
-import type { CiAvailability, CiQueuedJob, CiRun, CiSection, CiView } from "../api/types";
+import type { CiAvailability, CiDaily, CiQueuedJob, CiRun, CiSection, CiView } from "../api/types";
 import type { Tone } from "../components/ui/status-chip";
 import { ms } from "./format";
 import { band, LIMITS, passBand, worst, type Assessment, type Status } from "./status";
@@ -131,23 +131,17 @@ export function dayStart(now: number, days = 1) {
 }
 
 /**
- * Pass rate over the last `days` days (7 by default) of the snapshot's runs (the latest 10 per
- * repository): success ÷ (success + failure); cancelled and skipped runs are left out. Null
- * under 5 finished runs.
+ * The pass rate over a `/v1/ci/daily` window: success ÷ (success + failure), cancelled and
+ * skipped runs left out, from every run `ci.db` holds. Null under 5 finished runs (Unknown).
  */
-export function passRate(runs: CiRun[], now: number, days = 7) {
-  let passed = 0;
-  let failed = 0;
-  for (const run of runs) {
-    if (run.status !== "completed" || (run.created_ms ?? 0) < now - days * DAY_MS) continue;
-    if (run.conclusion === "success") passed += 1;
-    else if (FAILED.has(run.conclusion ?? "")) failed += 1;
-  }
+export function passRate(daily: CiDaily | null | undefined) {
+  const passed = daily?.totals.success ?? 0;
+  const failed = daily?.totals.failure ?? 0;
   const finished = passed + failed;
   return {
     passed,
     failed,
-    percent: finished >= MIN_FINISHED ? Math.round((100 * passed) / finished) : null,
+    percent: daily && finished >= MIN_FINISHED ? Math.round((100 * passed) / finished) : null,
   };
 }
 
@@ -198,9 +192,9 @@ export function runResult(run: Pick<CiRun, "status" | "conclusion">): {
  * The /ci insight sentence: "CI 82% pass over 7 days · 3 runners online · 1 job queued, oldest
  * 6 min · 1 GitHub-hosted job queued for 134 d, not counted". A part without data is left out.
  */
-export function ciInsight(view: CiView, now: number): string {
+export function ciInsight(view: CiView, daily: CiDaily | null | undefined): string {
   const parts: string[] = [];
-  const rate = passRate(view.runs, now);
+  const rate = passRate(daily);
   parts.push(
     rate.percent == null
       ? "Too few finished runs for a 7-day pass rate"
@@ -231,35 +225,34 @@ export function ciInsight(view: CiView, now: number): string {
   return parts.join(" · ");
 }
 
-/** Runs started since local midnight. */
-export const runsToday = (runs: CiRun[], now: number) =>
-  runs.filter((run) => (run.created_ms ?? 0) >= dayStart(now)).length;
+/** `/v1/ci/daily`'s query for a window, with days split at this browser's local midnight. */
+export const dailyQuery = (range: "24h" | "7d" | "30d") =>
+  `?range=${range}&utc_offset_minutes=${-new Date().getTimezoneOffset()}`;
 
-/** Passed and failed runs per local day, oldest first, `days` days ending today. */
-export function runsPerDay(runs: CiRun[], now: number, days = 7) {
-  const start = dayStart(now, days);
-  const out = Array.from({ length: days }, (_, i) => {
-    const day = new Date(start);
-    day.setDate(day.getDate() + i);
-    return { day: day.getTime(), passed: 0, failed: 0 };
-  });
-  for (const run of runs) {
-    const at = run.created_ms ?? 0;
-    if (at < start || run.status !== "completed") continue;
-    const bucket = out.findLast((entry) => entry.day <= at);
-    if (!bucket) continue;
-    if (run.conclusion === "success") bucket.passed += 1;
-    else if (FAILED.has(run.conclusion ?? "")) bucket.failed += 1;
-  }
-  return out;
+/** Runs started since local midnight, finished or not: the daily summary's last day. */
+export function runsToday(daily: CiDaily | null | undefined, now: number) {
+  const today = daily?.days.at(-1);
+  return today && today.day_start_ms >= dayStart(now) ? today.runs + today.unfinished : 0;
 }
+
+/** Passed and failed runs per local day, oldest first, from the daily summary. */
+export const runsPerDay = (daily: CiDaily | null | undefined) =>
+  (daily?.days ?? []).map((day) => ({
+    day: day.day_start_ms,
+    passed: day.success,
+    failed: day.failure,
+  }));
 
 /**
  * CI as one status: snapshot freshness and access, stuck jobs, queue depth (3 Degraded, 10
  * Down), the oldest wait (5 min Degraded) and the 7-day pass rate (under 90% Degraded,
  * under 75% Down).
  */
-export function ciStatus(view: CiView | null | undefined, now: number): Assessment {
+export function ciStatus(
+  view: CiView | null | undefined,
+  now: number,
+  daily: CiDaily | null | undefined,
+): Assessment {
   if (!view) return { status: "unknown" };
   const observed = view.observed_at_ms ?? null;
   if (view.availability === "stale" || (observed != null && now - observed > CI_STALE_MS))
@@ -274,7 +267,7 @@ export function ciStatus(view: CiView | null | undefined, now: number): Assessme
   if (depth !== "healthy") checks.push({ status: depth, reason: `${waiting.length} queued` });
   const oldest = Math.max(0, ...waiting.map((job) => job.wait_ms));
   if (oldest >= SLOW_WAIT_MS) checks.push({ status: "degraded", reason: `waiting ${ms(oldest)}` });
-  const rate = passRate(view.runs, now);
+  const rate = passRate(daily);
   if (rate.percent != null && rate.percent < 90)
     checks.push({ status: passBand(rate.percent), reason: `${rate.percent}% pass over 7 days` });
   return worst(checks);

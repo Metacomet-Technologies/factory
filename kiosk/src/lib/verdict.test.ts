@@ -2,7 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { ciFixtures } from "../../mock/ci-fixtures";
 import { siteFixtures } from "../../mock/site-fixtures";
 import { fixtures } from "../../mock/fixtures";
-import type { CiView, DeviceView, Endpoints, Fleet, Health } from "../api/types";
+import type { CiDaily, CiView, DeviceView, Endpoints, Fleet, Health } from "../api/types";
 import { ciStatus, passRate, waitingJobs } from "./ci";
 import { machineStatus } from "./devices";
 import type { Assessment } from "./status";
@@ -110,40 +110,64 @@ describe("CI status", () => {
     const abandoned = { runner_kind: "github_hosted", wait_ms: 134 * DAY };
     const old = { runner_kind: "self_hosted", wait_ms: 2 * DAY };
     expect(waitingJobs(view([abandoned, abandoned, abandoned]))).toHaveLength(0);
-    expect(ciStatus(view([abandoned, abandoned, abandoned]), NOW)).toEqual({ status: "healthy" });
+    expect(ciStatus(view([abandoned, abandoned, abandoned]), NOW, null)).toEqual({
+      status: "healthy",
+    });
     expect(waitingJobs(view([abandoned, old]))).toHaveLength(1);
   });
   it("counts 3 waiting jobs as Degraded and 10 as Down", () => {
     const jobs = (n: number) => Array.from({ length: n }, () => ({ wait_ms: MIN }));
-    expect(ciStatus(view(jobs(2)), NOW)).toEqual({ status: "healthy" });
-    expect(ciStatus(view(jobs(3)), NOW)).toEqual({ status: "degraded", reason: "3 queued" });
-    expect(ciStatus(view(jobs(10)), NOW)).toEqual({ status: "down", reason: "10 queued" });
+    expect(ciStatus(view(jobs(2)), NOW, null)).toEqual({ status: "healthy" });
+    expect(ciStatus(view(jobs(3)), NOW, null)).toEqual({ status: "degraded", reason: "3 queued" });
+    expect(ciStatus(view(jobs(10)), NOW, null)).toEqual({ status: "down", reason: "10 queued" });
+  });
+  /** A `/v1/ci/daily` window with these totals. */
+  const daily = (success: number, failure: number, cancelled = 0, skipped = 0): CiDaily => ({
+    range: "7d",
+    since_ms: NOW - 7 * DAY,
+    utc_offset_minutes: 0,
+    history_since_ms: NOW - 30 * DAY,
+    pass_rate: null,
+    totals: {
+      runs: success + failure + cancelled + skipped,
+      success,
+      failure,
+      cancelled,
+      skipped,
+      unfinished: 0,
+    },
+    days: [],
   });
   it("grades the 7-day pass rate 90% and up Healthy, 75% Degraded, under 75% Down", () => {
-    const runs = (passed: number, failed: number, extra: CiView["runs"] = []) => [
-      ...Array.from({ length: passed }, () => run("success")),
-      ...Array.from({ length: failed }, () => run("failure")),
-      ...extra,
-    ];
-    // Cancelled, skipped and older runs are left out of the rate.
-    const noise = [run("cancelled"), run("skipped"), run("failure", 8 * DAY)];
-    expect(passRate(runs(9, 1, noise), NOW)).toEqual({ passed: 9, failed: 1, percent: 90 });
-    expect(ciStatus(view([], runs(9, 1, noise)), NOW)).toEqual({ status: "healthy" });
-    expect(ciStatus(view([], runs(6, 2)), NOW)).toEqual({
+    // Cancelled and skipped runs are left out of the rate.
+    expect(passRate(daily(9, 1, 40, 12))).toEqual({ passed: 9, failed: 1, percent: 90 });
+    expect(ciStatus(view([]), NOW, daily(9, 1, 40, 12))).toEqual({ status: "healthy" });
+    expect(ciStatus(view([]), NOW, daily(6, 2))).toEqual({
       status: "degraded",
       reason: "75% pass over 7 days",
     });
-    expect(ciStatus(view([], runs(74, 26)), NOW)).toEqual({
+    expect(ciStatus(view([]), NOW, daily(74, 26))).toEqual({
       status: "down",
       reason: "74% pass over 7 days",
     });
-    // Under 5 finished runs there is no rate to judge.
-    expect(passRate(runs(1, 3), NOW).percent).toBeNull();
+    // Under 5 finished runs there is no rate to judge, however many were cancelled.
+    expect(passRate(daily(1, 3, 20)).percent).toBeNull();
+    expect(passRate(null).percent).toBeNull();
+  });
+  it("judges the pass rate from ci.db's daily summary, not the snapshot's latest runs", () => {
+    const green = Array.from({ length: 10 }, () => run("success"));
+    expect(ciStatus(view([], green), NOW, daily(13, 7))).toEqual({
+      status: "down",
+      reason: "65% pass over 7 days",
+    });
   });
   it("reads a snapshot older than 3 min as Stale", () => {
     const stale = view([]);
     stale.observed_at_ms = NOW - 3 * MIN - 1;
-    expect(ciStatus(stale, NOW)).toEqual({ status: "stale", seenMs: NOW - 3 * MIN - 1 });
+    expect(ciStatus(stale, NOW, daily(1, 9))).toEqual({
+      status: "stale",
+      seenMs: NOW - 3 * MIN - 1,
+    });
   });
 });
 

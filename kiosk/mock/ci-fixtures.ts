@@ -1,4 +1,4 @@
-import type { CiHistory, CiRange, CiRun, CiView } from "../src/api/types.ts";
+import type { CiDaily, CiHistory, CiRange, CiRun, CiView } from "../src/api/types.ts";
 
 const MIN = 60_000;
 const ORG = "Metacomet-Technologies";
@@ -445,4 +445,54 @@ export function ciFixtures(
       })),
   };
   return { view, history };
+}
+
+/**
+ * `/v1/ci/daily`: 7 days of 41 passed and 9 failed runs (82%, Degraded), repeated across 30
+ * days. It differs from the snapshot's latest runs on purpose: pages read the rate from here.
+ */
+export function ciDailyFixture(range: "24h" | "7d" | "30d" = "7d", now = Date.now()): CiDaily {
+  const success = [5, 7, 4, 8, 6, 3, 8];
+  const failure = [1, 2, 0, 3, 1, 0, 2];
+  const cancelled = [1, 0, 0, 1, 0, 0, 1];
+  const count = range === "24h" ? 1 : range === "7d" ? 7 : 30;
+  const midnight = new Date(now);
+  midnight.setHours(0, 0, 0, 0);
+  const days = Array.from({ length: count }, (_, i) => {
+    const day = new Date(midnight);
+    day.setDate(day.getDate() - (count - 1 - i));
+    const k = (i + 7 - (count % 7)) % 7;
+    const counts = {
+      success: success[k]!,
+      failure: failure[k]!,
+      cancelled: cancelled[k]!,
+      skipped: 0,
+      unfinished: i === count - 1 ? 1 : 0,
+    };
+    return {
+      day_start_ms: day.getTime(),
+      runs: counts.success + counts.failure + counts.cancelled,
+      ...counts,
+      pass_rate: (100 * counts.success) / (counts.success + counts.failure || 1),
+    };
+  });
+  const sum = (key: "runs" | "success" | "failure" | "cancelled" | "skipped" | "unfinished") =>
+    days.reduce((total, day) => total + day[key], 0);
+  const totals = {
+    runs: sum("runs"),
+    success: sum("success"),
+    failure: sum("failure"),
+    cancelled: sum("cancelled"),
+    skipped: sum("skipped"),
+    unfinished: sum("unfinished"),
+  };
+  return {
+    range,
+    since_ms: now - { "24h": 1, "7d": 7, "30d": 30 }[range] * 86_400_000,
+    utc_offset_minutes: -new Date(now).getTimezoneOffset(),
+    history_since_ms: now - 40 * 86_400_000,
+    pass_rate: (100 * totals.success) / (totals.success + totals.failure),
+    totals,
+    days,
+  };
 }

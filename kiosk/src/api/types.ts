@@ -58,6 +58,7 @@ export type CiRoute = components["schemas"]["CiRoute"];
 export type CiUsageWindow = components["schemas"]["CiUsageWindow"];
 export type CiMinutes = components["schemas"]["CiMinutes"];
 export type CiHistory = components["schemas"]["CiHistory"];
+export type CiDaily = components["schemas"]["CiDaily"];
 export type CiJobWindow = components["schemas"]["CiJobWindow"];
 export type CiRange = "1h" | "24h" | "7d" | "30d";
 
