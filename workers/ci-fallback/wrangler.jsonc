@@ -1,0 +1,31 @@
+{
+  // Runs on Cloudflare, outside the house, so it keeps working when factory-gpu is down.
+  "name": "factory-ci-fallback",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "triggers": { "crons": ["*/5 * * * *"] },
+  "kv_namespaces": [{ "binding": "STATE", "id": "299da8ea4cc746a28397a33876b703e0" }],
+  "observability": { "enabled": true },
+  "vars": {
+    // Set to "false" only once the factory-runners app has Variables: Read and write.
+    "DRY_RUN": "true",
+    "GITHUB_ORG": "Metacomet-Technologies",
+    "GITHUB_APP_ID": "6461194",
+    "GITHUB_INSTALLATION_ID": "199288036",
+    // The only repositories whose LINUX_RUNNER this Worker may change.
+    "MANAGED_REPOS": [
+      "ad-engine",
+      "bid-alerts",
+      "conneCT",
+      "metacomet-newsletter",
+      "neon",
+      "pd-press",
+      "sub-compliance",
+      "trendwear",
+      "website"
+    ]
+  }
+  // Secret, set with `wrangler secret put GITHUB_APP_PRIVATE_KEY`: the factory-runners App private key (PEM).
+}

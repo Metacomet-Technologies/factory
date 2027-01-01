@@ -6,7 +6,7 @@
 #
 #   scripts/check                 groups touched by the change
 #   scripts/check --all           every group
-#   scripts/check --all rust      named groups only (rust kiosk journeys devices shell deploy env client)
+#   scripts/check --all rust      named groups only (rust kiosk journeys devices shell deploy env client workers)
 #   scripts/check --fast          static checks only (format, lint, types); the pre-push hook
 #   scripts/check --list          print the groups the change touches and exit
 set -euo pipefail
@@ -23,7 +23,7 @@ while (($#)); do
         --list) list=1 ;;
         --fast) fast=1 ;;
         -h|--help) usage ;;
-        rust|kiosk|journeys|devices|shell|deploy|env|client|compat|units) groups+=("$1") ;;
+        rust|kiosk|journeys|devices|shell|deploy|env|client|compat|units|workers) groups+=("$1") ;;
         *) usage ;;
     esac
     shift
@@ -44,6 +44,7 @@ if ((${#groups[@]} == 0)); then
     touched '^deploy/' && groups+=(deploy)
     touched '^scripts/env/' && groups+=(env)
     touched '^client/' && groups+=(client)
+    touched '^workers/' && groups+=(workers)
     touched "$rust_paths|^scripts/(check-compat.py|check-all.sh)$" && groups+=(compat)
     touched '^deploy/|^scripts/check-units.py$' && groups+=(units)
 fi
@@ -152,6 +153,10 @@ for group in "${groups[@]}"; do
             step python3 -B scripts/test-check-compat.py ;;
         units)
             step python3 -B scripts/check-units.py ;;
+        workers)
+            # Cloudflare Workers: plain TypeScript that Node runs directly, no install.
+            ((fast)) && continue
+            for dir in workers/*/; do (cd "$dir" && step node --test 'test/*.test.ts'); done ;;
         client)
             if command -v zsh >/dev/null; then step zsh -n client/factory.zsh; fi
             ((fast)) && continue

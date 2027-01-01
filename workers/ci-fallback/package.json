@@ -1,0 +1,9 @@
+{
+  "name": "factory-ci-fallback",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "deploy": "npx --yes wrangler@4.177.0 deploy"
+  }
+}

@@ -4,7 +4,9 @@ The kiosk's `/ci` page puts GitHub Actions state for the
 `Metacomet-Technologies` org in one place: runners and runner groups, the job
 queue, recent runs, routing, usage and runner-host load during jobs. The
 overview has a CI card that links to it. Everything is display only except one
-Slack alert, `ci:stuck_queue` ([alerts](alerts.md#alerts)).
+Slack alert, `ci:stuck_queue` ([alerts](alerts.md#alerts)). When factory-linux
+is offline, the [CI fallback](ci-fallback.md) Worker moves the managed
+repositories' Linux jobs to GitHub-hosted runners.
 
 ## Data flow
 
