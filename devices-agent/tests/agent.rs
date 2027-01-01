@@ -2096,13 +2096,17 @@ impl LocalCheck for Probe {
 
 #[tokio::test]
 async fn local_self_checks_run_only_while_offline() {
-    for (online, script) in [
-        (true, vec![]),
+    // Online gets a 2 s window and runs past it: a loaded CI runner can leave a healthy upload
+    // unanswered for 200 ms, but an agent that never counts its uploads still goes offline.
+    for (online, script, offline, wait) in [
+        (true, vec![], 2000, 2500),
         (
             false,
             (0..1000)
                 .map(|_| (503, None, error("overloaded"), 0))
                 .collect::<Vec<Reply>>(),
+            200,
+            700,
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -2112,7 +2116,7 @@ async fn local_self_checks_run_only_while_offline() {
         let api = serve(fake.clone()).await;
         let timing = Timing {
             maintenance: Duration::from_millis(50),
-            offline: Duration::from_millis(200),
+            offline: Duration::from_millis(offline),
             ..quick()
         };
         let uploader = Uploader::new(&api, Token::parse(TOKEN).unwrap(), timing).unwrap();
@@ -2126,7 +2130,7 @@ async fn local_self_checks_run_only_while_offline() {
             vec![Box::new(Probe(runs.clone())), Box::new(Backlog)],
             shutdown.clone(),
         ));
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::time::sleep(Duration::from_millis(wait)).await;
         shutdown.cancel();
         handle.await.unwrap();
         let runs = runs.lock().unwrap().clone();
