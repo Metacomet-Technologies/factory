@@ -3,7 +3,7 @@ import { Activity } from "lucide-react";
 import { ResourceState } from "./sections";
 import { Panel } from "./ui/panel";
 import { RangeToggle } from "./ui/range-toggle";
-import type { SeriesPoint } from "./summary-charts";
+import type { SeriesPoint } from "../lib/series";
 
 const SeriesChart = lazy(() => import("./summary-charts"));
 

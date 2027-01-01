@@ -196,7 +196,7 @@ export function runResult(run: Pick<CiRun, "status" | "conclusion">): {
 
 /**
  * The /ci insight sentence: "CI 82% pass over 7 days · 3 runners online · 1 job queued, oldest
- * 6 min · 1 GitHub-hosted job queued 134 d left out". A part without data is left out.
+ * 6 min · 1 GitHub-hosted job queued for 134 d, not counted". A part without data is left out.
  */
 export function ciInsight(view: CiView, now: number): string {
   const parts: string[] = [];
@@ -224,9 +224,9 @@ export function ciInsight(view: CiView, now: number): string {
   const left = abandonedJobs(view);
   if (left.length)
     parts.push(
-      `${left.length} GitHub-hosted job${left.length === 1 ? "" : "s"} queued ${ms(
+      `${left.length} GitHub-hosted job${left.length === 1 ? "" : "s"} queued for ${ms(
         Math.max(...left.map((job) => job.wait_ms)),
-      )} left out`,
+      )}, not counted`,
     );
   return parts.join(" · ");
 }

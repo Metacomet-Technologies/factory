@@ -103,7 +103,14 @@ function LayerPanel({
               tickFormatter={ticks(window)}
               minTickGap={60}
             />
-            <YAxis width={52} unit={metrics[metric].unit} domain={[...metrics[metric].domain]} />
+            {/* Two significant digits keep "0.29 ms" on one line in the 52 px axis. */}
+            <YAxis
+              width={52}
+              tickFormatter={(value: number) =>
+                `${Number(value.toPrecision(2))}${metrics[metric].unit}`
+              }
+              domain={[...metrics[metric].domain]}
+            />
             {tooltip}
             {bands
               .filter((band) => band.layer === layer)

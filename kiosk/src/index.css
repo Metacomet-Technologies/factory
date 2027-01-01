@@ -2610,6 +2610,13 @@ a.insight-row:hover {
   .ci-run-meta > span + span::before {
     content: "· ";
   }
+  /* Phones: the run filters take their own row under the subtitle, so "Recent runs" keeps
+     its line. */
+  .ci-runs .panel-action {
+    grid-column: 1 / -1;
+    grid-row: 3;
+    margin-top: 8px;
+  }
   .ci-run-filters {
     width: 100%;
   }

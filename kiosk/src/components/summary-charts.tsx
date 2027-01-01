@@ -2,9 +2,8 @@ import { useMemo } from "react";
 import { Area, CartesianGrid, ComposedChart, Line, ReferenceLine, XAxis, YAxis } from "recharts";
 import { useChartMotion } from "../lib/motion";
 import { time } from "../lib/format";
+import { breakGaps, type SeriesPoint } from "../lib/series";
 import { ChartContainer, ChartTooltip, ChartTooltipContent } from "./ui/chart";
-
-export type SeriesPoint = { ts_ms: number } & Record<string, number | null>;
 
 export type Series = {
   key: string;
@@ -47,22 +46,14 @@ export default function SeriesChart({
   now: number;
 }) {
   const motion = useChartMotion();
-  // Break the line where consecutive points are more than two intervals apart.
-  const points = useMemo(() => {
-    const steps = data.slice(1).map((point, i) => point.ts_ms - data[i]!.ts_ms);
-    const interval = Math.min(...steps.filter((step) => step > 0), Infinity);
-    const out: SeriesPoint[] = [];
-    data.forEach((point, i) => {
-      const previous = data[i - 1];
-      if (previous && Number.isFinite(interval) && point.ts_ms - previous.ts_ms > 2 * interval) {
-        const gap: SeriesPoint = { ts_ms: previous.ts_ms + interval };
-        for (const s of series) gap[s.key] = null;
-        out.push(gap);
-      }
-      out.push(point);
-    });
-    return out;
-  }, [data, series]);
+  const points = useMemo(
+    () =>
+      breakGaps(
+        data,
+        series.map((s) => s.key),
+      ),
+    [data, series],
+  );
   const main = series[0]!;
   const values = data.flatMap((point) =>
     typeof point[main.key] === "number" ? [point[main.key] as number] : [],
@@ -129,7 +120,9 @@ export default function SeriesChart({
               ifOverflow="extendDomain"
               label={{
                 value: guide.label,
-                position: guide.tone === "fail" ? "insideTopRight" : "insideBottomRight",
+                // On a line, insideBottom draws above it and insideTop below: the Down
+                // guide's label sits above the pair, the Degraded guide's below it.
+                position: guide.tone === "fail" ? "insideBottomRight" : "insideTopRight",
                 fill: `var(--${guide.tone})`,
                 fontSize: 10,
               }}

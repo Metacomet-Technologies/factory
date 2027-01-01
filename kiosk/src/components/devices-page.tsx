@@ -51,7 +51,7 @@ import { MacPanels } from "./mac";
 import { PlatformPanels } from "./platform";
 import { Stat, StatGrid } from "./ui/stat";
 import { StatusBadge, StatusChip, type Tone } from "./ui/status-chip";
-import type { SeriesPoint } from "./summary-charts";
+import type { SeriesPoint } from "../lib/series";
 import { TrendCard } from "./trend-card";
 
 type Availability = components["schemas"]["Availability"];
@@ -1026,7 +1026,9 @@ export default function DevicesPage({
             meter={{ value: used, limits: LIMITS.disk }}
             assessment={quiet(judged(used, LIMITS.disk, "disk"))}
             note={
-              used == null || used >= LIMITS.disk[0] ? undefined : `fullest ${disk?.mountpoint}`
+              used == null || used >= LIMITS.disk[0]
+                ? undefined
+                : `${disk?.mountpoint} is the fullest`
             }
             now={now}
           />,
