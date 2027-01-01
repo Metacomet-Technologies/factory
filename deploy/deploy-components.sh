@@ -13,6 +13,19 @@ for component in "$@"; do
     [[ $(systemctl show "${units[$component]}" -p LoadState --value) == loaded ]] || fail "$component needs Devon's one-time bootstrap first."
 done
 
+# One JSON line per healthy component deploy, newest last, for factory-api's deploy
+# markers (/v1/deploys). World-readable; keeps the newest 1000 lines.
+deploys=/var/lib/factory-deploy/deploys.jsonl
+record_deploy() {
+    printf '{"component":"%s","sha":"%s","deployed_at_ms":%s}\n' "$1" "$sha" "$(date +%s%3N)" >> "$deploys"
+    chmod 0644 "$deploys"
+    if (( $(wc -l < "$deploys") > 1000 )); then
+        tail -n 1000 "$deploys" > "$deploys.new"
+        chmod 0644 "$deploys.new"
+        mv -f "$deploys.new" "$deploys"
+    fi
+}
+
 healthy_at() {
     local component=$1 probe pid
     for _ in 1 2 3; do
@@ -74,6 +87,7 @@ for component in "$@"; do
             printf '%s\n' "$want" > "/var/lib/factory-deploy/.$component.new"
             chmod 0644 "/var/lib/factory-deploy/.$component.new"
             mv -f "/var/lib/factory-deploy/.$component.new" "/var/lib/factory-deploy/$component.fingerprint"
+            record_deploy "$component"
             printf '%s healthy at %s\n' "$component" "$sha"
             rm -f "$log"
             continue

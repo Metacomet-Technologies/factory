@@ -6,6 +6,7 @@ binary is tested separately; the installer fixture uses a local archive.
 """
 
 from pathlib import Path
+import json
 import os
 import shutil
 import subprocess
@@ -218,6 +219,13 @@ printf '{"git_sha":"%s","git_dirty":false}' "$(cat /var/expected-sha)"''')
         self.assertEqual((self.root / "var/probes").read_text().splitlines(), ["probe"] * 3)
         receipt = self.root / "var/lib/factory-deploy/meter.fingerprint"
         self.assertEqual(receipt.read_text(), "tested-fingerprint\n")
+        # The healthy deploy is recorded for factory-api's deploy markers.
+        deploys = self.root / "var/lib/factory-deploy/deploys.jsonl"
+        [line] = deploys.read_text().splitlines()
+        event = json.loads(line)
+        self.assertEqual((event["component"], event["sha"]), ("meter", sha))
+        self.assertGreater(event["deployed_at_ms"], 1_700_000_000_000)
+        self.assertEqual(deploys.stat().st_mode & 0o777, 0o644)
         # A subsequent failed health check must restore the prior artifact and
         # leave the previous successful receipt, not publish an unverified one.
         (self.root / "var/live-meter").write_text("previous healthy artifact\n")
@@ -227,6 +235,8 @@ printf '{"git_sha":"%s","git_dirty":false}' "$(cat /var/expected-sha)"''')
         self.assertIn("meter rolled back", result.stderr)
         self.assertEqual((self.root / "var/live-meter").read_text(), "previous healthy artifact\n")
         self.assertEqual(receipt.read_text(), "tested-fingerprint\n")
+        # A rolled-back deploy is not a deploy marker.
+        self.assertEqual(len(deploys.read_text().splitlines()), 1)
 
     def test_cleanup_refuses_wrong_live_color_and_restores_exact_file(self):
         path = self.root / "etc/environment"
