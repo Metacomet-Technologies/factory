@@ -7,6 +7,7 @@ pub mod device_auth;
 pub mod devices;
 pub mod devices_history;
 pub mod devices_ingest;
+pub mod filesystem_history;
 pub mod fleet;
 pub mod gpu;
 pub mod host;
@@ -1059,6 +1060,7 @@ impl AppState {
         view.monitoring = self.host_store().latest();
         self.emit("devices.sample", &view);
         *self.devices_latest.write().await = Some(view.clone());
+        let filesystems = filesystem_history::Sample::from_host(&view.device);
         let result = self
             .db
             .write(&self.query_scope, move |db| {
@@ -1066,6 +1068,14 @@ impl AppState {
             })
             .await;
         self.warning("devices history", result.err().map(|e| e.to_string()))
+            .await;
+        let result = self
+            .db
+            .write_history(&self.query_scope, move |db| {
+                filesystem_history::record(db, &[filesystems])
+            })
+            .await;
+        self.warning("filesystem history", result.err().map(|e| e.to_string()))
             .await;
     }
     pub async fn network(&self) -> Result<network::NetworkStatus> {
@@ -1349,7 +1359,8 @@ impl AppState {
                                 let series_retention = state
                                     .db
                                     .write_history(&state.query_scope, |db| {
-                                        series::retain(db, now_ms())
+                                        Ok(series::retain(db, now_ms())?
+                                            + filesystem_history::retain(db, now_ms())?)
                                     })
                                     .await;
                                 state

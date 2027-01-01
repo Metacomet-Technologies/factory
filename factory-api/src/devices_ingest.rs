@@ -1403,6 +1403,8 @@ impl Registry {
     /// Chart history for the optional `platform` and `macos` blocks. Returns the
     /// samples the charts took, for `history.db`.
     fn record_platform(&self, host: &HostSnapshot, into: &mut SeriesRows) {
+        into.filesystems
+            .push(crate::filesystem_history::Sample::from_host(host));
         if host.platform.is_some()
             && let Some(raw) = self
                 .platform
@@ -1551,13 +1553,14 @@ fn warnings(remote: &Remote, host: &HostSnapshot) -> Vec<String> {
 pub struct SeriesRows {
     platform: Vec<crate::platform::Raw>,
     macos: Vec<crate::macos::MacPoint>,
+    filesystems: Vec<crate::filesystem_history::Sample>,
 }
 
 impl crate::AppState {
     /// Stores chart samples in `history.db`. A failure is a warning: the in-memory
     /// charts and the rest of ingest carry on.
     async fn store_series(&self, device_id: &str, rows: SeriesRows) {
-        if rows.platform.is_empty() && rows.macos.is_empty() {
+        if rows.platform.is_empty() && rows.macos.is_empty() && rows.filesystems.is_empty() {
             return;
         }
         let id = device_id.to_string();
@@ -1565,7 +1568,8 @@ impl crate::AppState {
             .db
             .write_history(&self.query_scope, move |db| {
                 crate::series::record(db, &id, &rows.platform)?;
-                crate::series::record(db, &id, &rows.macos)
+                crate::series::record(db, &id, &rows.macos)?;
+                crate::filesystem_history::record(db, &rows.filesystems)
             })
             .await;
         self.warning("device series", result.err().map(|e| e.to_string()))

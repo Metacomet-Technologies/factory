@@ -1512,6 +1512,12 @@ export interface components {
     };
     DeviceHistory: {
       device_id: string;
+      /**
+       * @description Used % per mountpoint, stored in history.db at most once a minute: 1h and 24h
+       *     in at most 360 buckets of raw samples, 7d and 30d one point per stored hour.
+       *     Empty before the first stored sample and for devices without filesystems.
+       */
+      filesystems?: components["schemas"]["FilesystemHistory"][];
       /** Format: int64 */
       generated_at_ms: number;
       /**
@@ -1764,6 +1770,18 @@ export interface components {
        * @description Span of the samples the rate covers, at most 2 h.
        */
       window_ms: number;
+    };
+    /** @description One mountpoint's used % over the range. */
+    FilesystemHistory: {
+      mountpoint: string;
+      points: components["schemas"]["FilesystemPoint"][];
+    };
+    FilesystemPoint: {
+      /** Format: int64 */
+      sample_count: number;
+      /** Format: int64 */
+      ts_ms: number;
+      used_percent: components["schemas"]["DeviceMetric"];
     };
     Fleet: {
       /** Format: int64 */

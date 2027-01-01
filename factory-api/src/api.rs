@@ -520,13 +520,16 @@ async fn history_for(state: &AppState, device_id: &str, request: Request<Body>) 
         .db
         .history
         .read(&state.query_scope, move |db| {
-            crate::series::stored(db, &id, long.then_some((since, now)))
+            Ok((
+                crate::series::stored(db, &id, long.then_some((since, now)))?,
+                crate::filesystem_history::history(db, &id, since, now, !long)?,
+            ))
         })
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "history.db unreadable; serving in-memory series");
-            Default::default()
-        });
+        .await;
+    let (stored, filesystems) = stored.unwrap_or_else(|error| {
+        tracing::warn!(%error, "history.db unreadable; serving in-memory series");
+        Default::default()
+    });
     let oldest = |kind: &str, held: Option<i64>| {
         stored
             .since
@@ -572,6 +575,7 @@ async fn history_for(state: &AppState, device_id: &str, request: Request<Body>) 
             platform_since_ms,
             macos,
             macos_since_ms,
+            filesystems,
         })
         .into_response(),
         Err(failure) => error(

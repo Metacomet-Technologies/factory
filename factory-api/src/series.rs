@@ -22,11 +22,18 @@ pub fn initialize(db: &mut Connection) -> Result<()> {
     use factory_db::migrations::{Migration, run};
     run(
         db,
-        &[Migration {
-            version: 1,
-            sql: SCHEMA_V1,
-            checksum: 0x60d4952fade57fd3,
-        }],
+        &[
+            Migration {
+                version: 1,
+                sql: SCHEMA_V1,
+                checksum: 0x60d4952fade57fd3,
+            },
+            Migration {
+                version: 2,
+                sql: crate::filesystem_history::SCHEMA,
+                checksum: 0xeef9611a8bc6b24f,
+            },
+        ],
         None,
         |_, _| Ok(()),
         |_, _| Ok(()),

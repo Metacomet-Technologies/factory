@@ -59,6 +59,11 @@ pub struct DeviceHistory {
     /// Oldest macOS sample or stored hour.
     #[serde(default)]
     pub macos_since_ms: Option<i64>,
+    /// Used % per mountpoint, stored in history.db at most once a minute: 1h and 24h
+    /// in at most 360 buckets of raw samples, 7d and 30d one point per stored hour.
+    /// Empty before the first stored sample and for devices without filesystems.
+    #[serde(default)]
+    pub filesystems: Vec<crate::filesystem_history::FilesystemHistory>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]

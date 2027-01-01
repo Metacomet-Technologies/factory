@@ -770,12 +770,13 @@ async fn remote_views_go_stale_and_reads_keep_their_budgets() {
     let parsed = devices_ingest::parse(&body, "factory-console", now).unwrap();
 
     // First ingest after start reloads the last time once; later ones only write.
+    // history.db adds two: the sample's filesystems and their hour's rollups.
     let scope = factory_db::Scope::default();
     let mut scoped = state.clone();
     scoped.query_scope = scope.clone();
     scoped.ingest_sample(parsed.clone(), now).await.unwrap();
     let first = scope.counts().data;
-    assert!(first <= 4, "first ingest used {first} statements");
+    assert!(first <= 6, "first ingest used {first} statements");
     let scope = factory_db::Scope::default();
     scoped.query_scope = scope.clone();
     let mut next = parsed.clone();
@@ -784,17 +785,17 @@ async fn remote_views_go_stale_and_reads_keep_their_budgets() {
     next.host.observed_at_ms += 500;
     scoped.ingest_sample(next, now).await.unwrap();
     assert!(
-        scope.counts().data <= 3,
+        scope.counts().data <= 5,
         "later ingest used {} statements",
         scope.counts().data
     );
 
-    // Reads: list and current from memory; history, its oldest hour and how far back
-    // the stored per-node series reach in three statements.
+    // Reads: list and current from memory; history, its oldest hour, how far back
+    // the stored per-node series reach and filesystem use in four statements.
     for (path, budget) in [
         ("/v1/devices", 0),
         ("/v1/devices/factory-console", 0),
-        ("/v1/devices/factory-console/history?range=24h", 3),
+        ("/v1/devices/factory-console/history?range=24h", 4),
     ] {
         let scope = factory_db::Scope::default();
         let api = serve_scoped(state.clone(), scope.clone()).await;
@@ -1043,7 +1044,8 @@ async fn batch_backfill_fills_history_and_never_goes_live() {
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(response.headers()["allow"], "POST");
 
-    // Storage cost: one statement per sample plus one per touched hour.
+    // Storage cost: one statement per sample plus one per touched hour, in requests.db
+    // and again in history.db for filesystem use.
     let scope = factory_db::Scope::default();
     let mut scoped = state.clone();
     scoped.query_scope = scope.clone();
@@ -1059,7 +1061,7 @@ async fn batch_backfill_fills_history_and_never_goes_live() {
         .unwrap();
     assert!(result.results.iter().all(|r| r.result == "stored"));
     assert!(
-        scope.counts().data <= 10 + 1,
+        scope.counts().data <= 2 * (10 + 1),
         "backfill used {} statements",
         scope.counts().data
     );
@@ -1344,6 +1346,17 @@ async fn platform_charts_live_and_backfilled_samples_and_attributes_dashboard_fe
         .await;
     assert_eq!(reloaded["platform"], history["platform"]);
     assert_eq!(reloaded["platform_since_ms"], history["platform_since_ms"]);
+    // Filesystem use is stored at most once a minute per device: the backlog 58 s and
+    // 43 s before the live sample adds nothing.
+    let used = &reloaded["filesystems"][0];
+    assert_eq!(used["mountpoint"], "/");
+    let used: Vec<_> = used["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["used_percent"]["avg"].clone())
+        .collect();
+    assert_eq!(used, [json!(25.0)]);
     for range in ["7d", "30d"] {
         let (_, long) = api
             .get(&format!(

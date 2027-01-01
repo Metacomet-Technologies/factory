@@ -84,6 +84,14 @@ recomputed in the same transaction as each insert (and for the next hour, whose
 first counter increase starts from it). Raw rows stay 7 days and are deleted in
 batches of 1000 only after their hour's rollup is committed; hourly rows stay.
 
+Migration 2 adds filesystem used % per device and mountpoint:
+`filesystem_samples`, at most one sample a minute per device (a sample within a
+minute of a stored one, live or backfilled, is skipped), and
+`filesystem_rollup_hourly` with the hourly min, avg and max, under the same
+retention. History responses carry it as `filesystems`: raw buckets for `1h` and
+`24h`, hourly points for `7d` and `30d`. It starts when factory-api first stores
+it; there is no earlier filesystem history.
+
 At startup factory-api reloads the last 24 h into memory before any collector
 runs, so `1h` and `24h` resume after a restart. `7d` and `30d` read the hourly
 rollups. Each `*_since_ms` is the oldest stored sample, or the oldest stored hour

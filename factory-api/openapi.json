@@ -2368,6 +2368,13 @@
           "device_id": {
             "type": "string"
           },
+          "filesystems": {
+            "description": "Used % per mountpoint, stored in history.db at most once a minute: 1h and 24h\nin at most 360 buckets of raw samples, 7d and 30d one point per stored hour.\nEmpty before the first stored sample and for devices without filesystems.",
+            "items": {
+              "$ref": "#/components/schemas/FilesystemHistory"
+            },
+            "type": "array"
+          },
           "generated_at_ms": {
             "format": "int64",
             "type": "integer"
@@ -3102,6 +3109,46 @@
           "bytes_per_hour",
           "window_ms",
           "sustained"
+        ],
+        "type": "object"
+      },
+      "FilesystemHistory": {
+        "description": "One mountpoint's used % over the range.",
+        "properties": {
+          "mountpoint": {
+            "type": "string"
+          },
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/FilesystemPoint"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "mountpoint",
+          "points"
+        ],
+        "type": "object"
+      },
+      "FilesystemPoint": {
+        "properties": {
+          "sample_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ts_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "used_percent": {
+            "$ref": "#/components/schemas/DeviceMetric"
+          }
+        },
+        "required": [
+          "ts_ms",
+          "sample_count",
+          "used_percent"
         ],
         "type": "object"
       },
