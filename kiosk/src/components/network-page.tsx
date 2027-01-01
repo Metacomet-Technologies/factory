@@ -4,7 +4,9 @@ import { apiUrl, useApi, type Resource } from "../api/client";
 import type { Endpoints, NetworkEvent, NetworkRange } from "../api/types";
 import { mbps, ms, number, seen } from "../lib/format";
 import { useCursorPages, usePages } from "../lib/pages";
+import { networkStatus } from "../lib/verdict";
 import {
+  LAYERS,
   NETWORK_RANGES,
   endLabel,
   episodeLabel,
@@ -13,6 +15,7 @@ import {
   layerLabel,
   linkLabel,
   linkTone,
+  layerNow,
   lossPercent,
   networkBadge,
   outcomeTone,
@@ -20,11 +23,13 @@ import {
   speedRange,
 } from "../lib/network";
 import { ResourceState, Warnings } from "./sections";
+import { Drilldown } from "./ui/drilldown";
+import { MetricGrid, MetricTile } from "./ui/metric-tile";
 import { PageHeader } from "./ui/page-header";
 import { Pager } from "./ui/pager";
 import { Panel } from "./ui/panel";
 import { RangeToggle } from "./ui/range-toggle";
-import { StatusChip } from "./ui/status-chip";
+import { StatusBadge, StatusChip } from "./ui/status-chip";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./ui/table";
 
 const NetworkCharts = lazy(() => import("./network-charts"));
@@ -44,31 +49,16 @@ function Head({ labels }: { labels: string[] }) {
   );
 }
 
-function Live({ status, now }: { status: Resource<Endpoints["/v1/network"]>; now: number }) {
-  const badge = networkBadge(freshStatus(status.data, now));
-  const open = status.data?.open_event;
+function Targets({ status, now }: { status: Resource<Endpoints["/v1/network"]>; now: number }) {
   const test = status.data?.latest_speed_test;
   return (
     <Panel
-      title="Live"
+      title="Probe targets"
       subtitle="Probed every 30 s from factory-gpu"
       icon={<Globe />}
-      index={0}
-      aria-label="Live network"
-      tone={badge.tone === "fail" || badge.tone === "warn" ? badge.tone : undefined}
-      action={
-        <StatusChip tone={badge.tone} dot={badge.tone !== "neutral"} pulse={badge.tone === "fail"}>
-          {badge.label}
-        </StatusChip>
-      }
+      aria-label="Network targets"
     >
       <ResourceState resource={status} />
-      {open && (
-        <p className={linkTone(open) === "fail" ? "status-fail" : "status-warn"}>
-          {linkLabel(open)} since {date(open.started_ms)} · {ms(Math.max(0, now - open.started_ms))}{" "}
-          · peak loss {percent(open.peak_loss_percent)}
-        </p>
-      )}
       {status.data && (
         <Table>
           <Head labels={["Layer", "Target", "Address", "Latency", "Loss", "Jitter", "Sampled"]} />
@@ -95,12 +85,112 @@ function Live({ status, now }: { status: Resource<Endpoints["/v1/network"]>; now
           {test.error ? ` · ${test.error}` : ""}
         </p>
       )}
-      <Warnings warnings={status.data?.warnings ?? []} />
     </Panel>
   );
 }
 
-function Events({ now, index }: { now: number; index: number }) {
+/**
+ * The live state as tiles: the server's link state, WAN latency, the worst layer's loss and
+ * the latest speed test. Each layer counts its healthiest target, as the overview does.
+ */
+function Live({ status, now }: { status: Resource<Endpoints["/v1/network"]>; now: number }) {
+  const badge = networkBadge(freshStatus(status.data, now));
+  const assessment = networkStatus(status, badge);
+  const open = status.data?.open_event;
+  const test = status.data?.latest_speed_test;
+  const targets = status.data?.targets ?? [];
+  const layers = LAYERS.map((layer) => ({ layer, ...layerNow(targets, layer) }));
+  const wan = layers.find((item) => item.layer === "wan")!;
+  const lossy = layers
+    .filter((item) => item.loss != null)
+    .reduce<(typeof layers)[number] | null>(
+      (top, item) => (top == null || item.loss! > top.loss! ? item : top),
+      null,
+    );
+  return (
+    <section aria-label="Live network" className="network-live">
+      <ResourceState resource={status} />
+      {status.data && (
+        <MetricGrid columns={4}>
+          <MetricTile
+            label="State"
+            value={badge.label}
+            assessment={assessment}
+            note={
+              open
+                ? `for ${ms(Math.max(0, now - open.started_ms))}`
+                : assessment?.status === "healthy"
+                  ? "LAN, WAN, DNS and Tailnet"
+                  : undefined
+            }
+            now={now}
+          />
+          <MetricTile
+            label="WAN latency"
+            value={wan.latency == null ? null : number(wan.latency, "ms")}
+            note={layers
+              .filter((item) => item.layer !== "wan" && item.latency != null)
+              .map((item) => `${layerLabel[item.layer]} ${number(item.latency, "ms")}`)
+              .join(" · ")}
+            now={now}
+          />
+          <MetricTile
+            label="Loss"
+            value={lossy ? percent(lossy.loss) : null}
+            note={
+              lossy == null
+                ? "no samples yet"
+                : lossy.loss! > 0
+                  ? `worst layer: ${layerLabel[lossy.layer]}`
+                  : "no loss on any layer"
+            }
+            now={now}
+          />
+          <MetricTile
+            label="Throughput"
+            value={test?.outcome === "ok" ? mbps(test.download_bps) : null}
+            note={
+              test
+                ? test.outcome === "ok"
+                  ? `down · ${mbps(test.upload_bps)} up · ${seen(test.started_ms, now)}`
+                  : `last test ${test.outcome} · ${seen(test.started_ms, now)}`
+                : "no speed test yet"
+            }
+            now={now}
+          />
+        </MetricGrid>
+      )}
+      {open && (
+        <p className={linkTone(open) === "fail" ? "status-fail" : "status-warn"}>
+          {linkLabel(open)} since {date(open.started_ms)} · {ms(Math.max(0, now - open.started_ms))}{" "}
+          · peak loss {percent(open.peak_loss_percent)}
+        </p>
+      )}
+      <Warnings warnings={status.data?.warnings ?? []} />
+    </section>
+  );
+}
+
+/** "Network healthy · 940 Mb/s down · WAN 11 ms · 0% loss"; a missing reading is left out. */
+function networkInsight(status: Endpoints["/v1/network"] | null | undefined, now: number) {
+  const fresh = freshStatus(status, now);
+  if (!fresh) return status ? "No network samples in the last 90 s" : undefined;
+  const badge = networkBadge(fresh);
+  const wan = layerNow(fresh.targets, "wan");
+  const test = fresh.latest_speed_test;
+  return [
+    badge.tone === "ok"
+      ? "Network healthy"
+      : `Network ${badge.label.charAt(0).toLowerCase()}${badge.label.slice(1)}`,
+    test?.outcome === "ok" ? `${mbps(test.download_bps)} down` : null,
+    wan.latency == null ? null : `WAN ${number(wan.latency, "ms")}`,
+    wan.loss == null ? null : `${percent(wan.loss)} WAN loss`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function Events({ now }: { now: number }) {
   const pages = useCursorPages();
   const events = useApi("/v1/network/events", `?limit=20${pages.cursor}`, 0, {
     keepPrevious: true,
@@ -111,7 +201,6 @@ function Events({ now, index }: { now: number; index: number }) {
       title="Network events"
       subtitle="Degraded and down episodes, newest first"
       icon={<History />}
-      index={index}
       aria-label="Network events"
     >
       <ResourceState
@@ -170,12 +259,10 @@ function SpeedTests({
   resource,
   range,
   now,
-  index,
 }: {
   resource: Resource<Endpoints["/v1/network/speed-tests"]>;
   range: NetworkRange;
   now: number;
-  index: number;
 }) {
   const tests = resource.data?.tests ?? [];
   const { rows: recent, page, pages, newer, older } = usePages([...tests].reverse(), 10);
@@ -188,7 +275,6 @@ function SpeedTests({
           : `Last ${speedRange[range]}`
       }
       icon={<Gauge />}
-      index={index}
       aria-label="Speed tests"
     >
       <ResourceState
@@ -223,7 +309,10 @@ function SpeedTests({
   );
 }
 
-/** Network drill-down: live state, per-layer history with event bands, events and speed tests. */
+/**
+ * Network: status and the insight sentence, the live state as tiles, per-layer history with
+ * event bands, then probe targets, events and speed tests behind "Show details".
+ */
 export default function NetworkPage({
   status,
   now,
@@ -273,11 +362,18 @@ export default function NetworkPage({
     return () => controller.abort();
   }, [range, revision, episode]);
   const since = now - rangeMs[range];
+  const assessment = networkStatus(status, networkBadge(freshStatus(status.data, now)));
   return (
     <main id="main" className="dashboard network-page">
       <PageHeader
         eyebrow="Network"
         title="Network · Latency, loss & throughput"
+        status={
+          assessment ? (
+            <StatusBadge assessment={assessment} now={now} subject="Network" brief />
+          ) : undefined
+        }
+        insight={networkInsight(status.data, now)}
         aside="factory-gpu · LAN, WAN, DNS and Tailnet"
       />
       <Live status={status} now={now} />
@@ -308,8 +404,23 @@ export default function NetworkPage({
           </Suspense>
         )}
       </section>
-      <Events key={episode} now={now} index={6} />
-      <SpeedTests resource={speed} range={range} now={now} index={7} />
+      <Drilldown
+        id="targets"
+        title="probe targets"
+        description="Latency, loss and jitter per target, and the last speed test"
+      >
+        <Targets status={status} now={now} />
+      </Drilldown>
+      <Drilldown id="events" title="network events" description="Degraded and down episodes">
+        <Events key={episode} now={now} />
+      </Drilldown>
+      <Drilldown
+        id="speed"
+        title="speed tests"
+        description="Download, upload and loaded latency per test"
+      >
+        <SpeedTests resource={speed} range={range} now={now} />
+      </Drilldown>
     </main>
   );
 }

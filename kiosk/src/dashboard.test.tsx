@@ -236,7 +236,7 @@ describe("UPS telemetry", () => {
     );
   });
   it("routes /ups, switches every chart range, and renders restart wording and settings", async () => {
-    window.history.replaceState(null, "", "/ups");
+    window.history.replaceState(null, "", "/ups#events,settings");
     const fetch = api();
     render(<App />);
     expect(
@@ -285,7 +285,7 @@ describe("UPS telemetry", () => {
     expect(await screen.findByText("Settings saved.")).toBeInTheDocument();
   });
   it("shows a failed settings PUT in the shared Alert with the server's exact message", async () => {
-    window.history.replaceState(null, "", "/ups");
+    window.history.replaceState(null, "", "/ups#settings");
     const fetch = api();
     const defaults = fetch.getMockImplementation()!;
     fetch.mockImplementation((path: string, init?: RequestInit) =>
@@ -315,7 +315,7 @@ describe("UPS telemetry", () => {
     expect(screen.getByRole("button", { name: "Save settings" })).toBeEnabled();
   });
   it("never shows a negative duration for an event newer than the UI clock", async () => {
-    window.history.replaceState(null, "", "/ups");
+    window.history.replaceState(null, "", "/ups#events");
     const fetch = api();
     const defaults = fetch.getMockImplementation()!;
     fetch.mockImplementation((path) =>
@@ -348,12 +348,13 @@ describe("UPS telemetry", () => {
     expect(within(live).getByText("0 s")).toBeInTheDocument();
     view.rerender(<UpsPage {...props} current={{ ...current, runtime_s: 300 }} />);
     expect(within(live).getByText("0 s")).toBeInTheDocument();
+    // Past 30 s the sample is no reading: Stale, with its last-seen time, and no values.
     view.rerender(<UpsPage {...props} now={now + 30_001} />);
-    expect(within(live).getByText("No data")).toBeInTheDocument();
+    expect(within(live).getByText(/^Stale · last seen/)).toBeInTheDocument();
     expect(within(live).queryByText("144 W")).not.toBeInTheDocument();
   });
   it("pages tied event cursors, refreshes on ups.event, and limits hourly health to 70–110 W", async () => {
-    window.history.replaceState(null, "", "/ups");
+    window.history.replaceState(null, "", "/ups#events,battery");
     const fetch = api();
     const defaults = fetch.getMockImplementation()!;
     let detail = "Passed self-test";

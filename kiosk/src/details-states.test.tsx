@@ -30,7 +30,7 @@ beforeEach(() => {
 /** Each details page, the requests that feed it, and the regions that must show the state. */
 const pages = [
   {
-    path: "/ups",
+    path: "/ups#events,energy,settings",
     owns: (path: string) => /^\/v1\/(ups\/|settings\/ups)/.test(path),
     regions: ["UPS history", "Power events", "Energy", "UPS settings"],
   },
@@ -40,7 +40,7 @@ const pages = [
     regions: [],
   },
   {
-    path: "/network",
+    path: "/network#targets,events,speed",
     owns: (path: string) => path.startsWith("/v1/network"),
     regions: ["Live network", "Network history", "Network events", "Speed tests"],
   },
@@ -139,7 +139,11 @@ describe("states a page owns only in part", () => {
 
   it("shows a skeleton in Battery health while only the self-test history is pending", async () => {
     // limit=200 is the self-test/outage history; limit=20 is the timeline, which answers.
-    await open("/ups", (path) => path.startsWith("/v1/ups/events?limit=200"), pending);
+    await open(
+      "/ups#events,battery",
+      (path) => path.startsWith("/v1/ups/events?limit=200"),
+      pending,
+    );
     const health = screen.getByRole("region", { name: "Battery health" });
     await waitFor(() =>
       expect(within(health).getByLabelText("Loading section")).toBeInTheDocument(),
@@ -152,7 +156,11 @@ describe("states a page owns only in part", () => {
   });
 
   it("shows the self-test history failure in Battery health", async () => {
-    await open("/ups", (path) => path.startsWith("/v1/ups/events?limit=200"), failed);
+    await open(
+      "/ups#events,battery",
+      (path) => path.startsWith("/v1/ups/events?limit=200"),
+      failed,
+    );
     const health = screen.getByRole("region", { name: "Battery health" });
     const alert = await within(health).findByRole("alert");
     expect(alert).toHaveTextContent("Unable to load the self-test history");

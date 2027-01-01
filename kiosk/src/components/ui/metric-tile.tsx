@@ -30,7 +30,14 @@ export function MetricTile({
   assessment?: Assessment | null | undefined;
   /** Shown after the status word, or alone in muted text without a status. */
   note?: ReactNode | undefined;
-  meter?: { value: number | null | undefined; limits?: readonly number[] | undefined } | undefined;
+  meter?:
+    | {
+        value: number | null | undefined;
+        limits?: readonly number[] | undefined;
+        /** Named markers in place of the Degraded and Down limits, such as a UPS's low charge. */
+        markers?: { at: number; label: string }[] | undefined;
+      }
+    | undefined;
   now: number;
 }) {
   const status = assessment?.status;
@@ -59,10 +66,13 @@ export function MetricTile({
                     ? "muted"
                     : "accent"
           }
-          markers={(meter.limits ?? []).map((at, i) => ({
-            at,
-            label: i === 0 ? `Degraded at ${at}%` : `Down at ${at}%`,
-          }))}
+          markers={
+            meter.markers ??
+            (meter.limits ?? []).map((at, i) => ({
+              at,
+              label: i === 0 ? `Degraded at ${at}%` : `Down at ${at}%`,
+            }))
+          }
         />
       )}
       {assessment ? (

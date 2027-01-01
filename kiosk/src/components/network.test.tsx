@@ -158,7 +158,8 @@ describe("network row", () => {
 
 describe("network page", () => {
   const open = async () => {
-    window.history.replaceState(null, "", "/network");
+    // Probe targets, events and speed tests sit behind "Show details"; the hash opens them.
+    window.history.replaceState(null, "", "/network#targets,events,speed");
     render(<App />);
     expect(
       await screen.findByRole("heading", { name: "Network · Latency, loss & throughput" }),

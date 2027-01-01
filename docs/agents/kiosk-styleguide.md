@@ -257,7 +257,7 @@ is on).
 - `MetricTile` / `MetricGrid` (`ui/metric-tile.tsx`): the key indicators under
   the header, two across on phones and `columns` across from 1024 px. A tile
   shows its value, an optional `MeterBar` with markers at the Degraded and Down
-  limits (`LIMITS`), and its status icon and word ("Degraded · disk 88%")
+  limits (`LIMITS`) or named ones (a UPS's warning and low charge), and its status icon and word ("Degraded · disk 88%")
   when the metric has a limit; `note` replaces the words after the status.
   Stale tiles mute the value and say "last seen".
 - `TrendCard` (`trend-card.tsx`) draws a lazily loaded `SeriesChart`

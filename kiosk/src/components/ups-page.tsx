@@ -3,21 +3,23 @@ import { BatteryCharging, History, Plug, Settings2, Zap } from "lucide-react";
 import { apiUrl, useApi } from "../api/client";
 import type { LiveState } from "../api/stream";
 import type { Endpoints, UpsCurrent, UpsEvent, UpsRange, UpsSettings } from "../api/types";
-import { ms, number, usd } from "../lib/format";
+import { minutes, ms, number, usd } from "../lib/format";
 import { useCursorPages, usePages } from "../lib/pages";
 import { electricityRate, rateInput } from "../lib/ups";
+import { upsStatus } from "../lib/verdict";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { Drilldown } from "./ui/drilldown";
 import { KeyValue } from "./ui/key-value";
-import { MeterBar } from "./ui/meter-bar";
+import { MetricGrid, MetricTile } from "./ui/metric-tile";
 import { PageHeader } from "./ui/page-header";
 import { Pager } from "./ui/pager";
 import { Panel, Tile } from "./ui/panel";
 import { RangeToggle } from "./ui/range-toggle";
 import { Stat } from "./ui/stat";
-import { StatusChip } from "./ui/status-chip";
+import { StatusBadge, StatusChip } from "./ui/status-chip";
 import { ResourceState } from "./sections";
-import { runtime, upsState, upsTone } from "./ups";
+import { runtime, upsState, type UpsLabel } from "./ups";
 import UpsControls from "./ups-controls";
 
 const UpsCharts = lazy(() => import("./ups-charts"));
@@ -160,7 +162,7 @@ function Energy({ range, revision }: { range: Exclude<UpsRange, "1h">; revision:
   );
 }
 
-function Timeline({ now, index }: { now: number; index: number }) {
+function Timeline({ now }: { now: number }) {
   const pages = useCursorPages();
   const events = useApi("/v1/ups/events", `?limit=20${pages.cursor}`, 0, { keepPrevious: true });
   const next = events.data;
@@ -169,7 +171,6 @@ function Timeline({ now, index }: { now: number; index: number }) {
       title="Power events"
       subtitle="Outages, low battery and self-tests"
       icon={<History />}
-      index={index}
       aria-label="Power events"
     >
       <ResourceState
@@ -219,6 +220,72 @@ function Timeline({ now, index }: { now: number; index: number }) {
             : undefined
         }
       />
+    </Panel>
+  );
+}
+
+/**
+ * "On line · 100% charge · 45 min runtime · 52 W load", or on battery "On battery · 76%
+ * charge · 212 s until the shutdown threshold". Without a fresh sample: "No UPS data".
+ */
+function upsInsight(state: UpsLabel, fresh: UpsCurrent | null, shutdown: number | null) {
+  if (!fresh) return "No UPS data";
+  return [
+    state === "Online" ? "On line" : state,
+    fresh.charge_percent == null ? null : `${number(fresh.charge_percent)}% charge`,
+    fresh.on_battery
+      ? shutdown == null
+        ? null
+        : `${Math.floor(shutdown)} s until the shutdown threshold`
+      : fresh.runtime_s == null
+        ? null
+        : `${minutes(fresh.runtime_s * 1000)} runtime`,
+    fresh.load_w == null ? null : `${number(fresh.load_w)} W load`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+/** Load over the last 15 minutes from the stream; a gap over 30 s breaks the line. */
+function LiveLoad({ samples: all, now }: { samples: LiveState["upsSamples"]; now: number }) {
+  const samples = all.filter((sample) => sample.ts_ms >= now - 900_000);
+  const sparkMax = Math.max(1, ...samples.map((sample) => sample.load_w ?? 0));
+  const spark = samples
+    .map((sample, index) => {
+      if (sample.load_w == null) return "";
+      const previous = samples[index - 1];
+      const command =
+        previous?.load_w != null && sample.ts_ms - previous.ts_ms <= 30_000 ? "L" : "M";
+      return `${command}${(100 * (sample.ts_ms - (now - 900_000))) / 900_000},${42 - (40 * sample.load_w) / sparkMax}`;
+    })
+    .join(" ");
+  return (
+    <Panel title="Live load" subtitle="Streamed every 15 s" icon={<Plug />} aria-label="Live load">
+      <div className="ups-spark">
+        <span className="muted">Load · last 15 min (live) · 0–{number(sparkMax)} W</span>
+        <svg
+          viewBox="0 0 100 44"
+          preserveAspectRatio="none"
+          role="img"
+          aria-label="15-minute live load sparkline"
+        >
+          <defs>
+            <linearGradient id="ups-spark-fill" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="var(--accent-text)" stopOpacity={0.35} />
+              <stop offset="100%" stopColor="var(--accent-text)" stopOpacity={0} />
+            </linearGradient>
+          </defs>
+          {spark && <path d={`${spark} V44 H0 Z`} fill="url(#ups-spark-fill)" stroke="none" />}
+          <path
+            d={spark}
+            fill="none"
+            stroke="var(--accent-text)"
+            strokeWidth="1.5"
+            vectorEffect="non-scaling-stroke"
+          />
+        </svg>
+        {!samples.length && <span className="muted">Waiting for live samples</span>}
+      </div>
     </Panel>
   );
 }
@@ -292,20 +359,8 @@ export default function UpsPage({
   }, [range, revision]);
   const state = upsState({ current, now });
   const fresh = state === "No data" ? null : current!;
-  const alarm = state === "On battery" || state === "Low battery";
   const elapsed = fresh ? Math.max(0, (now - fresh.ts_ms) / 1000) : 0;
   const shutdown = fresh?.runtime_s == null ? null : Math.max(0, fresh.runtime_s - elapsed - 300);
-  const samples = live.upsSamples.filter((sample) => sample.ts_ms >= now - 900_000);
-  const sparkMax = Math.max(1, ...samples.map((sample) => sample.load_w ?? 0));
-  const spark = samples
-    .map((sample, index) => {
-      if (sample.load_w == null) return "";
-      const previous = samples[index - 1];
-      const command =
-        previous?.load_w != null && sample.ts_ms - previous.ts_ms <= 30_000 ? "L" : "M";
-      return `${command}${(100 * (sample.ts_ms - (now - 900_000))) / 900_000},${42 - (40 * sample.load_w) / sparkMax}`;
-    })
-    .join(" ");
   const selfTest = eventHistory.events.find((event) => event.kind === "self_test");
   const installed = settings.data?.battery_installed_ms;
   const replace = installed == null ? null : new Date(installed);
@@ -320,48 +375,39 @@ export default function UpsPage({
     ) ?? [];
   // Newest hour first, a day per page: a year of hourly points is ~900 rows.
   const trendPages = usePages([...trend].reverse(), 24);
+  const assessment = upsStatus(state, current);
   return (
     <main id="main" className="dashboard ups-page">
-      <PageHeader eyebrow="Power" title="UPS · Power & battery" aside="factory-gpu, modem, eero" />
-      <Panel
-        title="Live"
-        subtitle="Streamed every 15 s"
-        icon={<Plug />}
-        index={0}
-        className="ups-live"
-        tone={alarm ? "fail" : state === "Replace battery" ? "warn" : undefined}
-        action={
-          <StatusChip tone={upsTone(state)} dot={state !== "No data"} pulse={alarm}>
-            {state}
-          </StatusChip>
-        }
-        aria-label="Live UPS"
-      >
+      <PageHeader
+        eyebrow="Power"
+        title="UPS · Power & battery"
+        status={<StatusBadge assessment={assessment} now={now} subject="UPS" brief />}
+        insight={upsInsight(state, fresh, shutdown)}
+        aside="factory-gpu, modem, eero"
+      />
+      <section aria-label="Live UPS" className="ups-live">
         <ResourceState loading={status.loading} error={status.error} />
-        <div className="ups-live-grid">
-          <div>
-            <Stat
-              label="Charge"
-              value={fresh?.charge_percent ?? null}
-              format={(n) => `${number(n)}%`}
-              tone={alarm ? "fail" : undefined}
-              size="lg"
-            />
-            <MeterBar
-              label="Charge"
-              value={fresh?.charge_percent}
-              tone={alarm ? "fail" : fresh ? "ok" : "muted"}
-              markers={[
+        <MetricGrid columns={4}>
+          <MetricTile
+            label="Charge"
+            value={fresh?.charge_percent ?? null}
+            format={(n) => `${number(n)}%`}
+            assessment={assessment}
+            note={state === "Online" ? "on line" : undefined}
+            meter={{
+              value: fresh?.charge_percent,
+              markers: [
                 ...(fresh?.charge_warning_percent == null
                   ? []
                   : [{ at: fresh.charge_warning_percent, label: "Warning" }]),
                 ...(fresh?.charge_low_percent == null
                   ? []
                   : [{ at: fresh.charge_low_percent, label: "Low / shutdown" }]),
-              ]}
-            />
-          </div>
-          <Stat
+              ],
+            }}
+            now={now}
+          />
+          <MetricTile
             label={fresh?.on_battery ? "Until shutdown threshold" : "Runtime"}
             value={
               fresh?.on_battery
@@ -372,47 +418,36 @@ export default function UpsPage({
                     : `${Math.floor(shutdown)} s`
                 : runtime(fresh?.runtime_s)
             }
-            tone={alarm ? "fail" : undefined}
-            size="lg"
+            note={
+              fresh?.on_battery
+                ? "keeps a 300 s reserve"
+                : fresh
+                  ? "at the current load"
+                  : undefined
+            }
+            now={now}
           />
-          <Stat
+          <MetricTile
             label="Load"
-            value={`${number(fresh?.load_w)} W`}
-            note={`${number(fresh?.load_percent)}% of ${number(fresh?.load_nominal_w)} W`}
-            size="lg"
+            value={fresh ? `${number(fresh.load_w)} W` : null}
+            note={
+              fresh
+                ? `${number(fresh.load_percent)}% of ${number(fresh.load_nominal_w)} W`
+                : undefined
+            }
+            now={now}
           />
-          <Stat
+          <MetricTile
             label="Input"
-            value={`${number(fresh?.input_v)} V`}
-            note={`Output ${number(fresh?.output_v)} V · Battery ${number(fresh?.battery_v)} V`}
-            size="lg"
+            value={fresh ? `${number(fresh.input_v)} V` : null}
+            note={
+              fresh
+                ? `Output ${number(fresh.output_v)} V · Battery ${number(fresh.battery_v)} V`
+                : undefined
+            }
+            now={now}
           />
-        </div>
-        <div className="ups-spark">
-          <span className="muted">Load · last 15 min (live) · 0–{number(sparkMax)} W</span>
-          <svg
-            viewBox="0 0 100 44"
-            preserveAspectRatio="none"
-            role="img"
-            aria-label="15-minute live load sparkline"
-          >
-            <defs>
-              <linearGradient id="ups-spark-fill" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="var(--accent-text)" stopOpacity={0.35} />
-                <stop offset="100%" stopColor="var(--accent-text)" stopOpacity={0} />
-              </linearGradient>
-            </defs>
-            {spark && <path d={`${spark} V44 H0 Z`} fill="url(#ups-spark-fill)" stroke="none" />}
-            <path
-              d={spark}
-              fill="none"
-              stroke="var(--accent-text)"
-              strokeWidth="1.5"
-              vectorEffect="non-scaling-stroke"
-            />
-          </svg>
-          {!samples.length && <span className="muted">Waiting for live samples</span>}
-        </div>
+        </MetricGrid>
         {fresh?.on_battery && (
           <p className="status-warn ups-live-note">
             Shutdown at 30% charge or 300 s runtime, whichever comes first. Charge{" "}
@@ -425,7 +460,7 @@ export default function UpsPage({
               {warning}
             </p>
           ))}
-      </Panel>
+      </section>
       <section aria-label="UPS history" className="ups-history">
         <div className="row section-head">
           <h3>History</h3>
@@ -444,13 +479,18 @@ export default function UpsPage({
           </Suspense>
         )}
       </section>
-      <div className="ups-chart-grid">
-        <Timeline key={revision} now={now} index={2} />
+      <Drilldown id="events" title="power events" description="Outages, low battery and self-tests">
+        <Timeline key={revision} now={now} />
+      </Drilldown>
+      <Drilldown
+        id="battery"
+        title="battery health"
+        description="Last self-test, battery age and the hourly runtime trend"
+      >
         <Panel
           title="Battery health"
           subtitle="Self-test, age and runtime trend"
           icon={<BatteryCharging />}
-          index={3}
           aria-label="Battery health"
         >
           <ResourceState
@@ -517,11 +557,16 @@ export default function UpsPage({
             <p className="empty">No hourly samples at the reference load in the last year.</p>
           )}
         </Panel>
+      </Drilldown>
+      <Drilldown
+        id="energy"
+        title="energy and cost"
+        description="Measured energy over 24 h, 7, 30 and 365 days"
+      >
         <Panel
           title="Energy & cost"
           subtitle="Measured energy only; gaps are not extrapolated."
           icon={<Zap />}
-          index={4}
           aria-label="Energy"
         >
           <div className="ups-energy">
@@ -530,12 +575,24 @@ export default function UpsPage({
             ))}
           </div>
         </Panel>
+      </Drilldown>
+      <Drilldown
+        id="live"
+        title="live load"
+        description="Load over the last 15 minutes, streamed every 15 s"
+      >
+        <LiveLoad samples={live.upsSamples} now={now} />
+      </Drilldown>
+      <Drilldown
+        id="settings"
+        title="settings and controls"
+        description="Electricity rate, battery date and UPS controls"
+      >
         <Panel
           id="ups-settings"
           title="UPS settings"
           subtitle="Electricity rate and battery date"
           icon={<Settings2 />}
-          index={5}
           aria-label="UPS settings"
         >
           {settings.data ? (
@@ -554,7 +611,7 @@ export default function UpsPage({
           )}
         </Panel>
         <UpsControls />
-      </div>
+      </Drilldown>
     </main>
   );
 }
