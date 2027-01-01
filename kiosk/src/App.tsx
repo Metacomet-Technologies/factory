@@ -337,7 +337,9 @@ export default function App() {
         : [],
     );
     return {
-      ...syncStatus(alerts, usageDay.data, devices, now),
+      ...syncStatus(health, alerts, usageDay.data, devices, now),
+      syncedAt: health.data?.meter_sync?.synced_at_ms ?? null,
+      error: health.data?.meter_sync?.error ?? null,
       laggingSince:
         alerts.data?.active.find((alert) => alert.key === "meter:sync")?.opened_at_ms ?? null,
       devices,

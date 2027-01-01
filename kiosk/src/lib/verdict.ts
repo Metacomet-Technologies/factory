@@ -5,6 +5,7 @@ import type {
   Gpu,
   GpuFlag,
   GpuSample,
+  Health,
   Pricing,
   Usage,
   UpsCurrent,
@@ -118,12 +119,26 @@ export function networkStatus(
   }
 }
 
+/** `/v1/health` `meter_sync.state` as the Sync row's sentence and status. */
+const METER_SYNC: Record<string, [string, Assessment]> = {
+  ok: ["Meter sync OK", { status: "healthy" }],
+  lagging: ["Sync lagging", { status: "degraded", reason: "meter sync lagging" }],
+  stalled: ["Sync lagging", { status: "degraded", reason: "no meter sync for 5 min" }],
+  rebuilding: [
+    "Rebuilding request history",
+    { status: "degraded", reason: "rebuilding request history" },
+  ],
+  starting: ["Meter sync starting", { status: "unknown", reason: "no meter sync yet" }],
+};
+
 /**
- * Sync: the meter → factory-api request sync (alert `meter:sync`, or the usage warning while
- * request history rebuilds) and every live agent's upload queue. A satellite that is off is
- * left out; its machine tile already says so.
+ * Sync: the meter → factory-api request sync, as `/v1/health` reports it, and every live agent's
+ * upload queue. A server without `meter_sync` falls back to alert `meter:sync` and the usage
+ * warning while request history rebuilds. A satellite that is off is left out; its machine tile
+ * already says so.
  */
 export function syncStatus(
+  health: Resource<Health>,
   alerts: Resource<Alerts>,
   usage: Usage | null | undefined,
   agents: { id: string; view: DeviceView; off: boolean }[],
@@ -131,16 +146,26 @@ export function syncStatus(
 ): Assessment & { meter: string; agents: string } {
   const checks: Assessment[] = [];
   let meter = "Meter sync OK";
-  if (alerts.error && !alerts.data) {
+  const reported = health.data?.meter_sync as Health["meter_sync"] | undefined;
+  const known = reported && METER_SYNC[reported.state];
+  if (known) {
+    meter = known[0];
+    checks.push(known[1]);
+  } else if (reported) {
+    meter = "Meter sync unknown";
+    checks.push({ status: "unknown", reason: "meter sync unknown" });
+  } else if (alerts.error && !alerts.data) {
     meter = "Meter sync unknown";
     checks.push({ status: "unknown", reason: "alerts unavailable" });
-  } else if (active(alerts.data, "meter:sync")) {
-    meter = "Sync lagging";
-    checks.push({ status: "degraded", reason: "meter sync lagging" });
-  }
-  if (usage?.warnings.some((warning) => warning.startsWith("meter: rebuilding"))) {
-    meter = "Rebuilding request history";
-    checks.push({ status: "degraded", reason: "rebuilding request history" });
+  } else {
+    if (active(alerts.data, "meter:sync")) {
+      meter = "Sync lagging";
+      checks.push({ status: "degraded", reason: "meter sync lagging" });
+    }
+    if (usage?.warnings.some((warning) => warning.startsWith("meter: rebuilding"))) {
+      meter = "Rebuilding request history";
+      checks.push({ status: "degraded", reason: "rebuilding request history" });
+    }
   }
   let backlog = 0;
   let stale = 0;

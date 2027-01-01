@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 import { ciFixtures } from "../../mock/ci-fixtures";
 import { siteFixtures } from "../../mock/site-fixtures";
-import type { CiView, DeviceView, Fleet } from "../api/types";
+import { fixtures } from "../../mock/fixtures";
+import type { CiView, DeviceView, Endpoints, Fleet, Health } from "../api/types";
 import { ciStatus, passRate, waitingJobs } from "./ci";
 import { machineStatus } from "./devices";
 import type { Assessment } from "./status";
-import { insight, rollup, type RollupItem } from "./verdict";
+import { insight, rollup, syncStatus, type RollupItem } from "./verdict";
 
 const NOW = Date.UTC(2026, 11, 31, 18);
 const MIN = 60_000;
@@ -192,5 +193,41 @@ describe("banner rollup", () => {
     expect(
       insight({ machines: [{ status: "healthy" }], ciRunsToday: null, ciPass: null, requests: 3 }),
     ).toBe("1 machine healthy · 3 LLM requests in 24 h");
+  });
+});
+
+describe("sync status", () => {
+  const resource = <T>(data: T | null) => ({ data, error: null, loading: false });
+  const health = (meter_sync?: Partial<Health["meter_sync"]>) =>
+    resource({
+      ...fixtures().health,
+      meter_sync: meter_sync && { lag_ms: 0, rebuilding: false, state: "ok", ...meter_sync },
+    } as Health);
+  const lagAlert = resource({
+    active: [{ key: "meter:sync", severity: "warning", opened_at_ms: 1 }],
+    recent: [],
+  } as unknown as Endpoints["/v1/alerts"]);
+  const quiet = resource({ active: [], recent: [] } as unknown as Endpoints["/v1/alerts"]);
+  it("uses the server's meter sync state over the alert", () => {
+    expect(syncStatus(health({ state: "lagging" }), quiet, null, [], 0)).toMatchObject({
+      status: "degraded",
+      meter: "Sync lagging",
+    });
+    expect(syncStatus(health({ state: "ok" }), lagAlert, null, [], 0)).toMatchObject({
+      status: "healthy",
+      meter: "Meter sync OK",
+    });
+    expect(syncStatus(health({ state: "rebuilding" }), quiet, null, [], 0)).toMatchObject({
+      status: "degraded",
+      meter: "Rebuilding request history",
+    });
+    expect(syncStatus(health({ state: "future" }), quiet, null, [], 0).status).toBe("unknown");
+  });
+  it("falls back to alert meter:sync when the server has no meter_sync", () => {
+    expect(syncStatus(health(), lagAlert, null, [], 0)).toMatchObject({
+      status: "degraded",
+      meter: "Sync lagging",
+    });
+    expect(syncStatus(health(), quiet, null, [], 0).status).toBe("healthy");
   });
 });

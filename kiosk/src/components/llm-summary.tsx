@@ -13,7 +13,10 @@ import { StatusBadge } from "./ui/status-chip";
 export type SyncSummary = Assessment & {
   meter: string;
   agents: string;
-  /** When alert `meter:sync` opened, while it is active. */
+  /** `/v1/health` `meter_sync`: the last successful sync and the last attempt's error. */
+  syncedAt: number | null;
+  error: string | null;
+  /** When alert `meter:sync` opened, while it is active: the fallback for older servers. */
   laggingSince: number | null;
   devices: { id: string; view: DeviceView; off: boolean }[];
 };
@@ -171,9 +174,13 @@ export function SyncPanel({
         rows={[
           [
             "Meter",
-            sync.laggingSince != null
-              ? `${sync.meter} since ${seen(sync.laggingSince, now)} (alert meter:sync, after 5 min without a sync)`
-              : sync.meter,
+            sync.syncedAt != null
+              ? `${sync.meter} · last sync ${seen(sync.syncedAt, now)}${
+                  sync.error ? ` · last attempt failed: ${sync.error}` : ""
+                }`
+              : sync.laggingSince != null
+                ? `${sync.meter} since ${seen(sync.laggingSince, now)} (alert meter:sync, after 5 min without a sync)`
+                : sync.meter,
           ],
           [
             "Retention",

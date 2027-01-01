@@ -28,6 +28,7 @@ const METER_WORD: Record<string, string> = {
   "Sync lagging": "Lagging",
   "Rebuilding request history": "Rebuilding",
   "Meter sync unknown": "Unknown",
+  "Meter sync starting": "Starting",
 };
 
 /**
