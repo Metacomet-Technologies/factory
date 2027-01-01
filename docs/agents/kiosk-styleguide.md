@@ -158,8 +158,7 @@ nothing on the page moves or resizes.
 - Anything whose content changes size gets a fixed or reserved box: chart
   heights are fixed in `index.css`, and the request log has a fixed height
   below 1280 px and fills its grid-sized panel above, and scrolls. Status and warning content that comes and goes is
-  always rendered in its reserved slot, never conditionally: the banner's chip
-  list (one row, two on phones; extra chips scroll inside it), the machine
+  always rendered in its reserved slot, never conditionally: the machine
   tiles (one height each: a long name ends in an ellipsis, the reading takes
   at most two lines on phones), and `Warnings reserve` on overview
   cards (three lines that scroll, full text on the details page). Panel headers
@@ -193,6 +192,9 @@ is on).
   every machine and shared system (Down > Degraded > Unknown/stale > Healthy;
   an Off satellite never counts), a headline, the insight sentence, and one
   chip per problem, worst first, each linking to the page that explains it.
+  The chips follow the insight on its line and wrap like words (their own rows
+  on phones), so every one shows and none leave empty space; a problem that
+  starts a new line moves the page by that line, by design.
   Add a new overview signal as a rollup item in `App.tsx`, not to the
   component.
 - `Stat` / `StatGrid` (`ui/stat.tsx`): label above a Geist Mono number. Pass a
@@ -291,8 +293,9 @@ stacks; numbers get `tabular-nums` from `body`.
 - Frame: the document is the only page scroller. `#root` is at least
   `100dvh`, the top bar is `position: sticky`, the footer ends the page. No
   page area scrolls by itself (iOS Safari then collapses its toolbars and
-  keeps native momentum); the reserved MET-296 boxes (request log, Verdict
-  chips, service details, warning slots) and tables wider than a phone
+  keeps native momentum); the reserved MET-296 boxes (request log, service
+  details, warning slots), the banner's insight and chips on a 1600 px or wider
+  screen past two lines, and tables wider than a phone
   (`overflow-x` on that element only) are the exceptions. Because the document
   scrolls, `App.tsx` keeps an offset per history entry: an in-app link opens
   its page at the top, with the heading below the top bar, and Back/Forward

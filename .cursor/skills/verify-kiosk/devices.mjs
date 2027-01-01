@@ -40,7 +40,7 @@ const PAGES = ["/", "/ci", "/ups", "/llm", "/network", "/devices/factory-gpu", "
 // Fixed-height boxes that scroll on purpose (styleguide, MET-296).
 const SCROLLERS = [
   "[role=log]",
-  ".verdict-items",
+  ".verdict-line",
   ".service-detail",
   ".warning-slot",
   ".select-content",

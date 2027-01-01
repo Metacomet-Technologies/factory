@@ -667,24 +667,27 @@
   font-weight: 500;
   line-height: 1.35;
 }
-/* One reserved chip row (two on phones): chips arriving, clearing or wrapping never resize the
-   banner. More chips than fit scroll inside it; the headline still counts every one. */
+/* One chip per problem, flowing after the insight sentence like words: a few share its line
+   and cost no height, more wrap onto the next lines, and none leave no gap. */
+.verdict-line {
+  margin: 0;
+  min-width: 0;
+}
+.verdict-line .verdict-insight {
+  display: inline;
+  margin-right: 4px;
+}
 .verdict-items {
-  display: flex;
-  flex-wrap: wrap;
-  align-content: start;
-  gap: 6px 8px;
-  margin: 4px 0 0;
+  display: inline;
+  margin: 0;
   padding: 0;
   list-style: none;
-  min-width: 0;
-  height: 24px;
-  overflow-y: auto;
-  scrollbar-gutter: stable;
 }
 .verdict-items li {
-  min-width: 0;
+  display: inline-flex;
+  vertical-align: middle;
   max-width: 100%;
+  margin: 3px 8px 3px 0;
 }
 .verdict-link {
   display: inline-flex;
@@ -699,7 +702,16 @@
 .verdict-link .chip {
   max-width: 100%;
 }
+/* "Updated 12 s ago" sits in the top corner beside the headline, so the insight line keeps
+   the banner's full width for its chips. */
+.panel.verdict {
+  position: relative;
+}
 .verdict-rest {
+  position: absolute;
+  top: 14px;
+  right: 16px;
+  margin: 0;
   color: var(--muted-foreground);
   font-size: 12px;
   white-space: nowrap;
@@ -2608,10 +2620,7 @@ a.insight-row:hover {
   .brand-lockup {
     height: 24px;
   }
-  /* Two reserved chip rows on phones; the "Updated" time is in the top bar's Live chip. */
-  .verdict-items {
-    height: 54px;
-  }
+  /* The "Updated" time is in the top bar's Live chip on phones. */
   .verdict-rest {
     display: none;
   }
@@ -2712,7 +2721,7 @@ a.insight-row:hover {
   .dashboard {
     padding-block: 20px 32px;
   }
-  /* Phones: title and count on the first line, then two reserved chip rows. */
+  /* Phones: title and count on the first line, then the chips. */
   .panel.verdict {
     flex-wrap: wrap;
     row-gap: 8px;
@@ -2720,10 +2729,18 @@ a.insight-row:hover {
   .verdict-rest {
     margin-left: auto;
   }
+  /* Phones: the chips start their own rows under the insight. */
+  .verdict-line .verdict-insight {
+    display: block;
+  }
   .verdict-items {
-    order: 1;
-    flex-basis: 100%;
-    height: 56px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    margin-top: 6px;
+  }
+  .verdict-items li {
+    margin: 0;
   }
   .page-header {
     align-items: start;
@@ -2744,6 +2761,21 @@ a.insight-row:hover {
   }
 }
 /* 27-inch and wider: the overview fills the width; charts grow instead of a centred strip. */
+/* Two lines of insight and chips (about eight problems) fit the 1728 × 1117 kiosk unscrolled;
+   a rare third line scrolls inside the banner instead of pushing the footer off the screen. */
+@media (min-width: 1600px) {
+  .verdict-line {
+    max-height: 64px;
+    overflow-y: auto;
+  }
+}
+/* Below about 420 px the lockup and the top bar's actions leave the breadcrumb a few
+   letters; the page heading names the page there instead. */
+@media (max-width: 419px) {
+  .crumbs {
+    display: none;
+  }
+}
 @media (min-width: 1920px) {
   :root {
     --gutter: 40px;
@@ -2778,16 +2810,13 @@ a.insight-row:hover {
     min-width: 44px;
     justify-content: center;
   }
-  /* Each banner chip is a 44 px tall link around its 24 px chip; the reserved rows grow to
-     match (one row, two on phones), so chips arriving still never move the page. */
+  /* Each banner chip is a 44 px tall link around its 24 px chip. */
   .verdict-link {
     min-height: 44px;
     align-items: center;
   }
-  .verdict-items {
-    height: 44px;
-    row-gap: 0;
-    margin-top: 0;
+  .verdict-items li {
+    margin-block: 0;
   }
   /* The tile name only becomes a link once /v1/devices loads; the taller hit area must not
      grow its row then, or every card below shifts under the reader's finger. */
@@ -2863,9 +2892,4 @@ a.insight-row:hover {
 .paging {
   opacity: 0.55;
   transition: opacity 120ms;
-}
-@media (pointer: coarse) and (max-width: 639px) {
-  .verdict-items {
-    height: 88px;
-  }
 }
