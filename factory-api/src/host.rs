@@ -167,11 +167,32 @@ pub struct MonitoringPoint {
 }
 
 /// One stored collection: its point and the span its journal error count covers.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Stored nested, not `#[serde(flatten)]`: with serde_json's `arbitrary_precision`
+/// (enabled through `pricing`), flattened f64 fields fail to read back.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MonitoringSample {
-    #[serde(flatten)]
     pub point: MonitoringPoint,
     pub span_ms: i64,
+}
+
+/// Reads the nested shape and also the flat one the first S7 build wrote, the point's
+/// fields beside `span_ms`, through `serde_json::Value` rather than serde's flatten.
+impl<'de> Deserialize<'de> for MonitoringSample {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| D::Error::custom("monitoring sample is not an object"))?;
+        let span_ms = object
+            .remove("span_ms")
+            .ok_or_else(|| D::Error::missing_field("span_ms"))?;
+        let point = object.remove("point").unwrap_or(value);
+        Ok(Self {
+            point: serde_json::from_value(point).map_err(D::Error::custom)?,
+            span_ms: serde_json::from_value(span_ms).map_err(D::Error::custom)?,
+        })
+    }
 }
 
 impl crate::series::Series for MonitoringSample {

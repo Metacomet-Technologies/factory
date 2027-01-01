@@ -351,6 +351,59 @@ mod tests {
     }
 
     #[test]
+    fn monitoring_samples_round_trip_through_record_and_reload() {
+        use crate::host::{MonitoringPoint, MonitoringSample};
+        let sample = |ts_ms: i64, cpu: f64| MonitoringSample {
+            point: MonitoringPoint {
+                ts_ms,
+                cpu_some_avg10: Some(cpu),
+                memory_some_avg10: Some(0.25),
+                memory_full_avg10: None,
+                io_some_avg10: Some(1.5),
+                io_full_avg10: Some(0.0),
+                journal_errors: Some(3),
+                journal_errors_per_min: Some(6.0),
+                ollama_latency_ms: Some(12.5),
+                ollama_ok: Some(true),
+                amp_runner: None,
+            },
+            span_ms: 30_000,
+        };
+        let mut db = db();
+        // Two samples in one hour: the rollup decodes both stored rows.
+        let samples = [sample(1_000, 2.5), sample(31_000, 4.5)];
+        assert_eq!(record(&mut db, "factory-gpu", &samples).unwrap(), 2);
+        let hours = hourly::<MonitoringSample>(&db, "factory-gpu", 0, HOUR_MS).unwrap();
+        assert_eq!(hours.len(), 1);
+        assert_eq!(hours[0].cpu_some_avg10, Some(3.5));
+        // A restart reloads the raw samples exactly.
+        let loaded: Vec<MonitoringSample> = load(&db, 0)
+            .unwrap()
+            .into_iter()
+            .map(|(_, _, point)| serde_json::from_str(&point).unwrap())
+            .collect();
+        assert_eq!(loaded, samples);
+        // The flat row the first S7 build wrote (its point's fields beside span_ms), as
+        // factory-api failed to read it on factory-gpu, still reads.
+        let flat = r#"{"ts_ms":1798781790000,"cpu_some_avg10":0.42,"memory_some_avg10":0.0,"memory_full_avg10":0.0,"io_some_avg10":1.27,"io_full_avg10":0.93,"journal_errors":0,"journal_errors_per_min":0.0,"ollama_latency_ms":3.841,"ollama_ok":true,"amp_runner":"idle","span_ms":30000}"#;
+        let old: MonitoringSample = serde_json::from_str(flat).unwrap();
+        assert_eq!((old.point.ts_ms, old.span_ms), (1_798_781_790_000, 30_000));
+        assert_eq!(old.point.io_full_avg10, Some(0.93));
+        assert_eq!(old.point.ollama_latency_ms, Some(3.841));
+        db.execute(
+            "INSERT INTO series_samples VALUES('factory-gpu','monitoring',?1,?2)",
+            params![HOUR_MS + 1_000, flat],
+        )
+        .unwrap();
+        // A new sample in that hour rolls it up with the flat row.
+        let next = sample(HOUR_MS + 31_000, 1.0);
+        assert_eq!(record(&mut db, "factory-gpu", &[next]).unwrap(), 1);
+        let hours = hourly::<MonitoringSample>(&db, "factory-gpu", 0, 2 * HOUR_MS).unwrap();
+        assert_eq!(hours.len(), 2);
+        assert_eq!(hours[1].cpu_some_avg10, Some(0.71));
+    }
+
+    #[test]
     fn retention_keeps_unrolled_hours_and_is_bounded() {
         let mut db = db();
         record(&mut db, "factory-kvm", &[at(1_000, 1), at(HOUR_MS + 1, 2)]).unwrap();
