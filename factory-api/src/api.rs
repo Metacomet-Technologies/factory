@@ -229,6 +229,7 @@ async fn dispatch(State(mut state): State<AppState>, request: Request<Body>) -> 
             | "/v1/network/events"
             | "/v1/ci"
             | "/v1/ci/history"
+            | "/v1/ci/daily"
             | "/v1/pricing"
             | "/v1/pricing/refresh"
             | "/v1/alerts"
@@ -282,6 +283,7 @@ async fn dispatch(State(mut state): State<AppState>, request: Request<Body>) -> 
         "/v1/network/events" => network_events(&state, request).await,
         "/v1/ci" => ci(&state).await.into_response(),
         "/v1/ci/history" => ci_history(&state, request).await,
+        "/v1/ci/daily" => ci_daily(&state, request).await,
         "/openapi.json" => Json(ApiDoc::openapi()).into_response(),
         "/v1/stream" => stream(&state).into_response(),
         "/v1/gpu" => match range(&request, true) {
@@ -1233,6 +1235,53 @@ async fn ci_history(state: &AppState, request: Request<Body>) -> Response {
             .await,
     )
 }
+#[derive(serde::Deserialize)]
+struct DailyQuery {
+    range: Option<String>,
+    utc_offset_minutes: Option<i64>,
+}
+/// Runs, pass rate and failures per local day, computed from `ci.db`'s jobs (kept 400
+/// days, back to `history_since_ms`). Pass rate is success ÷ (success + failure); cancelled
+/// and skipped runs are left out. A run counts on the day it started; its result comes
+/// from the latest attempt of each job.
+#[utoipa::path(get, path="/v1/ci/daily", params(("range"=Option<String>, Query, description="24h, 7d (default) or 30d, ending now"), ("utc_offset_minutes"=Option<i64>, Query, description="Local time's offset from UTC for day boundaries, -840 to 840 (default 0, UTC); the kiosk sends the browser's")), responses((status=200, description="OK", body=crate::ci::CiDaily),(status=400, description="Invalid request", body=ApiError),(status=500, description="Internal error", body=ApiError)))]
+async fn ci_daily(state: &AppState, request: Request<Body>) -> Response {
+    let Ok(Query(query)) = Query::<DailyQuery>::try_from_uri(request.uri()) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_range", "malformed query");
+    };
+    let range = query.range.unwrap_or_else(|| "7d".into());
+    let hours = match range.as_str() {
+        "24h" => 24,
+        "7d" => 168,
+        "30d" => 720,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "invalid_range",
+                "range must be 24h, 7d, or 30d",
+            );
+        }
+    };
+    let offset = query.utc_offset_minutes.unwrap_or(0);
+    if !(-840..=840).contains(&offset) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid_offset",
+            "utc_offset_minutes must be between -840 and 840",
+        );
+    }
+    let now = now_ms();
+    let since = now - hours * 3_600_000;
+    response(
+        state
+            .db
+            .ci
+            .read(&state.query_scope, move |db| {
+                crate::ci::daily(db, &range, since, now, offset)
+            })
+            .await,
+    )
+}
 #[derive(OpenApi)]
 #[openapi(
     paths(
@@ -1261,6 +1310,7 @@ async fn ci_history(state: &AppState, request: Request<Body>) -> Response {
         network_events,
         ci,
         ci_history,
+        ci_daily,
         pricing,
         refresh,
         confirm_selection
@@ -1516,6 +1566,24 @@ mod tests {
             .unwrap();
         assert_eq!(month["range"], "30d");
         assert_eq!(month["samples"][0]["runners_busy"], 1);
+        let daily = reqwest::get(format!("{url}/v1/ci/daily?utc_offset_minutes=-300"))
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(daily["range"], "7d");
+        assert_eq!(daily["utc_offset_minutes"], -300);
+        assert!(daily["days"].as_array().is_some_and(|d| !d.is_empty()));
+        assert!(daily["totals"]["runs"].as_i64().is_some());
+        for bad in [
+            "/v1/ci/daily?range=1h",
+            "/v1/ci/daily?utc_offset_minutes=900",
+            "/v1/ci/daily?utc_offset_minutes=east",
+        ] {
+            let response = reqwest::get(format!("{url}{bad}")).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
         let bad = reqwest::get(format!("{url}/v1/ci/history?range=365d"))
             .await
             .unwrap();

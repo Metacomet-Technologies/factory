@@ -23,6 +23,12 @@ Slack alert, `ci:stuck_queue` ([alerts](alerts.md#alerts)).
    `ci.db` next to `requests.db`. `GET /v1/ci` serves the current view and
    `GET /v1/ci/history?range=1h|24h|7d|30d` the queue and busy-runner series
    (queue samples are kept 30 days; `oldest_sample_ms` is the first one).
+   `GET /v1/ci/daily?range=24h|7d|30d&utc_offset_minutes=N` counts runs per
+   local day from `ci.db` jobs: runs, success, failure, cancelled, skipped and
+   unfinished, with the pass rate success ÷ (success + failure). A run counts on
+   the day it started, and its result is the latest attempt of each job, so a
+   re-run that passed replaces the failed attempt. Days before the oldest stored
+   job (`history_since_ms`) are absent.
 
 factory-api never reads the GitHub App key.
 

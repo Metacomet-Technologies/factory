@@ -922,6 +922,177 @@ pub fn history(db: &Connection, range: &str, since: i64, now: i64) -> Result<CiH
     })
 }
 
+/// Finished and unfinished runs in a window, by result.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CiRunCounts {
+    /// Finished runs: success + failure + cancelled + skipped.
+    pub runs: i64,
+    pub success: i64,
+    /// Failed, timed out or failed to start.
+    pub failure: i64,
+    pub cancelled: i64,
+    /// Every job skipped.
+    pub skipped: i64,
+    /// Runs with a job still queued or running; not finished, not counted in `runs`.
+    pub unfinished: i64,
+}
+
+impl CiRunCounts {
+    /// success ÷ (success + failure) in percent; cancelled and skipped are left out.
+    /// Null when no run passed or failed.
+    fn pass_rate(&self) -> Option<f64> {
+        let decided = self.success + self.failure;
+        (decided > 0).then(|| 100.0 * self.success as f64 / decided as f64)
+    }
+}
+
+/// One local calendar day of runs, by the day each run started.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CiDay {
+    /// Local midnight (UTC milliseconds) at `utc_offset_minutes`.
+    pub day_start_ms: i64,
+    #[serde(flatten)]
+    pub counts: CiRunCounts,
+    pub pass_rate: Option<f64>,
+}
+
+/// `GET /v1/ci/daily`: runs, pass rate and failures per local day, from `ci.db` jobs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CiDaily {
+    pub range: String,
+    pub since_ms: i64,
+    pub utc_offset_minutes: i64,
+    /// Oldest job `ci.db` holds: no run before it is known, so earlier days are absent.
+    pub history_since_ms: Option<i64>,
+    /// Every run that started in the window (since `since_ms`, not the first day's midnight).
+    pub totals: CiRunCounts,
+    /// success ÷ (success + failure) over the window, in percent. Null when none passed
+    /// or failed.
+    pub pass_rate: Option<f64>,
+    /// Each local day from the window's first day (or the day history starts) through
+    /// today, oldest first; days without runs are zeros.
+    pub days: Vec<CiDay>,
+}
+
+const FAILED: [&str; 3] = ["failure", "timed_out", "startup_failure"];
+/// Runs rarely span a day: their jobs are read from a day before the window, so a run
+/// that started just before it is not mistaken for one that started inside it.
+const RUN_SPAN_MS: i64 = DAY_MS;
+
+pub const DAILY_SQL: &str = "SELECT run_id, repo, name, id, status, conclusion, created_ms FROM ci_jobs INDEXED BY ci_jobs_created WHERE created_ms >= ?1 AND created_ms <= ?2";
+
+/// Runs that started since `since`, by local day at `offset_minutes`. A run's result
+/// comes from the latest attempt of each of its jobs (the highest job id per name), so a
+/// re-run that passed replaces the attempt that failed: failed if any job failed, else
+/// cancelled if any was cancelled, else skipped if every job was, else success. A run with
+/// a job not completed is unfinished. One indexed range read.
+pub fn daily(
+    db: &Connection,
+    range: &str,
+    since: i64,
+    now: i64,
+    offset_minutes: i64,
+) -> Result<CiDaily> {
+    struct Job {
+        id: i64,
+        status: String,
+        conclusion: Option<String>,
+    }
+    #[derive(Default)]
+    struct Run {
+        started_ms: i64,
+        jobs: BTreeMap<Option<String>, Job>,
+    }
+    let mut runs: BTreeMap<(String, i64), Run> = BTreeMap::new();
+    let mut statement = db.prepare_cached(DAILY_SQL)?;
+    let rows = statement.query_map(params![since - RUN_SPAN_MS, now], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            Job {
+                id: r.get(3)?,
+                status: r.get(4)?,
+                conclusion: r.get(5)?,
+            },
+            r.get::<_, i64>(6)?,
+        ))
+    })?;
+    for row in rows {
+        let (run_id, repo, name, job, created) = row?;
+        let run = runs.entry((repo, run_id)).or_insert_with(|| Run {
+            started_ms: created,
+            ..Default::default()
+        });
+        run.started_ms = run.started_ms.min(created);
+        if run.jobs.get(&name).is_none_or(|held| held.id < job.id) {
+            run.jobs.insert(name, job);
+        }
+    }
+    let offset = offset_minutes * 60_000;
+    let local_day = |ms: i64| (ms + offset).div_euclid(DAY_MS) * DAY_MS - offset;
+    let history_since_ms: Option<i64> =
+        db.query_row("SELECT min(created_ms) FROM ci_jobs", [], |r| r.get(0))?;
+    let first = local_day(history_since_ms.map_or(since, |h| h.max(since)));
+    let mut days: Vec<CiDay> = (0..)
+        .map(|i| first + i * DAY_MS)
+        .take_while(|day| *day <= now)
+        .map(|day_start_ms| CiDay {
+            day_start_ms,
+            ..Default::default()
+        })
+        .collect();
+    let mut totals = CiRunCounts::default();
+    for run in runs
+        .values()
+        .filter(|r| r.started_ms >= since && r.started_ms <= now)
+    {
+        let jobs = || run.jobs.values();
+        let mut counts = CiRunCounts::default();
+        if jobs().any(|j| j.status != "completed") {
+            counts.unfinished = 1;
+        } else {
+            counts.runs = 1;
+            let any = |c: &str| jobs().any(|j| j.conclusion.as_deref() == Some(c));
+            if FAILED.iter().any(|c| any(c)) {
+                counts.failure = 1;
+            } else if any("cancelled") {
+                counts.cancelled = 1;
+            } else if jobs().all(|j| j.conclusion.as_deref() == Some("skipped")) {
+                counts.skipped = 1;
+            } else {
+                counts.success = 1;
+            }
+        }
+        let day = local_day(run.started_ms);
+        for target in days
+            .iter_mut()
+            .filter(|d| d.day_start_ms == day)
+            .map(|d| &mut d.counts)
+            .chain([&mut totals])
+        {
+            target.runs += counts.runs;
+            target.success += counts.success;
+            target.failure += counts.failure;
+            target.cancelled += counts.cancelled;
+            target.skipped += counts.skipped;
+            target.unfinished += counts.unfinished;
+        }
+    }
+    for day in &mut days {
+        day.pass_rate = day.counts.pass_rate();
+    }
+    Ok(CiDaily {
+        range: range.into(),
+        since_ms: since,
+        utc_offset_minutes: offset_minutes,
+        history_since_ms,
+        pass_rate: totals.pass_rate(),
+        totals,
+        days,
+    })
+}
+
 /// Bounded deletes: jobs past 400 days, samples past 30 days. Returns rows removed.
 pub fn retain(db: &mut Connection, now: i64) -> Result<u64> {
     let jobs = db.execute(
@@ -1072,6 +1243,135 @@ mod tests {
         assert_eq!(history.job_windows.len(), 1);
         assert_eq!(history.job_windows[0].completed_ms, Some(T0 - MIN));
         assert_eq!(history.job_windows[0].local_runner, "factory-linux");
+    }
+
+    #[test]
+    fn daily_counts_runs_by_their_latest_attempts_and_local_day() {
+        let mut db = db();
+        const HOUR: i64 = 3_600_000;
+        // T0 is 12:20 ET; 02:00 UTC today is 21:00 ET yesterday.
+        let utc_midnight = T0 / DAY_MS * DAY_MS;
+        let mut jobs = vec![];
+        let mut add =
+            |id: i64, run: i64, name: &str, at: i64, status: &str, conclusion: Option<&str>| {
+                jobs.push(CiJob {
+                    id,
+                    run_id: run,
+                    repo: "factory".into(),
+                    name: Some(name.into()),
+                    status: status.into(),
+                    conclusion: conclusion.map(Into::into),
+                    labels: vec![],
+                    runner_kind: "self_hosted".into(),
+                    created_ms: Some(at),
+                    started_ms: Some(at),
+                    completed_ms: (status == "completed").then_some(at + MIN),
+                    ..Default::default()
+                });
+            };
+        // 1: two passing jobs. 2: failed, then re-run and passed. 3: cancelled beside a
+        // pass. 4: failed beside a cancel. 5: every job skipped. 6: still running.
+        // 7: timed out, at 21:00 ET yesterday. 8: eight days ago. 9: started a day
+        // before the window; only its last job was created inside it.
+        add(10, 1, "check", T0 - HOUR, "completed", Some("success"));
+        add(11, 1, "test", T0 - HOUR, "completed", Some("success"));
+        add(20, 2, "check", T0 - 2 * HOUR, "completed", Some("failure"));
+        add(21, 2, "check", T0 - HOUR, "completed", Some("success"));
+        add(30, 3, "check", T0 - HOUR, "completed", Some("cancelled"));
+        add(31, 3, "test", T0 - HOUR, "completed", Some("success"));
+        add(40, 4, "check", T0 - HOUR, "completed", Some("failure"));
+        add(41, 4, "test", T0 - HOUR, "completed", Some("cancelled"));
+        add(50, 5, "check", T0 - HOUR, "completed", Some("skipped"));
+        add(60, 6, "check", T0 - HOUR, "in_progress", None);
+        add(61, 6, "test", T0 - HOUR, "completed", Some("failure"));
+        add(
+            70,
+            7,
+            "check",
+            utc_midnight + 2 * HOUR,
+            "completed",
+            Some("timed_out"),
+        );
+        add(
+            80,
+            8,
+            "check",
+            T0 - 8 * DAY_MS,
+            "completed",
+            Some("failure"),
+        );
+        add(
+            90,
+            9,
+            "build",
+            T0 - 7 * DAY_MS - 2 * HOUR,
+            "completed",
+            Some("failure"),
+        );
+        add(
+            91,
+            9,
+            "deploy",
+            T0 - 7 * DAY_MS + HOUR,
+            "completed",
+            Some("success"),
+        );
+        record(&mut db, &snapshot(T0, jobs)).unwrap();
+
+        let week = daily(&db, "7d", T0 - 7 * DAY_MS, T0, -300).unwrap();
+        let totals = week.totals;
+        assert_eq!(
+            (
+                totals.runs,
+                totals.success,
+                totals.failure,
+                totals.cancelled,
+                totals.skipped,
+                totals.unfinished
+            ),
+            (6, 2, 2, 1, 1, 1)
+        );
+        assert_eq!(week.pass_rate, Some(50.0));
+        assert_eq!(week.history_since_ms, Some(T0 - 8 * DAY_MS));
+        // Eight local days touch a rolling 7-day window; every one is listed.
+        assert_eq!(week.days.len(), 8);
+        let et_midnight = |ms: i64| (ms - 300 * MIN).div_euclid(DAY_MS) * DAY_MS + 300 * MIN;
+        let today = week.days.last().unwrap();
+        assert_eq!(today.day_start_ms, et_midnight(T0));
+        assert_eq!((today.counts.runs, today.counts.failure), (5, 1));
+        assert_eq!(today.pass_rate, Some(200.0 / 3.0));
+        let yesterday = &week.days[6];
+        assert_eq!(yesterday.day_start_ms, today.day_start_ms - DAY_MS);
+        assert_eq!((yesterday.counts.runs, yesterday.counts.failure), (1, 1));
+        assert_eq!(yesterday.pass_rate, Some(0.0));
+        assert!(
+            week.days[..6]
+                .iter()
+                .all(|d| d.counts == CiRunCounts::default())
+        );
+
+        // A month reaches the run eight days ago; history starts that day.
+        let month = daily(&db, "30d", T0 - 30 * DAY_MS, T0, -300).unwrap();
+        assert_eq!(month.totals.failure, 4);
+        assert_eq!(
+            month.days.first().unwrap().day_start_ms,
+            et_midnight(T0 - 8 * DAY_MS)
+        );
+        // UTC days put the 02:00 UTC run on today.
+        let utc = daily(&db, "7d", T0 - 7 * DAY_MS, T0, 0).unwrap();
+        assert_eq!(utc.days.last().unwrap().counts.runs, 6);
+
+        let plan =
+            factory_db::explain::query_plan(&db, DAILY_SQL, params![T0 - DAY_MS, T0]).unwrap();
+        factory_db::explain::validate(
+            &plan,
+            &[factory_db::explain::RequiredSearch {
+                table: "ci_jobs",
+                index: Some("ci_jobs_created"),
+            }],
+            &[],
+        )
+        .unwrap();
     }
 
     #[test]

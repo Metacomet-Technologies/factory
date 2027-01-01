@@ -513,6 +513,85 @@
         },
         "type": "object"
       },
+      "CiDaily": {
+        "description": "`GET /v1/ci/daily`: runs, pass rate and failures per local day, from `ci.db` jobs.",
+        "properties": {
+          "days": {
+            "description": "Each local day from the window's first day (or the day history starts) through\ntoday, oldest first; days without runs are zeros.",
+            "items": {
+              "$ref": "#/components/schemas/CiDay"
+            },
+            "type": "array"
+          },
+          "history_since_ms": {
+            "description": "Oldest job `ci.db` holds: no run before it is known, so earlier days are absent.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pass_rate": {
+            "description": "success ÷ (success + failure) over the window, in percent. Null when none passed\nor failed.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "range": {
+            "type": "string"
+          },
+          "since_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/CiRunCounts",
+            "description": "Every run that started in the window (since `since_ms`, not the first day's midnight)."
+          },
+          "utc_offset_minutes": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "range",
+          "since_ms",
+          "utc_offset_minutes",
+          "totals",
+          "days"
+        ],
+        "type": "object"
+      },
+      "CiDay": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/CiRunCounts"
+          },
+          {
+            "properties": {
+              "day_start_ms": {
+                "description": "Local midnight (UTC milliseconds) at `utc_offset_minutes`.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "pass_rate": {
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "day_start_ms"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "One local calendar day of runs, by the day each run started."
+      },
       "CiHistory": {
         "description": "`GET /v1/ci/history`.",
         "properties": {
@@ -1456,6 +1535,48 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "CiRunCounts": {
+        "description": "Finished and unfinished runs in a window, by result.",
+        "properties": {
+          "cancelled": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "failure": {
+            "description": "Failed, timed out or failed to start.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "runs": {
+            "description": "Finished runs: success + failure + cancelled + skipped.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "skipped": {
+            "description": "Every job skipped.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "success": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "unfinished": {
+            "description": "Runs with a job still queued or running; not finished, not counted in `runs`.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "runs",
+          "success",
+          "failure",
+          "cancelled",
+          "skipped",
+          "unfinished"
+        ],
         "type": "object"
       },
       "CiRunner": {
@@ -8238,6 +8359,66 @@
           }
         },
         "summary": "Runners, runner groups, the job queue, recent runs, routing, billing or computed\njob minutes, and factory-gpu's runner units and job containers, from the latest\nsnapshot of the root CI collector. Each section carries its availability and, when\nGitHub refuses it, the GitHub App permission it needs.",
+        "tags": []
+      }
+    },
+    "/v1/ci/daily": {
+      "get": {
+        "operationId": "ci_daily",
+        "parameters": [
+          {
+            "description": "24h, 7d (default) or 30d, ending now",
+            "in": "query",
+            "name": "range",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Local time's offset from UTC for day boundaries, -840 to 840 (default 0, UTC); the kiosk sends the browser's",
+            "in": "query",
+            "name": "utc_offset_minutes",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CiDaily"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Runs, pass rate and failures per local day, computed from `ci.db`'s jobs (kept 400\ndays, back to `history_since_ms`). Pass rate is success ÷ (success + failure); cancelled\nand skipped runs are left out. A run counts on the day it started; its result comes\nfrom the latest attempt of each job.",
         "tags": []
       }
     },

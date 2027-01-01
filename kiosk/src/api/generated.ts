@@ -38,6 +38,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/ci/daily": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Runs, pass rate and failures per local day, computed from `ci.db`'s jobs (kept 400
+     *     days, back to `history_since_ms`). Pass rate is success ÷ (success + failure); cancelled
+     *     and skipped runs are left out. A run counts on the day it started; its result comes
+     *     from the latest attempt of each job.
+     */
+    get: operations["ci_daily"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/ci/history": {
     parameters: {
       query?: never;
@@ -678,6 +700,42 @@ export interface components {
       /** @default null */
       workflow: string | null;
     };
+    /** @description `GET /v1/ci/daily`: runs, pass rate and failures per local day, from `ci.db` jobs. */
+    CiDaily: {
+      /**
+       * @description Each local day from the window's first day (or the day history starts) through
+       *     today, oldest first; days without runs are zeros.
+       */
+      days: components["schemas"]["CiDay"][];
+      /**
+       * Format: int64
+       * @description Oldest job `ci.db` holds: no run before it is known, so earlier days are absent.
+       */
+      history_since_ms?: number | null;
+      /**
+       * Format: double
+       * @description success ÷ (success + failure) over the window, in percent. Null when none passed
+       *     or failed.
+       */
+      pass_rate?: number | null;
+      range: string;
+      /** Format: int64 */
+      since_ms: number;
+      /** @description Every run that started in the window (since `since_ms`, not the first day's midnight). */
+      totals: components["schemas"]["CiRunCounts"];
+      /** Format: int64 */
+      utc_offset_minutes: number;
+    };
+    /** @description One local calendar day of runs, by the day each run started. */
+    CiDay: components["schemas"]["CiRunCounts"] & {
+      /**
+       * Format: int64
+       * @description Local midnight (UTC milliseconds) at `utc_offset_minutes`.
+       */
+      day_start_ms: number;
+      /** Format: double */
+      pass_rate?: number | null;
+    };
     /** @description `GET /v1/ci/history`. */
     CiHistory: {
       job_windows: components["schemas"]["CiJobWindow"][];
@@ -1184,6 +1242,33 @@ export interface components {
       url: string | null;
       /** @default null */
       workflow: string | null;
+    };
+    /** @description Finished and unfinished runs in a window, by result. */
+    CiRunCounts: {
+      /** Format: int64 */
+      cancelled: number;
+      /**
+       * Format: int64
+       * @description Failed, timed out or failed to start.
+       */
+      failure: number;
+      /**
+       * Format: int64
+       * @description Finished runs: success + failure + cancelled + skipped.
+       */
+      runs: number;
+      /**
+       * Format: int64
+       * @description Every job skipped.
+       */
+      skipped: number;
+      /** Format: int64 */
+      success: number;
+      /**
+       * Format: int64
+       * @description Runs with a job still queued or running; not finished, not counted in `runs`.
+       */
+      unfinished: number;
     };
     /** @description A self-hosted runner: organization-wide, or a repository's own. */
     CiRunner: {
@@ -3448,6 +3533,49 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["CiView"];
+        };
+      };
+    };
+  };
+  ci_daily: {
+    parameters: {
+      query?: {
+        /** @description 24h, 7d (default) or 30d, ending now */
+        range?: string;
+        /** @description Local time's offset from UTC for day boundaries, -840 to 840 (default 0, UTC); the kiosk sends the browser's */
+        utc_offset_minutes?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description OK */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CiDaily"];
+        };
+      };
+      /** @description Invalid request */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Internal error */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
         };
       };
     };
