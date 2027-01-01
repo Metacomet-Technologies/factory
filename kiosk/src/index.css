@@ -1133,6 +1133,19 @@ a.insight-row:hover {
     margin-top: 6px;
   }
 }
+/* A range toggle (1h/24h/7d/30d) beside a title and status chip leaves the chip no room on
+   phones: under 420 px the toggle takes its own row under the subtitle instead. */
+.panel:has(> .panel-header > .panel-action > .range-toggle) {
+  container: panel-range / inline-size;
+}
+@container panel-range (max-width: 419px) {
+  .panel-action:has(> .range-toggle) {
+    grid-column: 2 / -1;
+    grid-row: 3;
+    justify-self: start;
+    margin-top: 8px;
+  }
+}
 .panel-icon {
   display: grid;
   place-items: center;
