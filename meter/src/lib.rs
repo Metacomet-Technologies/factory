@@ -441,12 +441,13 @@ mod api {
     }
 
     /// Extended nvidia-smi readings, the sampler's own health and PCI presence, from
-    /// the last sample interval, plus the oldest stored raw reading (one SQLite
-    /// statement). Runs no nvidia-smi.
+    /// the last sample interval, plus the oldest stored raw reading and the oldest
+    /// basic GPU sample (one SQLite statement). Runs no nvidia-smi.
     #[utoipa::path(get, path = "/meter/gpu/details", responses((status = 200, description = "OK", body = GpuDetailsResponse), (status = 503, description = "Unavailable", body = ApiError)))]
     async fn details(state: &AppState) -> Result<serde_json::Value, String> {
         let mut details = state.gpu.read().unwrap().details();
-        details.history_since_ms = state.db.details_since().await.map_err(|e| e.to_string())?;
+        (details.history_since_ms, details.samples_since_ms) =
+            state.db.details_since().await.map_err(|e| e.to_string())?;
         serde_json::to_value(details).map_err(|e| e.to_string())
     }
 

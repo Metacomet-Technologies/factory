@@ -1003,6 +1003,12 @@ async fn endpoint_budgets_plans_settings_and_openapi() {
                         value["history_since_ms"],
                         now - (size - 1).min(6) * 86_400_000
                     );
+                    // Basic samples reach further back than raw details: hourly summaries.
+                    assert!(value["samples_since_ms"].as_i64().is_some());
+                    assert!(
+                        value["samples_since_ms"].as_i64().unwrap()
+                            <= value["history_since_ms"].as_i64().unwrap()
+                    );
                 } else if endpoint.starts_with("/meter/gpu/details/") {
                     let points = value.as_array().unwrap();
                     let hourly = endpoint.ends_with("7d") || endpoint.ends_with("30d");

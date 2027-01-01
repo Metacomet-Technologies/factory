@@ -396,8 +396,8 @@ impl Db {
         .await
     }
 
-    /// Oldest raw extended GPU reading still stored.
-    pub async fn details_since(&self) -> Result<Option<i64>> {
+    /// Oldest raw extended GPU reading still stored, and the oldest basic GPU sample.
+    pub async fn details_since(&self) -> Result<(Option<i64>, Option<i64>)> {
         self.read(details::oldest).await
     }
 

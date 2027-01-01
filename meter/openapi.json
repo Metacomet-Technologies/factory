@@ -202,6 +202,14 @@
               "null"
             ]
           },
+          "samples_since_ms": {
+            "description": "Oldest basic GPU sample (utilization, memory, temperature, power) served by\n`/meter/gpu/history`: the first hourly summary, else the first raw sample.\nNull before the first sample. Older meters omit it.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "status": {
             "$ref": "#/components/schemas/GpuSamplerStatus"
           }
@@ -854,7 +862,7 @@
             "description": "Unavailable"
           }
         },
-        "summary": "Extended nvidia-smi readings, the sampler's own health and PCI presence, from\nthe last sample interval, plus the oldest stored raw reading (one SQLite\nstatement). Runs no nvidia-smi.",
+        "summary": "Extended nvidia-smi readings, the sampler's own health and PCI presence, from\nthe last sample interval, plus the oldest stored raw reading and the oldest\nbasic GPU sample (one SQLite statement). Runs no nvidia-smi.",
         "tags": []
       }
     },

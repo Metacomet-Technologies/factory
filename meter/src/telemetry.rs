@@ -205,8 +205,8 @@ impl GpuStore {
         }
     }
 
-    /// The latest reading and sampler health. `history_since_ms` comes from the
-    /// database, so the caller fills it in.
+    /// The latest reading and sampler health. `history_since_ms` and
+    /// `samples_since_ms` come from the database, so the caller fills them in.
     pub fn details(&self) -> GpuDetailsResponse {
         let mut status = self.status.clone();
         if status.checked_at_ms.is_none() {
@@ -217,6 +217,7 @@ impl GpuStore {
             gpus: self.latest.clone(),
             processes: self.processes.clone(),
             history_since_ms: None,
+            samples_since_ms: None,
         }
     }
 }

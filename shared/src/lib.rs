@@ -112,6 +112,11 @@ pub struct GpuDetailsResponse {
     /// Oldest raw extended reading meter still stores (raw readings are kept
     /// seven days; hourly summaries of older readings are kept indefinitely).
     pub history_since_ms: Option<i64>,
+    /// Oldest basic GPU sample (utilization, memory, temperature, power) served by
+    /// `/meter/gpu/history`: the first hourly summary, else the first raw sample.
+    /// Null before the first sample. Older meters omit it.
+    #[serde(default)]
+    pub samples_since_ms: Option<i64>,
 }
 
 /// NVML clocks event reason bits (`nvmlClocksEventReason*`), in bit order.

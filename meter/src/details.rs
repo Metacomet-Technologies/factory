@@ -881,7 +881,13 @@ pub fn hourly_history(db: &Connection, since: i64) -> Result<Vec<GpuDetail>> {
         .collect())
 }
 
-/// Oldest raw reading still stored: one statement.
-pub fn oldest(db: &Connection) -> Result<Option<i64>> {
-    Ok(db.query_row("SELECT MIN(ts_ms) FROM gpu_details", [], |r| r.get(0))?)
+pub const OLDEST_SQL: &str = "SELECT MIN(ts_ms), (SELECT MIN(bucket_ms) FROM gpu_hourly), (SELECT MIN(ts_ms) FROM gpu_samples) FROM gpu_details";
+
+/// Oldest raw extended reading still stored, and the oldest basic GPU sample
+/// `/meter/gpu/history` can serve (hourly summary or raw sample): one statement.
+pub fn oldest(db: &Connection) -> Result<(Option<i64>, Option<i64>)> {
+    Ok(db.query_row(OLDEST_SQL, [], |r| {
+        let (hourly, raw): (Option<i64>, Option<i64>) = (r.get(1)?, r.get(2)?);
+        Ok((r.get(0)?, hourly.into_iter().chain(raw).min()))
+    })?)
 }
