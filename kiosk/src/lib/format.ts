@@ -26,7 +26,7 @@ export const mbps = (bps: number | null | undefined) =>
     ? "—"
     : `${new Intl.NumberFormat("en-US", { maximumFractionDigits: bps >= 100e6 ? 0 : 1 }).format(bps / 1e6)} Mb/s`;
 export const seen = (value: number | null | undefined, now = Date.now()) =>
-  value == null ? "—" : `${ms(Math.max(0, now - value))} ago`;
+  value == null ? "—" : now - value < 1000 ? "just now" : `${ms(now - value)} ago`;
 export const time = (value: number) =>
   new Date(value).toLocaleTimeString("en-US", {
     hour: "2-digit",

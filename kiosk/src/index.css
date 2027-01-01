@@ -2166,6 +2166,18 @@ a.insight-row:hover {
     grid-template-rows: auto auto auto 1fr;
     gap: 12px;
   }
+  /* Shared systems sets the last row's height; a busy alert day scrolls inside Recent events
+     instead of pushing the footer below the fold. */
+  .panel.events {
+    contain: size;
+  }
+  .panel.events .panel-body {
+    min-height: 0;
+  }
+  .panel.events .events-list {
+    max-height: none;
+    min-height: 0;
+  }
   .tile {
     padding: 10px 12px;
   }

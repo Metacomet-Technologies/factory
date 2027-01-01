@@ -281,7 +281,7 @@ describe("remote devices", () => {
     expect(summary.getByText(/no sample received for 120 s/)).toBeInTheDocument();
     rerender(remotePage(remoteView(t + 125_000), t + 126_000));
     expect(link.getByText("Live")).toBeInTheDocument();
-    expect(link.getByText("Recovered 0 ms ago.")).toBeInTheDocument();
+    expect(link.getByText("Recovered just now.")).toBeInTheDocument();
     // A backward device clock shows up as collection age, not transport age.
     rerender(remotePage(remoteView(t + 60_000, t + 126_500), t + 127_000));
     expect(link.getByText("Stale")).toBeInTheDocument();
