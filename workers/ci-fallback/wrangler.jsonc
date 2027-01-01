@@ -9,8 +9,8 @@
   "kv_namespaces": [{ "binding": "STATE", "id": "299da8ea4cc746a28397a33876b703e0" }],
   "observability": { "enabled": true },
   "vars": {
-    // Set to "false" only once the factory-runners app has Variables: Read and write.
-    "DRY_RUN": "true",
+    // "true" only logs what it would do. Live needs the factory-runners app's Variables: Read and write.
+    "DRY_RUN": "false",
     "GITHUB_ORG": "Metacomet-Technologies",
     "GITHUB_APP_ID": "6461194",
     "GITHUB_INSTALLATION_ID": "199288036",

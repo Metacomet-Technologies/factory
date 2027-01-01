@@ -7,8 +7,8 @@ jobs run on GitHub-hosted runners instead of queueing. When the runners are back
 for about 10 minutes, it sets them back to `factory-linux`. It runs on Cloudflare,
 outside the house, so it works when factory-gpu or the home network is down.
 
-It ships in **dry-run**: it checks and logs what it would do, and changes nothing
-until Devon completes [Going live](#going-live).
+It is **live** (`DRY_RUN` is `"false"` in `workers/ci-fallback/wrangler.jsonc`).
+With `"true"` it only checks and logs what it would do.
 
 - Worker: `factory-ci-fallback`, source in `workers/ci-fallback/`
 - Status: <https://factory-ci-fallback.metacomet.workers.dev/status>
@@ -49,7 +49,7 @@ repository names:
 ```json
 {
   "worker": "factory-ci-fallback",
-  "dry_run": true,
+  "dry_run": false,
   "mode": "self-hosted",
   "fallback_active": false,
   "last_check_at": "2027-01-01T22:20:00.000Z",
@@ -57,7 +57,7 @@ repository names:
   "online_streak": 12, "offline_streak": 0,
   "last_flip_at": null, "last_flip_to": null,
   "repos": { "managed": 9, "pending": 0, "switched_to_hosted": 0, "left_alone": 0 },
-  "app_permissions": null
+  "app_permissions": { "actions_variables": "write", "organization_self_hosted_runners": "write", "...": "read" }
 }
 ```
 
@@ -65,7 +65,7 @@ repository names:
 dashboard's "CI fallback active". In dry-run, `mode` shows the simulated mode,
 kept in its own KV key (`state:dry-run`) so going live starts clean
 (`state:live`). `app_permissions` is what the App's installation token was
-granted, null until the Worker has the App key. Per-repository detail is in the Worker's logs
+granted on the last tick, null while the Worker has no App key. Per-repository detail is in the Worker's logs
 (Cloudflare dashboard → Workers → factory-ci-fallback → Logs, or `wrangler tail`).
 
 ## Deploy
@@ -80,24 +80,21 @@ npx --yes wrangler@4.177.0 deploy
 
 Tests: `scripts/check-all.sh workers` (Node runs the TypeScript directly; nothing to install).
 
-## Going live
+## Credentials
 
-1. **Permission.** GitHub → Metacomet-Technologies → Settings → Developer
-   settings → GitHub Apps → factory-runners → Permissions & events: set
-   **Repository permissions → Variables** to **Read and write** and save. Then
-   accept the request under Settings → GitHub Apps → Installed GitHub Apps →
-   factory-runners. Check the installation covers all nine managed repositories.
-2. **Secret.** Give the Worker the App's private key. Either reuse the key in
-   `/etc/factory-linux-runner/github-app.pem` on factory-gpu, or generate a second
-   key on the App's settings page so each can be revoked alone. From
-   `workers/ci-fallback/`:
-   `npx --yes wrangler@4.177.0 secret put GITHUB_APP_PRIVATE_KEY < factory-runners.pem`.
-   Both PKCS#1 (`BEGIN RSA PRIVATE KEY`, as GitHub issues it) and PKCS#8 work.
-3. **Check dry-run.** After the next tick, `/status` should show
-   `last_check.error: null`, four online runners and
-   `app_permissions.actions_variables: "write"`.
-4. **Go live.** Set `"DRY_RUN": "false"` in `wrangler.jsonc`, commit, and deploy.
+- The factory-runners App (ID 6461194, installation 199288036) needs
+  **Organization → Self-hosted runners: Read** to list runners and
+  **Repository → Variables: Read and write** on the nine managed repositories.
+- The Worker secret `GITHUB_APP_PRIVATE_KEY` holds the App's private key, the same
+  key as `/etc/factory-linux-runner/github-app.pem` on factory-gpu. After rotating
+  that key, load it again from `workers/ci-fallback/` without writing it anywhere:
+  `sudo cat /etc/factory-linux-runner/github-app.pem | npx --yes wrangler@4.177.0 secret put GITHUB_APP_PRIVATE_KEY`.
+  Both PKCS#1 (`BEGIN RSA PRIVATE KEY`, as GitHub issues it) and PKCS#8 work.
+- If the key or permission goes missing, checks fail, count neither way and
+  `/status` shows the error in `last_check.error`.
 
-To stop it, set `DRY_RUN` back to `"true"` and deploy, or delete the cron
-trigger. If it is stopped while hosted, set the repositories back by hand:
+## Stopping it
+
+Set `DRY_RUN` to `"true"` and deploy, or delete the cron trigger. If it is stopped
+while hosted, set the repositories back by hand:
 `gh variable set LINUX_RUNNER --body factory-linux --repo Metacomet-Technologies/<repo>`.
