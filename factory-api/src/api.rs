@@ -528,10 +528,11 @@ async fn history_for(state: &AppState, device_id: &str, request: Request<Body>) 
             Ok((
                 crate::series::stored(db, &id, long.then_some((since, now)))?,
                 crate::filesystem_history::history(db, &id, since, now, !long)?,
+                crate::filesystem_history::since(db, &id)?,
             ))
         })
         .await;
-    let (stored, filesystems) = stored.unwrap_or_else(|error| {
+    let (stored, filesystems, filesystems_since_ms) = stored.unwrap_or_else(|error| {
         tracing::warn!(%error, "history.db unreadable; serving in-memory series");
         Default::default()
     });
@@ -581,6 +582,7 @@ async fn history_for(state: &AppState, device_id: &str, request: Request<Body>) 
             macos,
             macos_since_ms,
             filesystems,
+            filesystems_since_ms,
         })
         .into_response(),
         Err(failure) => error(

@@ -791,11 +791,12 @@ async fn remote_views_go_stale_and_reads_keep_their_budgets() {
     );
 
     // Reads: list and current from memory; history, its oldest hour, how far back
-    // the stored per-node series reach and filesystem use in four statements.
+    // the stored per-node series reach, filesystem use and its oldest hour in five
+    // statements.
     for (path, budget) in [
         ("/v1/devices", 0),
         ("/v1/devices/factory-console", 0),
-        ("/v1/devices/factory-console/history?range=24h", 4),
+        ("/v1/devices/factory-console/history?range=24h", 5),
     ] {
         let scope = factory_db::Scope::default();
         let api = serve_scoped(state.clone(), scope.clone()).await;
@@ -1350,6 +1351,12 @@ async fn platform_charts_live_and_backfilled_samples_and_attributes_dashboard_fe
     // 43 s before the live sample adds nothing.
     let used = &reloaded["filesystems"][0];
     assert_eq!(used["mountpoint"], "/");
+    // How far back disk history reaches: the stored sample's hour, whatever the range.
+    let first = used["points"][0]["ts_ms"].as_i64().unwrap();
+    assert_eq!(
+        reloaded["filesystems_since_ms"].as_i64(),
+        Some(first / 3_600_000 * 3_600_000)
+    );
     let used: Vec<_> = used["points"]
         .as_array()
         .unwrap()

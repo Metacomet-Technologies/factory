@@ -1646,6 +1646,11 @@ export interface components {
        *     Empty before the first stored sample and for devices without filesystems.
        */
       filesystems?: components["schemas"]["FilesystemHistory"][];
+      /**
+       * Format: int64
+       * @description Oldest stored filesystem hour for this device: how far back `filesystems` reach.
+       */
+      filesystems_since_ms?: number | null;
       /** Format: int64 */
       generated_at_ms: number;
       /**

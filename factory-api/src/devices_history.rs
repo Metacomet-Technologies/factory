@@ -64,6 +64,9 @@ pub struct DeviceHistory {
     /// Empty before the first stored sample and for devices without filesystems.
     #[serde(default)]
     pub filesystems: Vec<crate::filesystem_history::FilesystemHistory>,
+    /// Oldest stored filesystem hour for this device: how far back `filesystems` reach.
+    #[serde(default)]
+    pub filesystems_since_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]

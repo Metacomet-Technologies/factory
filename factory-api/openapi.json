@@ -2552,6 +2552,14 @@
             },
             "type": "array"
           },
+          "filesystems_since_ms": {
+            "description": "Oldest stored filesystem hour for this device: how far back `filesystems` reach.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "generated_at_ms": {
             "format": "int64",
             "type": "integer"

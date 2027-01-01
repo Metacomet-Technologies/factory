@@ -99,7 +99,16 @@ pub fn record(db: &mut Connection, samples: &[Sample]) -> Result<usize> {
 }
 
 pub const RAW_SQL: &str = "SELECT mountpoint, MIN(ts_ms), COUNT(*), MIN(used_percent), AVG(used_percent), MAX(used_percent) FROM filesystem_samples INDEXED BY filesystem_samples_device_ts WHERE device_id=?1 AND ts_ms>=?2 AND ts_ms<=?3 GROUP BY mountpoint, (ts_ms-?2)/?4 ORDER BY 2";
+pub const SINCE_SQL: &str = "SELECT MIN(ts_ms) FROM filesystem_rollup_hourly INDEXED BY filesystem_rollup_hourly_device_ts WHERE device_id=?1";
 pub const HOURLY_SQL: &str = "SELECT mountpoint, ts_ms, sample_count, used_min, used_avg, used_max FROM filesystem_rollup_hourly INDEXED BY filesystem_rollup_hourly_device_ts WHERE device_id=?1 AND ts_ms>=?2 AND ts_ms<=?3 ORDER BY ts_ms LIMIT 20000";
+
+/// Oldest hourly rollup stored for a device (kept indefinitely): how far back the disk
+/// history reaches. Null before the first sample.
+pub fn since(db: &Connection, device_id: &str) -> Result<Option<i64>> {
+    Ok(db
+        .prepare_cached(SINCE_SQL)?
+        .query_row(params![device_id], |r| r.get(0))?)
+}
 
 /// Used % per mountpoint since `since`: raw samples in at most 360 buckets (`raw`),
 /// else one point per stored hour. Mountpoints in name order, points oldest first.
@@ -292,6 +301,12 @@ mod tests {
             (
                 HOURLY_SQL,
                 vec![v("factory-gpu"), n(0), n(30 * 24 * HOUR_MS)],
+                "filesystem_rollup_hourly",
+                vec![],
+            ),
+            (
+                SINCE_SQL,
+                vec![v("factory-gpu")],
                 "filesystem_rollup_hourly",
                 vec![],
             ),
