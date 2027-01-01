@@ -180,21 +180,21 @@ describe("states a page owns only in part", () => {
     ["pending", pending],
     ["failed", failed],
   ] as const)(
-    "shows the CPU history state, not an empty chart, when history is %s",
+    "shows the CPU and memory history state, not an empty chart, when history is %s",
     async (name, answer) => {
       await open(
         "/devices/factory-gpu",
         (path) => path.startsWith("/v1/devices/factory-gpu/history"),
         answer,
       );
-      const history = await screen.findByRole("region", { name: "CPU history" });
+      const history = await screen.findByRole("region", { name: "CPU and memory" });
       if (name === "pending")
         expect(within(history).getByLabelText("Loading section")).toBeInTheDocument();
       else
         expect(
           within(await within(history).findByRole("alert")).getByText("HTTP 503"),
         ).toBeInTheDocument();
-      expect(within(history).queryByText("No samples in this range.")).toBeNull();
+      expect(within(history).queryByText("No history yet for this window.")).toBeNull();
     },
   );
 });

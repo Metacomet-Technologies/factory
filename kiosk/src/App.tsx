@@ -129,7 +129,7 @@ export default function App() {
   const [path, setPath] = useState(() => window.location.pathname);
   const [usageRange, setUsageRange] = useState<UsageRange>("24h");
   const [gpuRange, setGpuRange] = useState<GpuRange>("1h");
-  const [deviceRange, setDeviceRange] = useState<DeviceRange>("1h");
+  const [deviceRange, setDeviceRange] = useState<DeviceRange>("24h");
   const [restore, setRestore] = useState<{ top: number } | null>(null);
   useLayoutEffect(() => {
     if (!restore) return;
@@ -455,6 +455,7 @@ export default function App() {
             <DevicesPage
               deviceId={remote}
               view={remoteView}
+              node={fleet.data?.nodes.find((node) => node.name === remote)}
               history={deviceHistory.data}
               historyLoading={deviceHistory.loading}
               historyError={deviceHistory.error}
@@ -475,8 +476,9 @@ export default function App() {
           {(now) => (
             <DevicesPage
               deviceId="factory-gpu"
-              gpu={{ resource: gpu, range: gpuRange, setRange: setGpuRange }}
+              gpu={{ resource: gpu, range: gpuRange, setRange: setGpuRange, live: live.gpu }}
               view={deviceView}
+              node={fleet.data?.nodes.find((node) => node.name === "factory-gpu")}
               history={deviceHistory.data}
               historyLoading={deviceHistory.loading}
               historyError={deviceHistory.error}

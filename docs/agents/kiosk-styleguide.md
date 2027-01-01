@@ -247,9 +247,32 @@ is on).
   their accent bar).
 - `TrendChart` (`charts/trend-chart.tsx`): the comet trail by default: a teal
   stroke fading in from the left with a bright "now" head and halo; no fill.
-  `variant="area"` keeps the gradient area for distributions (devices
-  chart). Import it only from a lazily loaded module so Recharts stays out of
-  the main bundle.
+  `variant="area"` keeps the gradient area for distributions. Import it only
+  from a lazily loaded module so Recharts stays out of the main bundle.
+- `PageHeader` `status` and `insight` (`ui/page-header.tsx`): a details page's
+  `StatusBadge` beside the title and the one sentence under it that says what
+  the page found, such as "Healthy · up 13 d · GPU 39 °C · disk 10% used · 8 of
+  8 services OK". Each part comes from live data; a part without a reading is
+  left out.
+- `MetricTile` / `MetricGrid` (`ui/metric-tile.tsx`): the key indicators under
+  the header, two across on phones and `columns` across from 1024 px. A tile
+  shows its value, an optional `MeterBar` with markers at the Degraded and Down
+  limits (`LIMITS`), and its status icon and word ("Degraded · disk 88%")
+  when the metric has a limit; `note` replaces the words after the status.
+  Stale tiles mute the value and say "last seen".
+- `TrendCard` (`trend-card.tsx`) draws a lazily loaded `SeriesChart`
+  (`summary-charts.tsx`): up to three series on one 0–100 axis (teal, muted,
+  dashed foreground), gaps past two sample intervals left open, dashed
+  threshold guides in the status color with their label, the legend under the
+  chart, and a text summary ("CPU last 24 h: average 4%, peak 62%") for
+  screen readers. 180 px tall on phones, 240 px from 1024 px. Empty is "No
+  history yet for this window."
+- `Drilldown` (`ui/drilldown.tsx`): power-user detail behind a "Show details:
+  …" bar, collapsed by default. A native `<details>`, so Enter and Space
+  toggle it and its expanded state is exposed. Content mounts on first open
+  (charts do no work while closed) and the open ones are kept in the URL hash
+  (`/ci#runners,access`, `history.replaceState`), so a reload keeps them open.
+  Put a page's existing panels inside it unchanged; never use tabs.
 
 Formatting helpers live in `kiosk/src/lib/format.ts`. Use them instead of
 ad-hoc `toFixed`.
@@ -311,8 +334,11 @@ stacks; numbers get `tabular-nums` from `body`.
   is on `/llm`. Sections with a details page render as
   `<a className="panel-link">` wrapping a compact `Panel`; rows and tiles are
   links themselves.
-- Details pages (`/ups`, `/llm`, `/network`, `/devices/<id>`): `PageHeader`
-  then stacked Panels; the document scrolls there.
+- Details pages (`/ci`, `/ups`, `/llm`, `/network`, `/devices/<id>`): summary
+  first. `PageHeader` with the status and insight sentence, then the metric
+  tiles, then trend cards (two across from 1024 px), then the power-user
+  panels inside collapsed `Drilldown`s. At 390 and 1440 the status, insight
+  and tiles are above the fold. The document scrolls there.
 - Navigation: plain `<a href="/…">`; `App.tsx` intercepts same-origin clicks.
   An icon that navigates (the UPS badge in the top bar) is an `<a>` styled
   with `buttonVariants({ variant: "ghost", size: "icon" })`, never a button
@@ -342,7 +368,7 @@ stacks; numbers get `tabular-nums` from `body`.
   describes. Never write "Loading…" text or a hand-rolled `role="alert"`
   paragraph; `details-states.test.tsx` checks every details page. Each
   request owns its state where it is shown: Live UPS shows `/v1/ups`, Battery
-  health the self-test history, CPU history the device history. The server's
+  health the self-test history, CPU and memory the device history. The server's
   message renders verbatim inside the Alert. UPS Controls uses it for its
   first load, state errors ("Controls unavailable") and older audit pages;
   the 403 view stays the plain denied text only, with polling stopped.

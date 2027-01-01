@@ -1,5 +1,5 @@
 import type { DeviceHistory, DeviceList, DeviceView, Fleet, Metric } from "../api/types";
-import { ms, number } from "./format";
+import { ms, number, seen } from "./format";
 import { band, hostStatus, LIMITS, worst, type Assessment } from "./status";
 
 const GIB = 1024 ** 3;
@@ -25,12 +25,16 @@ export function metricText(metric: Metric | undefined) {
   }
 }
 
-export function chartPoints(points: DeviceHistory["points"]) {
+/** Device history as chart points: CPU %, and memory as a share of `memoryTotal`. A missing
+ * bucket stays null, so the chart draws a gap, never a zero. */
+export function chartPoints(points: DeviceHistory["points"], memoryTotal: number | null = null) {
   return points.map((point) => ({
     ts_ms: point.ts_ms,
-    cpu: point.cpu_percent.avg,
-    memory: point.memory_used_bytes.avg,
-    temp: point.cpu_temp_c.avg,
+    cpu: point.cpu_percent.avg ?? null,
+    memory:
+      point.memory_used_bytes.avg != null && memoryTotal
+        ? (100 * point.memory_used_bytes.avg) / memoryTotal
+        : null,
   }));
 }
 
@@ -402,5 +406,100 @@ export function machineReading(received: DeviceView, now: number): [string, stri
     const disk = mainFilesystem(view);
     if (disk) parts.push(["disk", percent(disk.used_percent.value)]);
   }
+  return parts;
+}
+
+/** The fullest filesystem with a reading: the disk a machine's page reports. */
+export function fullestFilesystem(view: DeviceView) {
+  return view.device.filesystems.reduce<DeviceView["device"]["filesystems"][number] | undefined>(
+    (fullest, fs) =>
+      fs.used_percent.value != null &&
+      (fullest?.used_percent.value == null || fs.used_percent.value > fullest.used_percent.value)
+        ? fs
+        : fullest,
+    undefined,
+  );
+}
+
+/** A reading in whole units, or null. */
+const round = (value: number | null | undefined) => (value == null ? null : Math.round(value));
+
+/**
+ * The sentence under a machine page's title, after its status: what matters on that machine,
+ * in its own words. factory-gpu: uptime, GPU temperature, disk, services. The Mac: runner,
+ * free disk, thermal level, last sync. The PiKVM: temperature, throttling, the last kvmd read.
+ * The console: kiosk, battery health, CPU package temperature. A part without a reading is
+ * left out, never guessed.
+ */
+export function machineInsight({
+  view: received,
+  services,
+  gpuTemp,
+  now,
+}: {
+  view: DeviceView;
+  services?: { ok: boolean }[] | undefined;
+  gpuTemp?: number | null | undefined;
+  now: number;
+}): string[] {
+  const view = received.ingest != null ? freshenRemote(received, now) : received;
+  const host = view.device;
+  const parts: string[] = [];
+  const kvm = view.kvm;
+  if (kvm) {
+    const temp = round(kvm.health?.cpu_temp_c ?? host.cpu.temperature.value);
+    if (temp != null) parts.push(`CPU ${temp} °C`);
+    const throttling = kvm.health?.throttling;
+    if (throttling) {
+      const flags = [
+        throttling.undervoltage?.now && "undervoltage",
+        throttling.throttled?.now && "throttled",
+        throttling.freq_capped?.now && "frequency capped",
+      ].filter(Boolean);
+      parts.push(flags.length ? flags.join(", ") : "no throttling");
+    }
+    const read = kvm.last_available_ms ?? kvm.observed_at_ms;
+    if (read != null) parts.push(`kvmd read ${seen(read, now)}`);
+    return parts;
+  }
+  const mac = host.macos;
+  const platform = host.platform;
+  if (mac) {
+    const runner = mac.runner;
+    if (runner.availability === "available" && runner.online != null)
+      parts.push(
+        runner.online ? `runner online and ${runner.busy ? "busy" : "idle"}` : "runner offline",
+      );
+    const free = round(mac.data_volume.free_percent);
+    if (mac.data_volume.availability === "available" && free != null)
+      parts.push(`disk ${free}% free`);
+    if (mac.thermal.availability === "available" && mac.thermal.level)
+      parts.push(`thermal ${mac.thermal.level.toLowerCase()}`);
+  } else if (platform) {
+    const kiosk = platform.kiosk;
+    if (kiosk.availability === "available" && kiosk.browser_running != null)
+      parts.push(
+        kiosk.browser_running
+          ? `kiosk browser running, screen ${kiosk.screen_on === false ? "off" : kiosk.screen_on ? "on" : "unknown"}`
+          : "kiosk browser not running",
+      );
+    const health = round(platform.battery.health_percent);
+    if (platform.battery.availability === "available" && health != null)
+      parts.push(`battery ${health}% health`);
+    const temp = round(platform.cpu_package.value ?? host.cpu.temperature.value);
+    if (temp != null) parts.push(`CPU ${temp} °C`);
+  } else {
+    const uptime = host.identity.uptime.value;
+    if (uptime != null) parts.push(`up ${metricText(host.identity.uptime)}`);
+    const temp = round(gpuTemp);
+    if (temp != null) parts.push(`GPU ${temp} °C`);
+    const disk = fullestFilesystem(view);
+    const used = round(disk?.used_percent.value);
+    if (used != null) parts.push(`disk ${used}% used`);
+    if (services?.length)
+      parts.push(`${services.filter((s) => s.ok).length} of ${services.length} services OK`);
+  }
+  const synced = view.ingest?.last_received_at_ms;
+  if (synced != null) parts.push(`last sync ${seen(synced, now)}`);
   return parts;
 }

@@ -4,6 +4,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { describe, expect, it } from "vite-plus/test";
 import { StatusChip } from "./status-chip";
+import { Drilldown } from "./drilldown";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./dialog";
 import { Input } from "./input";
 import { Select } from "./select";
@@ -27,6 +28,39 @@ describe("StatusChip", () => {
       </StatusChip>,
     );
     expect(screen.getByText("Live").querySelector(".chip-dot")).toHaveClass("chip-dot-pulse");
+  });
+});
+
+describe("Drilldown", () => {
+  it("starts collapsed, mounts on first open and keeps the open ones in the URL hash", async () => {
+    window.history.replaceState(null, "", "/ci#access");
+    const page = () => (
+      <>
+        <Drilldown id="runners" title="runners">
+          Runner table
+        </Drilldown>
+        <Drilldown id="access" title="GitHub access">
+          Permissions
+        </Drilldown>
+      </>
+    );
+    const { unmount } = render(page());
+    // Closed sections render no content; the hash reopens the one it names.
+    expect(screen.queryByText("Runner table")).not.toBeInTheDocument();
+    expect(screen.getByText("Permissions")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Show details: runners"));
+    expect(await screen.findByText("Runner table")).toBeInTheDocument();
+    expect(screen.getByText("Hide details: runners")).toBeInTheDocument();
+    expect(window.location.hash).toBe("#access,runners");
+    fireEvent.click(screen.getByText("Hide details: GitHub access"));
+    await waitFor(() => expect(window.location.hash).toBe("#runners"));
+    expect(window.location.pathname).toBe("/ci");
+    // A reload keeps what was open, and only that.
+    unmount();
+    render(page());
+    expect(screen.getByText("Runner table")).toBeInTheDocument();
+    expect(screen.queryByText("Permissions")).not.toBeInTheDocument();
+    window.history.replaceState(null, "", "/");
   });
 });
 

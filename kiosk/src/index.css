@@ -338,6 +338,228 @@
   letter-spacing: -0.02em;
   line-height: 1.1;
 }
+.page-heading {
+  min-width: 0;
+}
+.page-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+/* The one sentence under a details page's title: what the page found, before any numbers. */
+.page-insight {
+  margin-top: 6px;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+/* ---- Summary-first details pages ----------------------------------------- */
+/* Key indicators: two tiles across on phones, --metric-columns across from 1024 px. */
+.metric-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+/* Metric tiles sit straight on the scene, so each is its own glass, like a panel: muted text
+   over the lit ridge and the aurora still reads at 4.5:1. (.tile comes later in this file.) */
+.tile.metric-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 12px;
+  background: color-mix(in srgb, var(--card) var(--card-alpha), transparent);
+  border-color: var(--glass-edge);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: var(--shadow-glass);
+}
+/* The "Updated …" note beside a summary header drops into the scene once the insight line
+   makes the header taller; a glass chip keeps it legible there. */
+[data-slot="page-header"]:has(.page-insight) .page-aside {
+  padding: 4px 10px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--card) var(--glass-alpha), transparent);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+}
+.metric-tile .stat-value {
+  font-size: 20px;
+}
+.metric-tile [data-slot="meter"] {
+  margin-top: 2px;
+}
+.metric-quiet .stat-value {
+  color: var(--muted-foreground);
+}
+.metric-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  margin-top: auto;
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.3;
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+}
+.metric-status svg {
+  flex: none;
+  margin-top: 1px;
+}
+.metric-status[data-tone="ok"] {
+  color: var(--ok);
+}
+.metric-status[data-tone="warn"] {
+  color: var(--warn);
+}
+.metric-status[data-tone="fail"] {
+  color: var(--fail);
+}
+/* Trend cards: charts 180 px tall on phones, 240 px from 1024 px; the legend sits under. */
+.trend-pair {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.series-chart {
+  margin: 0;
+  min-width: 0;
+}
+.series-chart-plot {
+  height: 180px;
+  width: 100%;
+  aspect-ratio: auto;
+}
+.trend-empty {
+  display: grid;
+  place-items: center;
+  min-height: 120px;
+}
+.series-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: 6px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+.series-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.series-legend i {
+  width: 12px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--accent-text);
+}
+.series-legend i[data-look="muted"] {
+  background: var(--muted-foreground);
+}
+.series-legend i[data-look="dashed"] {
+  background: repeating-linear-gradient(90deg, var(--foreground) 0 4px, transparent 4px 6px);
+}
+/* One-line summaries ("Services · 8 of 8 OK"): icon, name, detail, chip at the end. */
+.summary-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+}
+.summary-row + .summary-row {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+.summary-row-text {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.summary-row-text strong {
+  font-weight: 600;
+}
+.summary-row-text span {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+/* Drill-downs: a glass "Show details" bar, 48 px tall (touch targets stay above 44 px), and
+   the page's own panels under it once open. The height eases over --dur; reduced motion
+   turns that off with everything else. */
+.drilldown {
+  interpolate-size: allow-keywords;
+}
+.drilldown-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 48px;
+  padding: 10px 16px;
+  list-style: none;
+  cursor: pointer;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--card) var(--glass-alpha), transparent);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  transition: border-color var(--dur-fast);
+}
+.drilldown-summary::-webkit-details-marker {
+  display: none;
+}
+.drilldown-summary:hover {
+  border-color: var(--accent-text);
+}
+.drilldown-summary:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 2px;
+}
+.drilldown-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.drilldown-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+.drilldown-description {
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+.drilldown-chevron {
+  flex: none;
+  color: var(--muted-foreground);
+  transition: transform var(--dur) var(--ease-out);
+}
+.drilldown[open] .drilldown-chevron {
+  transform: rotate(180deg);
+}
+.drilldown::details-content {
+  block-size: 0;
+  overflow-y: clip;
+  transition:
+    block-size var(--dur) var(--ease-out),
+    content-visibility var(--dur) allow-discrete;
+}
+.drilldown[open]::details-content {
+  block-size: auto;
+}
+.drilldown-body {
+  display: grid;
+  gap: 16px;
+  padding-top: 16px;
+}
+.drilldown-body > .device-grid {
+  margin: 0;
+}
 
 /* ---- Status banner (overview only) ------------------------------------- */
 /* The answer to "is everything OK?": the worst status's icon in a tinted circle, the headline,
@@ -1461,14 +1683,10 @@ a.insight-row:hover {
   gap: 16px;
   grid-template-columns: minmax(0, 1fr);
 }
-.ups-live-grid,
-.device-grid {
+.ups-live-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px 16px;
-}
-.device-grid {
-  gap: 16px;
 }
 .device-summary,
 .device-history {
@@ -2031,11 +2249,12 @@ a.insight-row:hover {
 }
 /* ?ambient=static (diagnostic): no live blur anywhere. Panels show the pre-blurred sky image
    (--fk-static-sky, viewport-sized) as a fixed background under the same glass tint. */
-:root[data-ambient="static"] :where(.panel, .ups-panel, .topbar, .version-footer) {
+:root[data-ambient="static"]
+  :where(.panel, .ups-panel, .topbar, .version-footer, .drilldown-summary, .metric-tile) {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
-:root[data-ambient="static"] :where(.panel, .ups-panel) {
+:root[data-ambient="static"] :where(.panel, .ups-panel, .drilldown-summary, .metric-tile) {
   background:
     linear-gradient(
       color-mix(in srgb, var(--card) var(--card-alpha), transparent),
@@ -2059,9 +2278,6 @@ a.insight-row:hover {
   }
   .ups-live-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
-  .device-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   /* Landscape phone and iPad portrait: Machines and GPU span both columns; CI and Requests,
      then Shared systems and Recent events, pair up. */
@@ -2111,6 +2327,16 @@ a.insight-row:hover {
 @media (min-width: 1024px) {
   .dashboard-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .metric-grid {
+    grid-template-columns: repeat(var(--metric-columns, 4), minmax(0, 1fr));
+    gap: 14px;
+  }
+  .trend-pair {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .series-chart-plot {
+    height: 240px;
   }
   .gpu,
   .systems,
@@ -2443,7 +2669,8 @@ a.insight-row:hover {
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
-  *::after {
+  *::after,
+  .drilldown::details-content {
     animation: none !important;
     transition: none !important;
     scroll-behavior: auto !important;

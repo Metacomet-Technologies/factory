@@ -228,9 +228,13 @@ function remotePage(data: DeviceView | null, now: number) {
   );
 }
 
+// Every drill-down open, as the URL hash keeps them: the panels below mount only once opened.
+const OPEN =
+  "#host,agent,storage,cooling,maintenance,io,services,gpu-details,macos,platform,kvmd,memory,pressure";
+
 beforeEach(() => {
   vi.restoreAllMocks();
-  window.history.replaceState(null, "", "/");
+  window.history.replaceState(null, "", `/${OPEN}`);
   document.documentElement.dataset.theme = "dark";
   vi.stubGlobal(
     "matchMedia",
@@ -347,7 +351,7 @@ describe("remote devices", () => {
       "identity conflict: sessions from factory-console and imposter share this credential; revoke and reissue it",
     ];
     rerender(remotePage(limited, t + 1_000));
-    expect(screen.getByText("factory-console", { selector: "p" })).toBeInTheDocument();
+    expect(screen.getAllByRole("heading", { name: "factory-console" }).length).toBeGreaterThan(0);
     expect(link.getByRole("alert")).toHaveAttribute("data-slot", "alert");
     expect(link.getByRole("alert")).toHaveTextContent(
       "Identity conflict: two agents are using this credential.",
@@ -425,7 +429,7 @@ describe("remote devices", () => {
           return Promise.resolve(new Response(JSON.stringify(routes[url.pathname] ?? null)));
         }),
       );
-      window.history.replaceState(null, "", "/devices/factory-console");
+      window.history.replaceState(null, "", `/devices/factory-console${OPEN}`);
       render(<App />);
       await waitFor(() => expect(source).toBeDefined());
       act(() => (source!.onopen as () => void)());
@@ -439,7 +443,7 @@ describe("remote devices", () => {
         // The current view and its history each fail on their own.
         expect(screen.getAllByText("HTTP 503")).toHaveLength(2);
         expect(
-          within(screen.getByRole("region", { name: "CPU history" })).getByText("HTTP 503"),
+          within(screen.getByRole("region", { name: "CPU and memory" })).getByText("HTTP 503"),
         ).toBeInTheDocument();
       }
 
@@ -583,7 +587,11 @@ describe("remote devices", () => {
     expect(await within(fleet).findAllByRole("link")).toHaveLength(2);
     fireEvent.click(within(fleet).getByRole("link", { name: /factory-console/ }));
     expect(window.location.pathname).toBe("/devices/factory-console");
+    // A page opened from a link starts with its drill-downs closed; "Show details" opens one.
+    expect(screen.queryByRole("region", { name: "Agent link" })).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByText("Show details: agent link"));
     expect(await screen.findByRole("region", { name: "Agent link" })).toBeInTheDocument();
+    expect(window.location.hash).toBe("#agent");
     expect(requested).toContain("/v1/devices/factory-console/history");
     const breadcrumb = within(screen.getByRole("navigation", { name: "Breadcrumb" }));
     expect(breadcrumb.getByText("factory-console")).toHaveAttribute("aria-current", "page");
@@ -591,9 +599,11 @@ describe("remote devices", () => {
       window.history.pushState(null, "", "/devices/factory-gpu");
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
+    fireEvent.click(await screen.findByText("Show details: host health"));
     expect(await screen.findByText("critical")).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Agent link" })).not.toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "UPS" })).toHaveAttribute("href", "/ups");
+    fireEvent.click(screen.getByText("Show details: maintenance"));
+    expect(await screen.findByRole("link", { name: "UPS" })).toHaveAttribute("href", "/ups");
   });
 });
 
@@ -675,6 +685,85 @@ describe("devices page", () => {
     data.maintenance = null;
     rerender(page());
     expect(card.getByText(/no readable snapshot/)).toBeInTheDocument();
+  });
+
+  it("leads with status, the insight sentence and judged key indicators, details collapsed", () => {
+    window.history.replaceState(null, "", "/devices/factory-gpu");
+    const data = view();
+    data.device.memory.total = metric(100, "bytes");
+    data.device.memory.used = metric(90, "bytes");
+    data.device.filesystems = [
+      {
+        id: "root",
+        mountpoint: "/",
+        source: "/dev/nvme0n1p2",
+        fstype: "ext4",
+        size: metric(100, "bytes"),
+        used: metric(88, "bytes"),
+        used_percent: metric(88),
+        inodes_used_percent: metric(4),
+      },
+    ] as DeviceView["device"]["filesystems"];
+    data.device.health = {
+      status: "warning",
+      reasons: [
+        {
+          status: "warning",
+          metric: "filesystem./.space",
+          threshold: "85%",
+          value: 88,
+          detail: "/ is 88% full",
+        },
+      ],
+    };
+    const service = (name: string, ok: boolean) => ({
+      name,
+      ok,
+      kind: "systemd" as const,
+      target: name,
+      checked_at_ms: 1_000,
+    });
+    render(
+      <DevicesPage
+        deviceId="factory-gpu"
+        view={data}
+        node={{
+          name: "factory-gpu",
+          online: true,
+          satellite: false,
+          services: [service("factory-api", true), service("backup-timer", false)],
+        }}
+        history={{ device_id: "factory-gpu", range: "24h", generated_at_ms: 1_000, points: [] }}
+        range="24h"
+        setRange={() => {}}
+        error={null}
+        loading={false}
+        connected
+        live
+        now={2_000}
+      />,
+    );
+    // Status and insight first: the worst check with its reason, then what matters here.
+    const heading = screen.getByRole("heading", { level: 2, name: "factory-gpu" });
+    const header = heading.closest<HTMLElement>("[data-slot='page-header']")!;
+    expect(within(header).getByText("Degraded", { selector: ".chip-text" })).toBeInTheDocument();
+    expect(header).toHaveTextContent(
+      "Degraded · backup-timer failing · up 16.7 min · disk 88% used · 1 of 2 services OK",
+    );
+    // Key indicators carry their limits: disk 85/95, memory 85/95, services all OK.
+    expect(screen.getByRole("article", { name: "Disk" })).toHaveTextContent("Degraded · disk 88%");
+    expect(screen.getByRole("article", { name: "Memory" })).toHaveTextContent(
+      "Degraded · memory 90%",
+    );
+    expect(screen.getByRole("article", { name: "Services" })).toHaveTextContent(
+      "1/2Degraded · backup-timer failing",
+    );
+    // Power-user panels wait, collapsed, behind "Show details".
+    expect(screen.getByText("Show details: maintenance")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Maintenance" })).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "CPU and memory" })).toHaveTextContent(
+      "No history yet for this window.",
+    );
   });
 
   it("renders health reasons and an em dash for unknown readings", () => {
@@ -786,7 +875,9 @@ describe("devices page", () => {
     expect(await within(fleet).findAllByRole("link")).toHaveLength(1);
     fireEvent.click(within(fleet).getByRole("link", { name: /factory-gpu/ }));
     expect(window.location.pathname).toBe("/devices/factory-gpu");
-    expect(await screen.findByRole("heading", { name: "Host health" })).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: "factory-gpu", level: 2 }),
+    ).toBeInTheDocument();
     const breadcrumb = within(screen.getByRole("navigation", { name: "Breadcrumb" }));
     expect(breadcrumb.getByRole("link", { name: "factory" })).toHaveAttribute("href", "/");
     expect(breadcrumb.getByRole("link", { name: "devices" })).toHaveAttribute("href", "/");
