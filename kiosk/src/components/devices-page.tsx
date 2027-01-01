@@ -1332,7 +1332,7 @@ export default function DevicesPage({
             title="Disk used"
             subtitle={`Fullest filesystems · ${historyWindow}`}
             range={range}
-            ranges={withMonth(ranges, diskTrend.sinceMs, now, range)}
+            ranges={withMonth(ranges, history?.filesystems_since_ms, now, range)}
             setRange={setRange}
             rangeLabel="Disk used range"
             loading={historyLoading}

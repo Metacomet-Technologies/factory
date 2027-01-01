@@ -711,6 +711,7 @@ export function siteFixtures(
     monitoring: outage ? [] : monitoringHistory(now, deviceRange),
     monitoring_since_ms: outage ? null : now - 86_400_000,
     hourly_since_ms: outage ? null : now - 40 * 86_400_000,
+    filesystems_since_ms: outage ? null : now - 12 * 86_400_000,
     filesystems: outage
       ? []
       : [

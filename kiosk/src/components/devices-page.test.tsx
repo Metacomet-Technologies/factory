@@ -821,8 +821,7 @@ describe("devices page", () => {
       { ts_ms: 2, fs0: null, fs1: 50, fs2: 40 },
       { ts_ms: 3, fs0: 60, fs1: null, fs2: null },
     ]);
-    expect(trend.sinceMs).toBe(1);
-    expect(filesystemTrend(undefined)).toEqual({ mounts: [], points: [], sinceMs: null });
+    expect(filesystemTrend(undefined)).toEqual({ mounts: [], points: [] });
   });
   it("keeps chart gaps null instead of zero", () => {
     const history = {

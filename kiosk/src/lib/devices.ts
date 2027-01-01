@@ -57,7 +57,6 @@ export function filesystemTrend(filesystems: DeviceHistory["filesystems"]) {
   return {
     mounts: mounts.map((fs, index) => ({ key: `fs${index}`, mountpoint: fs.mountpoint })),
     points,
-    sinceMs: points[0]?.ts_ms ?? null,
   };
 }
 
