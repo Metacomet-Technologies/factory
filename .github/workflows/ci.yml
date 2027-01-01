@@ -3,7 +3,9 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    # renovate/** runs CI so Renovate can automerge a branch once ci-ok is green.
+    # Auto-deploy still ships only commits on origin/main.
+    branches: [main, 'renovate/**']
   # dependabot-merge.yml dispatches CI after merging with GITHUB_TOKEN, which triggers no push run.
   workflow_dispatch:
 
