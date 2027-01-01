@@ -49,7 +49,7 @@ async function visit(query: string, theme: Theme, reducedMotion = false) {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.goto(`${origin}/${query}`);
-  await page.getByRole("region", { name: "Fleet" }).waitFor();
+  await page.getByRole("region", { name: "Machines" }).waitFor();
   // The default scene pauses 2 s after load. Wake it, read the running scene, then let it hold.
   if (!reducedMotion) {
     await page.mouse.click(8, 8);

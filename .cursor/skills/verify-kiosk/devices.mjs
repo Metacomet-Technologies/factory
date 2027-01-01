@@ -1,10 +1,9 @@
 #!/usr/bin/env node
-// Devon's device matrix (MET-297): every page at every device viewport, both themes, then the
-// topology "How … works" explanation on both iPhone orientations. Fails on page-level
-// horizontal scroll, content past the viewport or the safe area, an unlisted inner scroller, a
-// touch target under 44 px on touch devices, a contrast pair under AA, or explanation text
-// that sits in a nested vertical scroller or cannot be reached. Full-page screenshots and
-// devices-check.json go to DEVICES_OUT. Read-only: drives an already running kiosk.
+// Devon's device matrix (MET-297): every page at every device viewport, both themes. Fails on
+// page-level horizontal scroll, content past the viewport or the safe area, an unlisted inner
+// scroller, a touch target under 44 px on touch devices, or a contrast pair under AA. Full-page
+// screenshots and devices-check.json go to DEVICES_OUT. Read-only: drives an already running
+// kiosk.
 import { mkdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -37,15 +36,15 @@ const DEVICES = [
   { name: "monitor-27", width: 2560, height: 1440, dpr: 1, touch: false, insets: NONE },
   { name: "kiosk-console", width: 1728, height: 1117, dpr: 1, touch: false, insets: NONE },
 ];
-const PAGES = ["/", "/ups", "/llm", "/network", "/devices/factory-gpu", "/devices/factory-kvm", "/devices/factory-mac", "/topology"];
-// Fixed-height boxes that scroll on purpose (styleguide, MET-296), plus React Flow's pane.
+const PAGES = ["/", "/ups", "/llm", "/network", "/devices/factory-gpu", "/devices/factory-kvm", "/devices/factory-mac"];
+// Fixed-height boxes that scroll on purpose (styleguide, MET-296).
 const SCROLLERS = [
   "[role=log]",
   ".verdict-items",
   ".service-detail",
   ".warning-slot",
   ".select-content",
-  ".react-flow",
+  ".events-list",
 ];
 const base = process.env.BASE_URL ?? "http://127.0.0.1:4180";
 const out =
@@ -61,99 +60,6 @@ await mkdir(out, { recursive: true });
 const browser = await chromium.launch();
 const reports = [];
 const failures = [];
-async function explanation(device, theme) {
-  const name = `${device.name}-${theme}-topology-explanation`;
-  const context = await browser.newContext({
-    viewport: { width: device.width, height: device.height },
-    deviceScaleFactor: device.dpr,
-    isMobile: device.touch,
-    hasTouch: device.touch,
-    colorScheme: theme,
-    reducedMotion: "reduce",
-  });
-  const page = await context.newPage();
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  await page.goto(`${base}/topology`);
-  const cdp = await context.newCDPSession(page);
-  await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: device.insets });
-  await page.locator(".react-flow__node").first().waitFor();
-  await page.getByRole("button", { name: "Work and deploy", exact: true }).click();
-  await page.getByRole("button", { name: "How work and deploy works" }).click();
-  await page.locator("#topology-steps").waitFor({ state: "visible" });
-  await page.waitForTimeout(400);
-  const result = await page.evaluate(() => {
-    const box = document.getElementById("topology-steps");
-    const label = (node) =>
-      `${node.tagName.toLowerCase()}${node.id ? `#${node.id}` : ""}.${String(node.className).split(" ")[0]} ${node.scrollHeight}/${node.clientHeight}`;
-    // The box itself or any ancestor that clips or scrolls its text vertically.
-    const nested = [];
-    for (let node = box; node && node !== document.documentElement; node = node.parentElement) {
-      const css = getComputedStyle(node);
-      if (
-        /(auto|scroll|hidden|clip)/.test(css.overflowY) &&
-        node.scrollHeight > node.clientHeight + 1
-      )
-        nested.push(label(node));
-    }
-    for (const node of box.querySelectorAll("*")) {
-      const css = getComputedStyle(node);
-      if (/(auto|scroll)/.test(css.overflowY) && node.scrollHeight > node.clientHeight + 1)
-        nested.push(label(node));
-    }
-    // Every heading, paragraph, step and legend line can be brought on screen by scrolling
-    // the document and is the topmost element there (not under the sticky bar or clipped).
-    const parts = [...box.querySelectorAll("h3, p, li, .topology-legend span")];
-    const unreachable = [];
-    for (const part of parts) {
-      part.scrollIntoView({ block: "center", behavior: "instant" });
-      const rect = part.getBoundingClientRect();
-      const x = Math.min(innerWidth - 1, Math.max(0, rect.left + Math.min(rect.width / 2, 40)));
-      const y = rect.top + rect.height / 2;
-      const hit = document.elementFromPoint(x, y);
-      if (y < 0 || y > innerHeight || !hit || !(part === hit || part.contains(hit)))
-        unreachable.push(
-          `${part.tagName.toLowerCase()} "${(part.textContent ?? "").trim().slice(0, 40)}" at y ${Math.round(y)}`,
-        );
-    }
-    scrollTo({ top: 0, behavior: "instant" });
-    return {
-      popover: box.hasAttribute("popover"),
-      viewport: { width: innerWidth, height: innerHeight },
-      scrollWidth: document.scrollingElement.scrollWidth,
-      scrollHeight: document.scrollingElement.scrollHeight,
-      parts: parts.length,
-      nested,
-      unreachable,
-    };
-  });
-  const problems = [
-    ...(result.viewport.width !== device.width
-      ? [`layout viewport ${result.viewport.width} px, expected ${device.width} px`]
-      : []),
-    ...(result.scrollWidth > result.viewport.width
-      ? [`page scrolls horizontally: ${result.scrollWidth} > ${result.viewport.width}`]
-      : []),
-    ...result.nested.map((entry) => `explanation in a nested vertical scroller: ${entry}`),
-    ...result.unreachable.map((entry) => `explanation text not reachable: ${entry}`),
-    ...errors.map((error) => `page error: ${error}`),
-  ];
-  await page.screenshot({ path: `${out}/${name}.png`, fullPage: true });
-  for (const problem of problems) failures.push(`${name}: ${problem}`);
-  console.log(
-    `${name}: ${result.viewport.width}×${result.viewport.height} doc ${result.scrollWidth}×${result.scrollHeight} ${result.parts} parts${problems.length ? ` — ${problems.length} problem(s)` : ""}`,
-  );
-  reports.push({
-    name,
-    device: device.name,
-    theme,
-    path: "/topology",
-    journey: "explanation",
-    ...result,
-    problems,
-  });
-  await context.close();
-}
 // The document is the page scroller, so an in-app link must open its page at the top with the
 // heading below the sticky bar, and Back/Forward must restore each page's own offset.
 // `JOURNEY_ONLY=1` runs just this journey.
@@ -173,7 +79,7 @@ async function journey(device, theme) {
   await page.goto(`${base}/`);
   const cdp = await context.newCDPSession(page);
   await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: device.insets });
-  const card = page.locator('a.panel-link[href="/network"]');
+  const card = page.locator('a.insight-row[href="/network"]');
   await card.waitFor();
   await card.evaluate((node) => node.scrollIntoView({ block: "center", behavior: "instant" }));
   await page.waitForTimeout(200);
@@ -188,7 +94,7 @@ async function journey(device, theme) {
         bar: Math.round(bar.bottom),
         visible: title.top >= bar.bottom - 1 && title.bottom <= innerHeight,
         card: (() => {
-          const link = document.querySelector('a.panel-link[href="/network"]');
+          const link = document.querySelector('a.insight-row[href="/network"]');
           const rect = link?.getBoundingClientRect();
           return !!rect && rect.top < innerHeight && rect.bottom > bar.bottom;
         })(),
@@ -237,7 +143,7 @@ async function journey(device, theme) {
   await page.goBack();
   await atPage("Back", "/", (at) =>
     at.scrollY < overview.scrollY / 2 || !at.card
-      ? "overview did not return to the Network card"
+      ? "overview did not return to the Network row"
       : "",
   );
   await page.goForward();
@@ -296,7 +202,6 @@ try {
         const cdp = await context.newCDPSession(page);
         await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets });
         await page.locator("main .panel").first().waitFor();
-        if (path === "/topology") await page.locator(".react-flow__node").first().waitFor();
         await page
           .getByLabel("Loading section")
           .first()
@@ -452,13 +357,7 @@ try {
       }
       await context.close();
     }
-  // The topology explanation on a phone: select Work and deploy, open "How … works" and
-  // require every step to be reachable by scrolling the document, never an inner scroller.
-  for (const device of DEVICES.filter(
-    (d) => !journeyOnly && d.name.startsWith("iphone") && (!only || only.includes(d.name)),
-  ))
-    for (const theme of themes) await explanation(device, theme);
-  // Overview → Network card → Back → Forward on the iPhone and iPad, both orientations.
+  // Overview → Network row → Back → Forward on the iPhone and iPad, both orientations.
   for (const device of DEVICES.filter((d) => d.touch && (!only || only.includes(d.name))))
     await journey(device, themes[0]);
 } finally {
@@ -473,5 +372,5 @@ if (failures.length) {
   if (strict) process.exit(1);
 }
 console.log(
-  `Device matrix: ${reports.length} captures (pages × viewports × themes, plus the topology explanation), ${failures.length} problem(s).`,
+  `Device matrix: ${reports.length} captures (pages × viewports × themes), ${failures.length} problem(s).`,
 );

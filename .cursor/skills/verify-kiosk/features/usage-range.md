@@ -10,7 +10,7 @@ Usage range lets a user switch the Local LLM page (`/llm`) between the last 24 h
 
 ## How to get to it (user POV)
 
-- On the dashboard, choose the Local LLM card (link named `Local LLM usage, pricing and model details`). On the `/llm` page, choose `24h`, `7d`, or `30d` in the control labeled `Usage range` next to the heading `Local LLM · Usage & spend`.
+- On the dashboard, choose the Requests card (link named `Requests: Local LLM usage, pricing and model details`). On the `/llm` page, choose `24h`, `7d`, or `30d` in the control labeled `Usage range` next to the heading `Local LLM · Usage & spend`.
 - Open `http://127.0.0.1:4181/llm` directly.
 
 ## Driving it with verify.mjs
@@ -18,9 +18,9 @@ Usage range lets a user switch the Local LLM page (`/llm`) between the last 24 h
 Preconditions:
 
 - `verify.mjs doctor` succeeds for this `VERIFY_ROOT`.
-- The dashboard's Local LLM card has finished loading and shows a Requests metric.
+- The dashboard's Requests card has finished loading and shows its request counts.
 
-- **Default.** Load `http://127.0.0.1:4181/`. The browser requests `GET /v1/llm/usage?range=24h` on the mock. Choose the link `Local LLM usage, pricing and model details`. The URL becomes `/llm`, and the `24h` toggle in `Usage range` is pressed.
+- **Default.** Load `http://127.0.0.1:4181/`. The browser requests `GET /v1/llm/usage?range=24h` on the mock. Choose the link `Requests: Local LLM usage, pricing and model details`. The URL becomes `/llm`, and the `24h` toggle in `Usage range` is pressed.
 - **Seven days.** Choose `7d` inside the group named `Usage range`. The browser requests `GET /v1/llm/usage?range=7d`, and `7d` is pressed.
 - **Thirty days.** Choose `30d` inside that same group. The browser requests `GET /v1/llm/usage?range=30d`, and `30d` is pressed.
 - **Run it.** `node .cursor/skills/verify-kiosk/verify.mjs drive usage` does every step above.

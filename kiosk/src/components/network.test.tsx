@@ -62,7 +62,8 @@ function serve(network: Network = networkFixtures(), override?: (path: string) =
 }
 const json = (body: unknown, status = 200) =>
   Promise.resolve(new Response(JSON.stringify(body), { status }));
-const card = () => screen.findByRole("region", { name: "Network" });
+/** The overview's Network row in Shared systems: one link to /network. */
+const row = () => screen.findByRole("link", { name: /^Network\b/ });
 const speedTest = (overrides: Partial<NetworkSpeedTest>): NetworkSpeedTest => ({
   id: 7,
   started_ms: Date.now() - 2 * 3_600_000,
@@ -85,76 +86,50 @@ function wan(status: NetworkStatus, target: string, received: number, avg_us: nu
   latest.rtt = { min_us: avg_us, avg_us, max_us: avg_us, mdev_us: 100 };
 }
 
-describe("network card", () => {
-  it("shows the state, the latest test and the healthiest WAN target, and links to /network", async () => {
+describe("network row", () => {
+  it("shows the state, the latest download and the healthiest WAN target, and links to /network", async () => {
     const network = networkFixtures();
     network.status.latest_speed_test = speedTest({});
     wan(network.status, "1.1.1.1", 9, 12_300);
     wan(network.status, "8.8.8.8", 7, 15_000);
     serve(network);
     render(<App />);
-    const region = within(await card());
-    expect(await region.findByText("Healthy")).toBeInTheDocument();
-    expect(region.getByText("938 Mb/s")).toBeInTheDocument();
-    expect(region.getByText("912 Mb/s")).toBeInTheDocument();
-    expect(region.getByText("Tested 2 h ago")).toBeInTheDocument();
-    expect(region.getByText("Loaded latency 14 ms / 19 ms")).toBeInTheDocument();
-    expect(region.getByText("12.3 ms")).toBeInTheDocument();
-    expect(region.getByText("10%")).toBeInTheDocument();
-    expect(
-      screen.getByRole("link", { name: "Network latency, loss and throughput" }),
-    ).toHaveAttribute("href", "/network");
+    const link = await row();
+    await waitFor(() => expect(link).toHaveTextContent("Healthy · 938 Mb/s down · WAN 12.3 ms"));
+    expect(within(link).getByText("Healthy")).toBeInTheDocument();
+    expect(link).toHaveAttribute("href", "/network");
   });
   it.each([
     ["degraded", "Degraded · WAN latency"],
     ["down", "Down · WAN"],
-  ] as const)("shows the %s fixture as %s", async (mode, label) => {
+  ] as const)("says the %s fixture in the status words: %s", async (mode, label) => {
     serve(networkFixtures(mode));
     render(<App />);
-    expect(await within(await card()).findByText(label)).toBeInTheDocument();
+    const link = await row();
+    await waitFor(() => expect(link).toHaveTextContent(label));
   });
-  it("shows a skeleton while loading and an isolated error when the snapshot fails", async () => {
-    serve(networkFixtures(), (path) => (path === "/v1/network" ? new Promise(() => {}) : null));
-    const view = render(<App />);
-    expect(within(await card()).getByLabelText("Loading section")).toBeInTheDocument();
-    view.unmount();
+  it("reads Unknown when the snapshot fails, without hiding the rest of the overview", async () => {
     serve(networkFixtures(), (path) => (path === "/v1/network" ? json({}, 503) : null));
     render(<App />);
-    const region = within(await card());
-    expect(await region.findByText("Unable to load this section")).toBeInTheDocument();
-    expect(region.getByText(/HTTP 503/)).toBeInTheDocument();
-    expect(region.getByText("No data")).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "Fleet" })).toHaveTextContent("factory-gpu");
+    const link = await row();
+    await waitFor(() => expect(link).toHaveTextContent("No network dataUnknown · unavailable"));
+    expect(screen.getByRole("region", { name: "Machines" })).toBeInTheDocument();
   });
-  it("says No data before the first sample and shows why", async () => {
-    serve(networkFixtures("healthy", true));
-    render(<App />);
-    const region = within(await card());
-    expect(await region.findByText("No data")).toBeInTheDocument();
-    expect(region.getByText("No speed test yet")).toBeInTheDocument();
-    expect(await region.findAllByText("No WAN samples in 24 h.")).toHaveLength(2);
-    expect(region.getByText("network: ping: connect: Network is unreachable")).toBeInTheDocument();
-    expect(region.queryByText("Healthy")).not.toBeInTheDocument();
-  });
-  it("shows a failed latest test as unknown rates, never the previous numbers", async () => {
+  it("leaves a failed latest test out instead of showing the previous rate", async () => {
     const network = networkFixtures();
     network.status.latest_speed_test = speedTest({
       outcome: "failed",
-      started_ms: Date.now() - 5 * 60_000,
       download_bps: null,
       upload_bps: null,
-      download_loaded_latency_ms: null,
-      upload_loaded_latency_ms: null,
       error: "HTTP 500",
     });
     serve(network);
     render(<App />);
-    const region = within(await card());
-    expect(await region.findByText("Last test failed 5 min ago")).toBeInTheDocument();
-    expect(region.getAllByText("—").length).toBeGreaterThanOrEqual(2);
-    expect(region.queryByText(/Mb\/s/)).not.toBeInTheDocument();
+    const link = await row();
+    await waitFor(() => expect(link).toHaveTextContent("Healthy"));
+    expect(link).not.toHaveTextContent(/Mb\/s/);
   });
-  it("refetches on network.sample without blanking the card, then shows the new state", async () => {
+  it("refetches on network.sample without blanking the row, then shows the new state", async () => {
     let release: (response: Response) => void = () => {};
     let calls = 0;
     const down = networkFixtures("down").status;
@@ -165,8 +140,8 @@ describe("network card", () => {
       });
     });
     render(<App />);
-    const region = within(await card());
-    expect(await region.findByText("Healthy")).toBeInTheDocument();
+    const link = await row();
+    await waitFor(() => expect(within(link).getByText("Healthy")).toBeInTheDocument());
     act(() => {
       MockSource.latest.dispatchEvent(
         new MessageEvent("network.sample", {
@@ -175,10 +150,9 @@ describe("network card", () => {
       );
     });
     expect(fetch.mock.calls.filter(([path]) => path === "/v1/network")).toHaveLength(2);
-    expect(region.getByText("Healthy")).toBeInTheDocument();
-    expect(region.queryByLabelText("Loading section")).not.toBeInTheDocument();
+    expect(within(link).getByText("Healthy")).toBeInTheDocument();
     await act(async () => release(new Response(JSON.stringify(down))));
-    expect(await region.findByText("Down · WAN")).toBeInTheDocument();
+    await waitFor(() => expect(link).toHaveTextContent("Down · WAN"));
   });
 });
 

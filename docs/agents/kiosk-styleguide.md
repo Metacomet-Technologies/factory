@@ -27,7 +27,7 @@ the primitives do the heavy lifting, so prefer composing them over writing CSS.
    motion: reduce` stops everything: the scene, the pulses, the entrance
    stagger, the chart draw and the number tweens.
 6. One page = one `<main className="dashboard …">` containing a `PageHeader`
-   followed by `Panel`s. `App.tsx` owns the top bar, the Verdict strip, the
+   followed by `Panel`s. `App.tsx` owns the top bar, the status banner, the
    ambient scene and the footer.
 7. The 1728×1117 kiosk display shows the whole overview without scrolling in
    every state (steady, loading, error, outage, reconnecting). The screenshot
@@ -131,8 +131,7 @@ Unknown values fall back to `both`. `?perf=1` starts the frame sampler
 v1 look no longer exists.
 
 Phones (`PHONE` in `lib/motion.ts`, ≤ 932 × 932 px: both iPhone
-orientations, not the iPad) run less: the scene and the topology flow dots
-hold still, the aurora is hidden, panels skip the entrance stagger and
+orientations, not the iPad) run less: the scene holds still, the aurora is hidden, panels skip the entrance stagger and
 `pulse()` does nothing. Charts, number tweens and new request rows still ease
 in (MET-296).
 
@@ -159,11 +158,10 @@ nothing on the page moves or resizes.
 - Anything whose content changes size gets a fixed or reserved box: chart
   heights are fixed in `index.css`, and the request log has a fixed height
   below 1280 px and fills its grid-sized panel above, and scrolls. Status and warning content that comes and goes is
-  always rendered in its reserved slot, never conditionally: the Verdict chip
-  list (one row, two on phones; extra chips scroll inside it), each Fleet
-  service's detail box (`ServiceDetail`: a fixed one line inline at ≥ 1280 px,
-  two lines below; a longer error scrolls line by line by key, wheel or touch
-  and fades while more is below), and `Warnings reserve` on overview
+  always rendered in its reserved slot, never conditionally: the banner's chip
+  list (one row, two on phones; extra chips scroll inside it), the machine
+  tiles (one height each: a long name ends in an ellipsis, the reading takes
+  at most two lines on phones), and `Warnings reserve` on overview
   cards (three lines that scroll, full text on the details page). Panel headers
   put the subtitle on its own full-width row, so a status chip changing width
   never rewraps it. Never hide or clip that text to make it fit. Keep changing
@@ -181,11 +179,22 @@ is on).
   `action` (right-aligned control or chip), `tone="warn" | "fail"` adds the
   tone ring, `index` staggers the entrance. Renders `<section
   aria-label={title}>`, so tests use `getByRole("region", { name })`. `Tile`
-  is the bordered sub-surface inside a Panel (fleet node, spend card).
-- `Verdict` (`ui/verdict.tsx`, data from `lib/verdict.ts`): the strip under
-  the header. "N need attention" with one chip per issue (failures first) and
-  "M other checks OK", or one calm line when nothing is wrong. Add a new
-  overview signal to `verdict()`, not to the component.
+  is the bordered sub-surface inside a Panel (machine tile, spend card).
+- Status vocabulary (`lib/status.ts`): every status is one of Healthy,
+  Degraded, Down, Unknown/stale (Stale with "last seen", or Unknown) and Off
+  for a satellite switched off on purpose. `StatusBadge`
+  (`ui/status-chip.tsx`) shows it with its icon and word, never color alone:
+  Healthy and Degraded tinted, Down filled, Stale, Unknown and Off outlined in
+  muted text. `brief` shows only the word and keeps the reason for screen
+  readers. The limits (`LIMITS`, `passBand`) match factory-api and the
+  alerts, so a chip never disagrees with Slack.
+- `Verdict` (`ui/verdict.tsx`, data from `rollup()` and `insight()` in
+  `lib/verdict.ts`): the status banner under the header. The worst status of
+  every machine and shared system (Down > Degraded > Unknown/stale > Healthy;
+  an Off satellite never counts), a headline, the insight sentence, and one
+  chip per problem, worst first, each linking to the page that explains it.
+  Add a new overview signal as a rollup item in `App.tsx`, not to the
+  component.
 - `Stat` / `StatGrid` (`ui/stat.tsx`): label above a Geist Mono number. Pass a
   numeric `value` plus `format` so live changes tween. `size` is `lg` for hero
   totals (give the container `fk-hero` so it flashes on a pulse), `md` for
@@ -203,7 +212,7 @@ is on).
 - `RangeToggle` (`ui/range-toggle.tsx`): segmented control; the pressed
   segment gets a `--border-control` outline so the state reads at 3:1. The
   group is a glass field (card tint at `--glass-alpha`), because details-page
-  sections and the topology flows put it straight on the scene.
+  sections put it straight on the scene.
 - `Button variant="destructive"` (the UPS power actions only) is filled
   `--fail` with `--on-status` text, like a fail chip: the tinted version read
   at 3.7:1 and had no 3:1 boundary over the lit peaks.
@@ -227,7 +236,7 @@ is on).
   refusals are destructive and unknown or `PENDING` outcomes warn. The
   server's text is always shown verbatim.
 - `Separator` (`ui/separator.tsx`): the hairline between blocks inside a
-  Tile (fleet nodes). There is no `.divider` class.
+  Tile. There is no `.divider` class.
 - `KeyValue`, `PageHeader`, `LiveIndicator` (`.live-indicator`, the ripple
   target), `Button`, `Table`, `Tooltip` as before. `Badge`, `Card` and `Tabs`
   were deleted in MET-228: use `StatusChip`, `Panel` / `Tile` and
@@ -261,8 +270,7 @@ stacks; numbers get `tabular-nums` from `body`.
   page area scrolls by itself (iOS Safari then collapses its toolbars and
   keeps native momentum); the reserved MET-296 boxes (request log, Verdict
   chips, service details, warning slots) and tables wider than a phone
-  (`overflow-x` on that element only) are the exceptions. `/topology` is an
-  app canvas: its frame is `max(100dvh, 560px)` tall. Because the document
+  (`overflow-x` on that element only) are the exceptions. Because the document
   scrolls, `App.tsx` keeps an offset per history entry: an in-app link opens
   its page at the top, with the heading below the top bar, and Back/Forward
   return each page to where it was left, holding that offset while the page
@@ -275,52 +283,40 @@ stacks; numbers get `tabular-nums` from `body`.
   iPhone 15 Pro Max 430×739 portrait and 932×380 landscape (DPR 3, Dynamic
   Island and home-indicator insets), iPad Air 11" 820×1180 and 1180×820, MacBook
   Pro 14" 1512×982, 27" 2560×1440, kiosk 1728×1117.
-- Breakpoints: below 640 px one column. 640–1023 px (landscape phone, iPad
-  portrait) two columns: Fleet, GPU (stats beside the chart) and Local LLM
-  full width, UPS and Network side by side, Live requests full width at the
-  bottom. 1024–1279 px (iPad landscape) puts UPS,
-  Local LLM and Network in one row. ≥ 1280 px is the kiosk grid; ≥ 1920 px
-  keeps it at full width with taller charts. Overview cards narrower than
-  560 px (container query on `.panel-link`) pair their readings two across.
+- Breakpoints: below 640 px one column, with the machine tiles two by two.
+  640–1023 px (landscape phone, iPad portrait) two columns: Machines (four
+  tiles across) and GPU full width, then CI beside Requests and Shared
+  systems beside Recent events. From 1024 px four columns: Machines across,
+  GPU over two columns beside CI and Requests, then Shared systems and
+  Recent events two columns each. ≥ 1280 px is the denser kiosk grid;
+  ≥ 1920 px keeps it at full width with taller charts.
 - Touch (`pointer: coarse`): buttons, toggles, fields and top-bar links are
   at least 44 × 44 px. No information is hover-only: the API health tooltip
   also toggles on a tap.
-- Top bar: brand mark (teal, one hue) + `factory` link home, then breadcrumbs
-  derived from the path (`crumbs()` in `App.tsx`). Crumb separators use
-  `--muted-foreground`, not opacity. Below 640 px the mark stands in for the
-  `factory` title and an icon for `Topology` (both names stay for screen
-  readers), only the current crumb shows and a long one ends in an
-  ellipsis.
-- Overview (`/`): `.dashboard-grid`. At ≥1280 px it is four equal columns,
-  rows `auto auto auto 1fr`: Fleet, GPU, then UPS / Local LLM / Network on one
-  row (the spec draws two columns there; three keeps the overview from
-  scrolling at the kiosk size), with Live requests alone in the fourth column
-  (the sidebar), top to bottom. Its request log fills the panel, so the main
-  columns set the height. The sidebar is one column wide, not the spec's
-  wider share, so four fleet nodes fit on one row from 1512 px. Each node's
-  host reading (`NodeSummary`) is one line per label that ends in an ellipsis
-  with the full text in its tooltip, never a wrap; from 1700 px the node with
-  services gets a wider column so the overview still fits 1728×1117. Sections with
-  a details page render as `<a className="panel-link">` wrapping a compact
-  `Panel`.
+- Top bar: the factory lockup (A3, `public/lockup.svg` on dawn and
+  `public/lockup-dark.svg` on dusk, swapped by `data-theme` so the manual
+  toggle switches it too; 28 px tall, 24 px on phones) links home, with the
+  visually hidden `factory` heading as its name, then breadcrumbs derived
+  from the path (`crumbs()` in `App.tsx`). The logo's blue (#3154D5 /
+  #9DB2FF) is brand only: never a status, and teal stays the link and chart
+  color. Crumb separators use `--muted-foreground`, not opacity. Below 640 px
+  an icon stands in for `CI` (the name stays for screen readers), only the
+  current crumb shows and a long one ends in an ellipsis.
+- Overview (`/`, `components/overview.tsx`): the status banner, then
+  `.dashboard-grid`: Machines (one tile per machine: status chip, one reading
+  line, the 24 h CPU sparkline with gaps left open, and when it was last
+  seen), GPU, CI (7-day pass rate, queue, runs per day), Requests (Local LLM,
+  24 h and 7 days), Shared systems (UPS, Network and Sync rows) and Recent
+  events (alerts opened and cleared in the last 24 h). The live request log
+  is on `/llm`. Sections with a details page render as
+  `<a className="panel-link">` wrapping a compact `Panel`; rows and tiles are
+  links themselves.
 - Details pages (`/ups`, `/llm`, `/network`, `/devices/<id>`): `PageHeader`
   then stacked Panels; the document scrolls there.
 - Navigation: plain `<a href="/…">`; `App.tsx` intercepts same-origin clicks.
   An icon that navigates (the UPS badge in the top bar) is an `<a>` styled
   with `buttonVariants({ variant: "ghost", size: "icon" })`, never a button
   calling `window.location`.
-- Topology page (`/topology`, `kiosk/src/topology/`, MET-226): a static React
-  Flow map of the factory. Boxes, groups, edges and flows live in
-  `topology.ts`; edge geometry is routed at runtime by `router.ts` over that
-  data (`routes.ts` caches one routing per flow), so a new box is one entry in
-  the node list plus its id in a group's `nodes` and any edges that touch it.
-  `@xyflow/react` loads only on this route (`lazy()` in `App.tsx`), so the
-  overview chunk stays free of it; `topology.test.ts` walks the static imports
-  to keep it that way. Colors come from tokens via `topology.css`; the
-  "How … works" steps open a native `popover`. On phones (`usePhone()`, the
-  `PHONE` query) the button is a disclosure (`aria-expanded`) and the steps
-  render inline above the map, so the document scrolls them; the map keeps a
-  `clamp(300px, 70dvh, 560px)` canvas with its own drag-to-pan and pinch-zoom.
 
 ## Live data
 
@@ -377,10 +373,8 @@ change. From `kiosk/` after `source /home/agent/.config/vite-plus/env`:
 - `node .cursor/skills/verify-kiosk/devices.mjs` from the repo root against a running mock (`BASE_URL`,
   default `http://127.0.0.1:4180`; about four minutes): every page at every
   matrix viewport in both themes in Chromium device emulation with the
-  safe-area insets, as rule 8 describes, then the topology "How linear
-  dispatch works" explanation at 932×380 and 430×739 (no nested vertical
-  scroller, no horizontal overflow, every line reachable), then the
-  overview → Network card → Back → Forward journey on both iPhone and iPad
+  safe-area insets, as rule 8 describes, then the
+  overview → Network row → Back → Forward journey on both iPhone and iPad
   orientations (`JOURNEY_ONLY=1` runs only that). Full-page
   screenshots and `devices-check.json` go to `DEVICES_OUT` (default
   `$VERIFY_ROOT/evidence/devices`, else `.amp/in/artifacts/devices/`).

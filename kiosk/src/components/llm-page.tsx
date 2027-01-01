@@ -4,7 +4,8 @@ import { apiUrl } from "../api/client";
 import type { Resource } from "../api/client";
 import type { ModelUsage, Pricing, Usage, UsageRange } from "../api/types";
 import { count, ms, number, usd } from "../lib/format";
-import { ResourceState, Warnings } from "./sections";
+import type { LiveState } from "../api/stream";
+import { ResourceState, TickerSection, Warnings } from "./sections";
 import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
 import { Button } from "./ui/button";
 import { KeyValue } from "./ui/key-value";
@@ -84,18 +85,23 @@ function ModelCards({ models }: { models: ModelUsage[] }) {
 
 /**
  * Full Local LLM details: totals, spend avoided per family, reference pricing state and the
- * per-model performance table. The dashboard only shows the KPI card that links here.
+ * per-model performance table, then the live request log. The overview only shows the
+ * Requests card that links here.
  */
 export default function LlmPage({
   usage,
   pricing,
   range,
   setRange,
+  requests,
+  connected,
 }: {
   usage: Resource<Usage>;
   pricing: Resource<Pricing>;
   range: UsageRange;
   setRange: (range: UsageRange) => void;
+  requests: LiveState["requests"];
+  connected: boolean;
 }) {
   const data = usage.data;
   return (
@@ -249,6 +255,7 @@ export default function LlmPage({
             </>
           ))}
       </Panel>
+      <TickerSection requests={requests} connected={connected} index={3} />
     </main>
   );
 }

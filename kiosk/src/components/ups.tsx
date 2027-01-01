@@ -1,11 +1,6 @@
 import { BatteryWarning, Battery, Plug } from "lucide-react";
 import type { UpsCurrent } from "../api/types";
 import { number } from "../lib/format";
-import { Panel } from "./ui/panel";
-import { Stat } from "./ui/stat";
-import { StatusChip } from "./ui/status-chip";
-import { MeterBar } from "./ui/meter-bar";
-import { Warnings } from "./sections";
 import { buttonVariants } from "./ui/button";
 import { cn } from "@/lib/utils";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
@@ -84,77 +79,5 @@ export function UpsBadge(props: Props) {
         </div>
       </TooltipContent>
     </Tooltip>
-  );
-}
-
-export function UpsSection(props: Props & { warnings: string[]; index?: number }) {
-  const label = upsState(props);
-  const current = label === "No data" ? null : props.current;
-  const alarm = label === "On battery" || label === "Low battery";
-  const tone = upsTone(label);
-  const markers = [
-    current?.charge_warning_percent == null
-      ? []
-      : [{ at: current.charge_warning_percent, label: "Warning" }],
-    current?.charge_low_percent == null
-      ? []
-      : [{ at: current.charge_low_percent, label: "Low / shutdown" }],
-  ].flat();
-  return (
-    <a href="/ups" className="panel-link ups" aria-label="UPS history and settings">
-      <Panel
-        title="UPS"
-        subtitle="Power · factory-gpu, modem, eero"
-        icon={<Plug />}
-        index={props.index}
-        tone={alarm ? "fail" : label === "Replace battery" ? "warn" : undefined}
-        action={
-          <StatusChip tone={tone} dot={label !== "No data"} pulse={alarm}>
-            {label}
-          </StatusChip>
-        }
-      >
-        <div className="ups-readings">
-          <div>
-            <Stat
-              label="Charge"
-              value={current?.charge_percent ?? null}
-              format={(n) => `${number(n)}%`}
-              tone={alarm ? "fail" : undefined}
-            />
-            <MeterBar
-              label="Charge thresholds"
-              value={current?.charge_percent}
-              tone={alarm ? "fail" : current ? "ok" : "muted"}
-              markers={markers}
-            />
-            <p className="muted ups-threshold-note">
-              Warning {number(current?.charge_warning_percent)}% · Low/shutdown{" "}
-              {number(current?.charge_low_percent)}%
-            </p>
-          </div>
-          <Stat
-            label="Runtime"
-            value={runtime(current?.runtime_s)}
-            tone={alarm ? "fail" : undefined}
-            size={alarm ? "lg" : "md"}
-          />
-          <Stat
-            label="Load"
-            value={`${number(current?.load_w)} W of ${number(current?.load_nominal_w)} W`}
-            note={`${number(current?.load_percent)}%`}
-            size="sm"
-          />
-          <Stat
-            label="Input / output"
-            value={`${number(current?.input_v)} / ${number(current?.output_v)} V`}
-            note={`Battery ${number(current?.battery_v)} V`}
-            size="sm"
-          />
-        </div>
-        <p className="muted">Last self-test: {current?.test_result ?? "—"}</p>
-        <Warnings warnings={label === "No data" ? props.warnings : []} reserve />
-      </Panel>
-    </a>
   );
 }

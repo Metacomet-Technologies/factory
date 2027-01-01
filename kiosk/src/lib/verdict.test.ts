@@ -1,135 +1,196 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { Resource } from "../api/client";
-import type { Fleet, Gpu } from "../api/types";
-import { verdict, type VerdictInput } from "./verdict";
+import { ciFixtures } from "../../mock/ci-fixtures";
+import { siteFixtures } from "../../mock/site-fixtures";
+import type { CiView, DeviceView, Fleet } from "../api/types";
+import { ciStatus, passRate, waitingJobs } from "./ci";
+import { machineStatus } from "./devices";
+import type { Assessment } from "./status";
+import { insight, rollup, type RollupItem } from "./verdict";
 
-const loaded = <T>(data: unknown): Resource<T> => ({
-  data: data as T,
-  error: null,
-  loading: false,
+const NOW = Date.UTC(2026, 11, 31, 18);
+const MIN = 60_000;
+const DAY = 86_400_000;
+
+type Node = Fleet["nodes"][number];
+const node = (overrides: Partial<Node>): Node => ({
+  name: "factory-gpu",
+  online: true,
+  satellite: false,
+  tailscale_ip: null,
+  os: null,
+  last_seen_ms: NOW,
+  services: [],
+  ...overrides,
 });
-const loading: Resource<never> = { data: null, error: null, loading: true };
-const failed: Resource<never> = { data: null, error: "HTTP 503", loading: false };
-const fleet = {
-  generated_at_ms: 0,
-  nodes: [
-    {
-      name: "factory-gpu",
-      online: true,
-      tailscale_ip: null,
-      os: null,
-      last_seen_ms: null,
-      services: [
-        { name: "meter-http", kind: "http", target: "", ok: true, latency_ms: 2 },
-        { name: "backup", kind: "http", target: "", ok: false, latency_ms: null, detail: "x" },
-      ],
-    },
-    {
-      name: "factory-edge",
-      online: false,
-      tailscale_ip: null,
-      os: null,
-      last_seen_ms: 1,
-      services: [],
-    },
-  ],
-};
-const pricing = { families: [{ pending: true }, { pending: false }], warnings: [] };
-const base: VerdictInput = {
-  fleet: loaded<Fleet>(fleet),
-  gpu: loaded({}),
-  usage: loaded({}),
-  pricing: loaded(pricing),
-  devices: loaded({ devices: [{ device_id: "factory-gpu", health: "warning", href: "" }] }),
-  network: loaded({}),
-  networkBadge: { label: "Degraded · WAN loss", tone: "warn" },
-  ups: "Online",
-  upsCurrent: {} as VerdictInput["upsCurrent"],
-  stream: "live",
-};
 
-describe("verdict", () => {
-  it("lists failures before warnings and counts the checks that pass", () => {
-    const result = verdict(base);
-    expect(result.issues).toEqual([
-      { tone: "fail", label: "backup failing on factory-gpu" },
-      { tone: "fail", label: "factory-edge offline" },
-      { tone: "warn", label: "factory-gpu host warning" },
-      { tone: "warn", label: "1 pricing family pending" },
-      { tone: "warn", label: "Network degraded · WAN loss" },
-    ]);
-    // Fleet, factory-gpu, meter-http, Hosts, GPU, Local LLM, Pricing, Network, UPS, stream.
-    expect(result.okCount).toBe(10);
+/** factory-gpu's own view, fresh and healthy, with memory used out of 100 GiB. */
+function gpuView(memoryPercent: number): DeviceView {
+  const view = structuredClone(siteFixtures().deviceView);
+  view.device.observed_at_ms = NOW - 5_000;
+  view.device.health = { status: "healthy", reasons: [] } as DeviceView["device"]["health"];
+  view.device.memory.used = { ...view.device.memory.used, value: memoryPercent };
+  view.device.memory.total = { ...view.device.memory.total, value: 100 };
+  return view;
+}
+
+const item = (name: string, assessment: Assessment, machine = true): RollupItem => ({
+  name,
+  href: "/",
+  assessment,
+  machine,
+});
+
+describe("machine status", () => {
+  it("keeps memory Healthy under 85%, Degraded from 85% and Down from 95%", () => {
+    const status = (percent: number) => machineStatus({ view: gpuView(percent), now: NOW });
+    expect(status(84.9)).toEqual({ status: "healthy" });
+    expect(status(85)).toEqual({ status: "degraded", reason: "memory 85%" });
+    expect(status(94.9)).toMatchObject({ status: "degraded" });
+    expect(status(95)).toEqual({ status: "down", reason: "memory 95%" });
   });
-  it("reports an errored section once and ignores sections still loading", () => {
-    const result = verdict({ ...base, fleet: failed, pricing: loading, stream: "reconnecting" });
-    expect(result.issues.map((issue) => issue.label)).toEqual([
-      "Fleet unavailable",
-      "factory-gpu host warning",
-      "Network degraded · WAN loss",
-      "Stream reconnecting",
-    ]);
-    expect(result.okCount).toBe(5);
+  it("reads a sample older than 30 s as Stale with its last-seen time, never Healthy or Down", () => {
+    const view = gpuView(99);
+    view.device.observed_at_ms = NOW - 31_000;
+    expect(machineStatus({ view, now: NOW })).toEqual({
+      status: "stale",
+      seenMs: NOW - 31_000,
+    });
   });
-  it("keeps offline satellites and their stale hosts out of the verdict", () => {
-    const satellites = ["factory-console", "factory-mac", "factory-kvm"].map((name) => ({
-      ...fleet.nodes[1]!,
-      name,
-      satellite: true,
+  it("calls a node Degraded while offline under 5 min and Down from 5 min", () => {
+    const away = (ms: number) =>
+      machineStatus({ node: node({ online: false, last_seen_ms: NOW - ms }), now: NOW });
+    expect(away(2 * MIN)).toMatchObject({ status: "degraded", reason: "offline 2 min" });
+    expect(away(5 * MIN)).toMatchObject({ status: "down" });
+  });
+  it("calls a switched-off satellite Off, whatever its last view says", () => {
+    const satellite = node({ name: "factory-mac", satellite: true, online: false });
+    expect(machineStatus({ node: satellite, view: gpuView(99), now: NOW }).status).toBe("off");
+  });
+  it("calls a failing factory-api or meter-http Down, any other failing service Degraded", () => {
+    const failing = (name: string, host = "factory-gpu") =>
+      machineStatus({
+        node: node({
+          name: host,
+          services: [
+            { name, kind: "http", target: "", ok: false, latency_ms: null, checked_at_ms: NOW },
+          ],
+        }),
+        view: gpuView(10),
+        now: NOW,
+      });
+    expect(failing("meter-http")).toEqual({ status: "down", reason: "meter-http failing" });
+    expect(failing("backup")).toEqual({ status: "degraded", reason: "backup failing" });
+    expect(failing("meter-http", "factory-mac").status).toBe("degraded");
+  });
+});
+
+describe("CI status", () => {
+  /** A fresh, available snapshot with these queued jobs and runs. */
+  function view(items: Partial<CiView["queue"]["items"][number]>[], runs: CiView["runs"] = []) {
+    const base = structuredClone(ciFixtures(false).view);
+    base.availability = "available";
+    base.observed_at_ms = NOW - MIN;
+    base.queue.items = items.map((job, i) => ({
+      ...base.queue.items[0]!,
+      id: i,
+      status: "queued",
+      stuck: false,
+      runner_kind: "self_hosted",
+      wait_ms: MIN,
+      ...job,
     }));
-    const result = verdict({
-      ...base,
-      fleet: loaded<Fleet>({ ...fleet, nodes: [fleet.nodes[0]!, ...satellites] }),
-      devices: loaded({
-        devices: [{ device_id: "factory-console", health: "critical", href: "" }],
-      }),
-    });
-    const labels = result.issues.map((issue) => issue.label);
-    for (const { name } of satellites) expect(labels).not.toContain(`${name} offline`);
-    expect(labels).not.toContain("factory-console host critical");
+    base.runs = runs;
+    return base;
+  }
+  const run = (conclusion: string, ageMs = DAY) =>
+    ({ status: "completed", conclusion, created_ms: NOW - ageMs }) as CiView["runs"][number];
+
+  it("leaves GitHub-hosted jobs queued over 24 h out of the queue, but not self-hosted ones", () => {
+    const abandoned = { runner_kind: "github_hosted", wait_ms: 134 * DAY };
+    const old = { runner_kind: "self_hosted", wait_ms: 2 * DAY };
+    expect(waitingJobs(view([abandoned, abandoned, abandoned]))).toHaveLength(0);
+    expect(ciStatus(view([abandoned, abandoned, abandoned]), NOW)).toEqual({ status: "healthy" });
+    expect(waitingJobs(view([abandoned, old]))).toHaveLength(1);
   });
-  it("downgrades an online satellite's failures to warnings", () => {
-    const console = {
-      ...fleet.nodes[1]!,
-      name: "factory-console",
-      satellite: true,
-      online: true,
-      services: [{ name: "rdp", kind: "rdp", target: "", ok: false, latency_ms: null }],
-    };
-    const result = verdict({
-      ...base,
-      fleet: loaded<Fleet>({ ...fleet, nodes: [fleet.nodes[0]!, console] }),
-      devices: loaded({
-        devices: [{ device_id: "factory-console", health: "critical", href: "" }],
-      }),
-    });
-    expect(result.issues).toContainEqual({ tone: "warn", label: "rdp failing on factory-console" });
-    expect(result.issues).toContainEqual({ tone: "warn", label: "factory-console host critical" });
+  it("counts 3 waiting jobs as Degraded and 10 as Down", () => {
+    const jobs = (n: number) => Array.from({ length: n }, () => ({ wait_ms: MIN }));
+    expect(ciStatus(view(jobs(2)), NOW)).toEqual({ status: "healthy" });
+    expect(ciStatus(view(jobs(3)), NOW)).toEqual({ status: "degraded", reason: "3 queued" });
+    expect(ciStatus(view(jobs(10)), NOW)).toEqual({ status: "down", reason: "10 queued" });
   });
-  it("adds GPU sampler failures and advisory flags without counting a healthy GPU twice", () => {
-    const gpu = (nvidia_smi: string, flags: unknown[]) =>
-      loaded<Gpu>({ details: { status: { nvidia_smi }, flags } });
-    expect(verdict({ ...base, gpu: gpu("ok", []) }).okCount).toBe(10);
-    const result = verdict({
-      ...base,
-      gpu: gpu("failed", [
-        {
-          key: "pstate_not_idle",
-          since_ms: 0,
-          detail: "idle for 6 min but still in P2; expected P8",
-        },
-        { key: "hw_slowdown", since_ms: 0, detail: "hw_thermal_slowdown active for 3 min" },
-      ]),
+  it("grades the 7-day pass rate 90% and up Healthy, 75% Degraded, under 75% Down", () => {
+    const runs = (passed: number, failed: number, extra: CiView["runs"] = []) => [
+      ...Array.from({ length: passed }, () => run("success")),
+      ...Array.from({ length: failed }, () => run("failure")),
+      ...extra,
+    ];
+    // Cancelled, skipped and older runs are left out of the rate.
+    const noise = [run("cancelled"), run("skipped"), run("failure", 8 * DAY)];
+    expect(passRate(runs(9, 1, noise), NOW)).toEqual({ passed: 9, failed: 1, percent: 90 });
+    expect(ciStatus(view([], runs(9, 1, noise)), NOW)).toEqual({ status: "healthy" });
+    expect(ciStatus(view([], runs(6, 2)), NOW)).toEqual({
+      status: "degraded",
+      reason: "75% pass over 7 days",
     });
-    expect(result.issues).toContainEqual({ tone: "fail", label: "GPU nvidia-smi failing" });
-    expect(result.issues).toContainEqual({
-      tone: "warn",
-      label: "GPU idle for 6 min but still in P2; expected P8",
+    expect(ciStatus(view([], runs(74, 26)), NOW)).toEqual({
+      status: "down",
+      reason: "74% pass over 7 days",
     });
-    expect(result.issues).toContainEqual({
-      tone: "warn",
-      label: "GPU hardware slowdown: hw thermal slowdown active for 3 min",
-    });
-    expect(result.okCount).toBe(10);
+    // Under 5 finished runs there is no rate to judge.
+    expect(passRate(runs(1, 3), NOW).percent).toBeNull();
+  });
+  it("reads a snapshot older than 3 min as Stale", () => {
+    const stale = view([]);
+    stale.observed_at_ms = NOW - 3 * MIN - 1;
+    expect(ciStatus(stale, NOW)).toEqual({ status: "stale", seenMs: NOW - 3 * MIN - 1 });
+  });
+});
+
+describe("banner rollup", () => {
+  it("takes the worst status, Down over Degraded over Stale, and lists problems worst first", () => {
+    const result = rollup([
+      item("factory-gpu", { status: "healthy" }),
+      item("factory-kvm", { status: "stale", seenMs: NOW - 4 * MIN }),
+      item("CI", { status: "degraded", reason: "65% pass" }, false),
+      item("factory-mac", { status: "down", reason: "offline 6 min" }),
+    ]);
+    expect(result.status).toBe("down");
+    expect(result.headline).toBe("factory-mac is down");
+    expect(result.problems.map((problem) => problem.name)).toEqual([
+      "factory-mac",
+      "CI",
+      "factory-kvm",
+    ]);
+  });
+  it("leaves a switched-off satellite out of the banner (Q8)", () => {
+    const result = rollup([
+      item("factory-gpu", { status: "healthy" }),
+      item("factory-console", { status: "off" }),
+    ]);
+    expect(result).toEqual({ status: "healthy", headline: "All systems healthy", problems: [] });
+  });
+  it("raises the banner to stale only when nothing is Degraded or Down", () => {
+    const stale = item("factory-kvm", { status: "stale", seenMs: NOW - 4 * MIN });
+    expect(rollup([item("factory-gpu", { status: "healthy" }), stale]).headline).toBe(
+      "1 machine has stale data",
+    );
+    const degraded = rollup([stale, item("UPS", { status: "degraded" }, false)]);
+    expect(degraded.status).toBe("degraded");
+    expect(degraded.headline).toBe("1 thing needs attention");
+  });
+  it("words the insight sentence from live counts, leaving out parts that have not loaded", () => {
+    expect(
+      insight({
+        machines: [{ status: "healthy" }, { status: "degraded" }, { status: "off" }],
+        ciRunsToday: 1,
+        ciPass: 65,
+        requests: 0,
+      }),
+    ).toBe(
+      "1 of 2 machines healthy (1 off) · 1 CI run today · CI 65% pass (7d) · No LLM requests in 24 h",
+    );
+    expect(
+      insight({ machines: [{ status: "healthy" }], ciRunsToday: null, ciPass: null, requests: 3 }),
+    ).toBe("1 machine healthy · 3 LLM requests in 24 h");
   });
 });

@@ -142,11 +142,13 @@ describe("/ci", () => {
     window.dispatchEvent(new PopStateEvent("popstate"));
     const card = await screen.findByRole("link", { name: "CI runners, queue and runs" });
     expect(card).toHaveAttribute("href", "/ci");
-    await waitFor(() => expect(within(card).getByText("1 stuck")).toBeInTheDocument());
-    expect(within(card).getByText("1 queued · 1 running")).toBeInTheDocument();
-    expect(within(card).getByText("2 of 2 online · 1 busy")).toBeInTheDocument();
-    expect(within(card).getByText("1 of 3 repositories readable")).toBeInTheDocument();
+    await waitFor(() => expect(card).toHaveTextContent("Down · 1 stuck"));
     expect(within(card).getByRole("region", { name: "CI" })).toHaveAttribute("data-tone", "fail");
+    // The stuck job is Down in the banner too, and links to /ci.
+    expect(screen.getByRole("link", { name: /^CI · Down · 1 stuck/ })).toHaveAttribute(
+      "href",
+      "/ci",
+    );
   });
 
   it("links CI from the header and says when nothing is published yet", async () => {

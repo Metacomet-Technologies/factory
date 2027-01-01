@@ -1,5 +1,6 @@
-import type { DeviceHistory, DeviceView, Metric } from "../api/types";
+import type { DeviceHistory, DeviceList, DeviceView, Fleet, Metric } from "../api/types";
 import { ms, number } from "./format";
+import { band, hostStatus, LIMITS, worst, type Assessment } from "./status";
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
@@ -238,4 +239,168 @@ export function queueState(ingest: Ingest, now: number) {
       ? "Nothing unsent"
       : `${number(queue.backlog_samples)} unsent · oldest ${ms(queue.oldest_backlog_age_ms)}`;
   return { queue, stale, text: backlog };
+}
+
+type FleetNode = Fleet["nodes"][number];
+type HealthReason = DeviceView["device"]["health"]["reasons"][number];
+
+/** factory-gpu's own collector samples every 15 s: stale after two missed samples. */
+export const LOCAL_STALE_MS = 30_000;
+/** kvmd is read every 60 s over SSH: stale after three missed reads. */
+export const KVM_STALE_MS = 180_000;
+/** A node unreachable this long is Down (alert `node:<name>`); shorter, Degraded. */
+export const NODE_DOWN_MS = 5 * 60_000;
+/** factory-gpu services whose failure takes the dashboard and metering down with them. */
+const CORE_SERVICES = new Set(["factory-api", "meter-http"]);
+
+/** A server health reason in a chip's few words: "disk 88%", "CPU 82 °C". */
+function reasonText(reason: HealthReason | undefined) {
+  if (!reason) return null;
+  if (reason.value != null && reason.metric.startsWith("filesystem."))
+    return `${reason.metric.endsWith(".inodes") ? "inodes" : "disk"} ${Math.round(reason.value)}%`;
+  if (reason.value != null && reason.metric === "cpu.temperature")
+    return `CPU ${Math.round(reason.value)} °C`;
+  return reason.detail;
+}
+
+/** Whole percent of a reading, or null. */
+const whole = (value: number | null | undefined) => (value == null ? null : Math.round(value));
+
+/** The filesystem a machine's tile reports: root, else the macOS data volume, else the first. */
+export function mainFilesystem(view: DeviceView) {
+  const filesystems = view.device.filesystems;
+  return (
+    filesystems.find((fs) => fs.mountpoint === "/") ??
+    filesystems.find((fs) => fs.mountpoint === "/System/Volumes/Data") ??
+    filesystems[0]
+  );
+}
+
+/**
+ * One status for a machine (spec section b): the worst of reachability, freshness, the
+ * server's host health and the client-side limits (memory, macOS data volume and memory
+ * pressure, PiKVM throttling, the console's kiosk). A satellite the fleet sees offline is
+ * Off. Stale readings are never Healthy, and their values are not judged.
+ */
+export function machineStatus({
+  node,
+  health,
+  view: received,
+  error,
+  now,
+}: {
+  node?: FleetNode | undefined;
+  /** `/v1/devices` health, for a machine whose own view has not loaded. */
+  health?: DeviceList["devices"][number]["health"] | undefined;
+  view?: DeviceView | null | undefined;
+  error?: string | undefined;
+  now: number;
+}): Assessment {
+  if (node?.satellite && !node.online) return { status: "off", seenMs: node.last_seen_ms ?? null };
+  const checks: Assessment[] = [];
+  if (node && !node.online) {
+    const away = node.last_seen_ms == null ? null : now - node.last_seen_ms;
+    checks.push(
+      away != null && away < NODE_DOWN_MS
+        ? { status: "degraded", reason: `offline ${ms(away)}` }
+        : { status: "down", reason: away == null ? "offline" : `offline ${ms(away)}` },
+    );
+  }
+  for (const service of node?.services ?? [])
+    if (!service.ok)
+      checks.push({
+        status:
+          node?.name === "factory-gpu" && CORE_SERVICES.has(service.name) ? "down" : "degraded",
+        reason: `${service.name} failing`,
+      });
+  if (!received) {
+    checks.push(
+      health && health !== "healthy"
+        ? { status: hostStatus(health) }
+        : { status: health ? "healthy" : "unknown", reason: error ? "no reading" : null },
+    );
+    return worst(checks);
+  }
+  const remote = received.ingest != null;
+  const view = remote ? freshenRemote(received, now) : received;
+  const host = view.device;
+  const kvm = view.kvm ?? null;
+  let stale: Assessment | null = null;
+  if (remote) {
+    const link = linkState(received, now);
+    if (link === "waiting") checks.push({ status: "unknown", reason: "waiting for first sample" });
+    else if (link !== "live")
+      stale = {
+        status: "stale",
+        seenMs: Math.min(received.ingest!.last_received_at_ms ?? now, host.observed_at_ms),
+      };
+  } else if (kvm) {
+    const last = kvm.last_available_ms ?? host.observed_at_ms;
+    if (kvm.availability !== "available" || now - last > KVM_STALE_MS)
+      stale = { status: "stale", seenMs: last };
+  } else if (now - host.observed_at_ms > LOCAL_STALE_MS)
+    stale = { status: "stale", seenMs: host.observed_at_ms };
+  if (stale) checks.push(stale);
+  const server = hostStatus(host.health.status);
+  // Stale and unknown findings are the freshness checks above, said once with "last seen".
+  const finding = host.health.reasons.find((reason) => {
+    const status = hostStatus(reason.status);
+    return status === "degraded" || status === "down";
+  });
+  if (finding) checks.push({ status: hostStatus(finding.status), reason: reasonText(finding) });
+  else if (!stale && (server === "stale" || server === "unknown"))
+    checks.push(
+      server === "stale"
+        ? { status: "stale", seenMs: host.observed_at_ms }
+        : { status: "unknown", reason: reasonText(host.health.reasons[0]) },
+    );
+  if (stale) return worst(checks);
+  const memory = memoryPercent(view);
+  const memoryBand = band(memory, LIMITS.memory);
+  if (memoryBand === "degraded" || memoryBand === "down")
+    checks.push({ status: memoryBand, reason: `memory ${whole(memory)}%` });
+  const mac = host.macos;
+  if (mac) {
+    const free = mac.data_volume.free_percent;
+    if (mac.data_volume.availability === "available" && free != null && free < 15)
+      checks.push({ status: free < 3 ? "down" : "degraded", reason: `disk ${whole(free)}% free` });
+    const pressure = mac.memory_pressure.level;
+    if (mac.memory_pressure.availability === "available" && pressure && pressure !== "normal")
+      checks.push({ status: "degraded", reason: `memory pressure ${pressure}` });
+  }
+  const throttling = kvm?.health?.throttling;
+  if (throttling?.undervoltage?.now) checks.push({ status: "degraded", reason: "undervoltage" });
+  if (throttling?.throttled?.now || throttling?.freq_capped?.now)
+    checks.push({ status: "degraded", reason: "throttling" });
+  const kiosk = host.platform?.kiosk;
+  if (kiosk?.availability === "available") {
+    if (kiosk.browser_running === false)
+      checks.push({ status: "degraded", reason: "kiosk browser not running" });
+    else if (kiosk.screen_on === false) checks.push({ status: "degraded", reason: "screen off" });
+  }
+  return worst(checks);
+}
+
+/**
+ * The tile's one reading line, as label and value pairs: CPU and RAM, then the PiKVM's
+ * temperature, the console's kiosk when it is not running, or the main disk.
+ */
+export function machineReading(received: DeviceView, now: number): [string, string][] {
+  const view = received.ingest != null ? freshenRemote(received, now) : received;
+  const host = view.device;
+  const percent = (value: number | null | undefined) =>
+    value == null ? "—" : `${Math.round(value)}%`;
+  const parts: [string, string][] = [
+    ["CPU", percent(host.cpu.utilization.value)],
+    ["RAM", percent(memoryPercent(view))],
+  ];
+  const kiosk = host.platform?.kiosk;
+  if (view.kvm) parts.push(["", reading(host.cpu.temperature)]);
+  else if (kiosk?.availability === "available" && kiosk.browser_running === false)
+    parts.push(["kiosk", "not running"]);
+  else {
+    const disk = mainFilesystem(view);
+    if (disk) parts.push(["disk", percent(disk.used_percent.value)]);
+  }
+  return parts;
 }

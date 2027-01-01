@@ -5,7 +5,7 @@
 const { chromium } = await import("@playwright/test");
 
 const origin = process.argv[2] ?? "http://127.0.0.1:8080";
-const pages = ["/", "/llm", "/topology", "/network", "/ups", "/devices/factory-gpu"];
+const pages = ["/", "/llm", "/network", "/ups", "/devices/factory-gpu"];
 const browser = await chromium.launch();
 const failures: string[] = [];
 try {

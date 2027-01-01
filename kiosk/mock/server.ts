@@ -146,6 +146,7 @@ createServer((request, response) => {
   const routes: Record<string, unknown> = {
     "/v1/health": data.health,
     "/v1/fleet": data.fleet,
+    "/v1/alerts": data.alerts,
     "/v1/llm/usage": data.usage,
     "/v1/gpu": data.gpu,
     "/v1/pricing": pricingView(data.pricing),

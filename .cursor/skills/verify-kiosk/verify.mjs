@@ -300,7 +300,9 @@ const driveUsage = () =>
   driveRange({
     feature: "usage-range",
     entry: async (page) => {
-      await page.getByRole("link", { name: "Local LLM usage, pricing and model details" }).click();
+      await page
+        .getByRole("link", { name: "Requests: Local LLM usage, pricing and model details" })
+        .click();
       await page.waitForURL("**/llm");
     },
     group: "Usage range",

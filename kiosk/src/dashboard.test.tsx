@@ -5,16 +5,23 @@ import { fixtures } from "../mock/fixtures";
 import { networkFixtures, siteFixtures } from "../mock/site-fixtures";
 import { ciFixtures } from "../mock/ci-fixtures";
 import { streamReducer, initialLiveState, parseEvent, STREAM_SILENCE_MS } from "./api/stream";
-import type { StreamEvent, UpsCurrent } from "./api/types";
-import { UpsBadge, UpsSection } from "./components/ups";
+import type { DeviceView, StreamEvent, UpsCurrent } from "./api/types";
+import { UpsBadge, upsState } from "./components/ups";
 import UpsPage from "./components/ups-page";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { count, ms, usd, number, seen } from "./lib/format";
 import { upsChartData } from "./lib/ups";
-import { FleetSection, TickerSection } from "./components/sections";
+import { TickerSection } from "./components/sections";
+import { MachinesSection, SystemsSection, type Machine } from "./components/overview";
+import { machineStatus } from "./lib/devices";
+import { upsStatus } from "./lib/verdict";
 import { VersionFooter } from "./components/version-footer";
 const openLlmDetails = async () => {
-  fireEvent.click(screen.getByRole("link", { name: "Local LLM usage, pricing and model details" }));
+  fireEvent.click(
+    await screen.findByRole("link", {
+      name: "Requests: Local LLM usage, pricing and model details",
+    }),
+  );
   return screen.findByRole("heading", { name: "Local LLM · Usage & spend" });
 };
 
@@ -111,6 +118,7 @@ function api(outage = false, failing = "", empty = false) {
       "/v1/settings/ups": { electricity_rate_micro_usd_per_kwh: null, battery_installed_ms: null },
       "/v1/pricing": data.pricing,
       "/v1/ci": ciFixtures(outage).view,
+      "/v1/alerts": data.alerts,
     };
     return Promise.resolve(
       new Response(JSON.stringify(routes[url.pathname]), {
@@ -185,7 +193,9 @@ describe("UPS telemetry", () => {
         : defaults(path),
     );
     render(<App />);
-    expect(await screen.findByText(warning)).toBeInTheDocument();
+    const badge = await screen.findByRole("link", { name: "UPS: No data" });
+    act(() => badge.focus());
+    expect(await screen.findByText(/UPS: No data · Charge/)).toHaveTextContent(warning);
     warning = "ups: ERR DATA-STALE";
     act(() => {
       MockSource.latest.dispatchEvent(
@@ -194,15 +204,17 @@ describe("UPS telemetry", () => {
         }),
       );
     });
-    expect(await screen.findByText(warning)).toBeInTheDocument();
-    act(() => screen.getByRole("link", { name: "UPS: No data" }).focus());
-    expect(await screen.findByText(/UPS: No data · Charge/)).toHaveTextContent(warning);
-    expect(screen.queryByText("ups: initial failure")).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByText(/UPS: No data · Charge/)).toHaveTextContent(warning),
+    );
+    expect(screen.queryByText(/ups: initial failure/)).not.toBeInTheDocument();
+    // The overview's UPS row says it in the status words.
+    expect(screen.getByRole("link", { name: /^UPS No UPS data/ })).toHaveTextContent("Unknown");
   });
   it("opens the API health details on a tap, so touch screens see them too", async () => {
     api();
     render(<App />);
-    await screen.findByText("Your local compute. In focus.");
+    await screen.findByText("Factory at a glance");
     fireEvent.click(screen.getByRole("button", { name: "API health details" }));
     expect(await screen.findByText(/^API .+ · uptime \d+ min$/)).toBeInTheDocument();
   });
@@ -413,13 +425,13 @@ describe("UPS telemetry", () => {
     );
   });
   it.each([
-    ["OL", "Online", "plug"],
-    ["OL OB RB", "On battery", "battery-warning"],
-    ["OL OB LB RB", "Low battery", "battery-warning"],
-    ["OL RB", "Replace battery", "plug"],
-    [null, "No data", "battery"],
-    ["stale", "No data", "battery"],
-  ])("renders %s card and badge", (flags, label, icon) => {
+    ["OL", "Online", "plug", "Healthy"],
+    ["OL OB RB", "On battery", "battery-warning", "Degraded · on battery"],
+    ["OL OB LB RB", "Low battery", "battery-warning", "Down · low battery"],
+    ["OL RB", "Replace battery", "plug", "Degraded · replace battery"],
+    [null, "No data", "battery", "Unknown"],
+    ["stale", "No data", "battery", "Stale · last seen"],
+  ])("renders %s as the badge and the overview row", (flags, label, icon, status) => {
     const now = Date.now();
     const current =
       flags === null
@@ -428,25 +440,36 @@ describe("UPS telemetry", () => {
             flags === "stale" ? ["OL"] : flags.split(" "),
             flags === "stale" ? now - 30_001 : now,
           );
+    const ups = upsState({ current, now });
     render(
       <TooltipProvider>
         <UpsBadge current={current} now={now} />
-        <UpsSection current={current} now={now} warnings={[]} />
+        <SystemsSection
+          ups={{ label: ups, current, assessment: upsStatus(ups, current) }}
+          network={{ status: null, label: "No data", assessment: null }}
+          sync={{
+            meter: "Meter in sync",
+            agents: "no agents online",
+            assessment: { status: "healthy" },
+          }}
+          now={now}
+        />
       </TooltipProvider>,
     );
-    const card = screen.getByRole("region", { name: "UPS" });
-    expect(within(card).getByText(label!)).toBeInTheDocument();
+    const row = screen.getByRole("link", { name: /^UPS / });
+    expect(row).toHaveAttribute("href", "/ups");
+    expect(row).toHaveTextContent(status!);
     const badge = screen.getByRole("link", { name: `UPS: ${label}` });
     expect(badge).toHaveAttribute("href", "/ups");
     expect(badge.querySelector(`.lucide-${icon}`)).not.toBeNull();
     if (label === "On battery" || label === "Low battery") expect(badge).toHaveClass("status-fail");
     else expect(badge).not.toHaveClass("status-fail");
     if (label === "Replace battery") expect(badge).toHaveClass("status-warn");
-    if (label !== "No data") {
-      expect(within(card).getByText("14 m 7 s")).toBeInTheDocument();
-      expect(within(card).getByText("144 W of 600 W")).toBeInTheDocument();
-      expect(within(card).getByText(/Warning 20% · Low\/shutdown 30%/)).toBeInTheDocument();
-    } else expect(within(card).queryByText("48%")).not.toBeInTheDocument();
+    if (label !== "No data")
+      expect(row).toHaveTextContent(
+        `${label === "Online" ? "On line" : label} · 48% charge · 14 m 7 s runtime`,
+      );
+    else expect(row).toHaveTextContent("No UPS data");
   });
   it("shows telemetry and age in the keyboard tooltip", async () => {
     const now = Date.now();
@@ -673,169 +696,93 @@ describe("dashboard contract", () => {
     expect(footer).toHaveTextContent("meter unknown");
     expect(footer).not.toHaveTextContent("Build mismatch");
   });
-  it("keeps whole service errors reachable by keyboard, outside the tile link, as they come and go", () => {
-    const long =
-      "Unit failed to start because the configured upstream endpoint was unavailable after repeated connection attempts; inspect the service journal for the original connection error.";
-    const fleet = (detail: string | null, gpuFailing: boolean) => {
-      const data = fixtures().fleet;
-      const backup = data.nodes[0]!.services.find((service) => service.name === "backup-timer")!;
-      Object.assign(backup, detail === null ? { ok: true, detail } : { ok: false, detail });
-      if (gpuFailing) Object.assign(data.nodes[0]!.services[0]!, { ok: false, detail: long });
-      return { data, error: null, loading: false };
-    };
-    const devices = [
-      { device_id: "factory-gpu", health: "healthy" as const, href: "/devices/factory-gpu" },
-    ];
-    const { rerender } = render(
-      <FleetSection resource={fleet(long, true)} devices={devices} now={Date.now()} icon={null} />,
-    );
-    const region = within(screen.getByRole("region", { name: "Fleet" }));
-    const backup = region.getByRole("group", { name: "backup-timer failure detail" });
-    expect(backup).toHaveTextContent(long);
-    expect(backup).toHaveAttribute("tabindex", "0");
-    const meter = region.getByRole("group", { name: "meter-http failure detail" });
-    expect(meter).toHaveTextContent(long);
-    // The tile link is the node name: the focusable detail is not nested inside it.
-    const link = region.getByRole("link", { name: /factory-gpu/ });
-    expect(link).toHaveAttribute("href", "/devices/factory-gpu");
-    expect(link).not.toContainElement(meter);
-    const rows = region.getAllByRole("listitem").length;
-    rerender(
-      <FleetSection resource={fleet(null, false)} devices={devices} now={Date.now()} icon={null} />,
-    );
-    expect(region.queryByRole("group", { name: /failure detail/ })).not.toBeInTheDocument();
-    expect(region.getAllByRole("listitem")).toHaveLength(rows);
-    rerender(
-      <FleetSection
-        resource={fleet("Unit is inactive", false)}
-        devices={devices}
-        now={Date.now()}
-        icon={null}
-      />,
-    );
-    expect(region.getByRole("group", { name: "backup-timer failure detail" })).toHaveTextContent(
-      "Unit is inactive",
-    );
-    expect(region.getAllByRole("listitem")).toHaveLength(rows);
-  });
-  it("shows now only for online nodes without a last-seen timestamp", () => {
-    const data = fixtures().fleet;
-    data.nodes = [
-      { name: "online-unknown", satellite: false, online: true, last_seen_ms: null, services: [] },
-      {
-        name: "offline-unknown",
-        satellite: false,
-        online: false,
-        last_seen_ms: null,
-        services: [],
-      },
-      { name: "online-dated", satellite: false, online: true, last_seen_ms: 0, services: [] },
-    ];
-    render(
-      <FleetSection
-        resource={{ data, error: null, loading: false }}
-        devices={[
-          { device_id: "collector-only", health: "healthy", href: "/devices/collector-only" },
-        ]}
-        now={Date.now()}
-        icon={null}
-      />,
-    );
-    const nodes = screen.getAllByRole("article");
-    expect(nodes).toHaveLength(4);
-    expect(screen.getByRole("link", { name: /collector-only/ })).toHaveAttribute(
-      "href",
-      "/devices/collector-only",
-    );
-    expect(nodes[3]).toHaveTextContent("Host health · healthy");
-    expect(nodes[0]).toHaveTextContent("seen now");
-    expect(nodes[1]).toHaveTextContent("seen —");
-    expect(nodes[2]).toHaveTextContent(`seen ${seen(0)}`);
-    expect(nodes[2]).not.toHaveTextContent("seen now");
-  });
-  it("summarizes each node from its device view, neutral when off and honest when missing", () => {
+  it("gives each machine one tile: status chip, one reading, a 24 h sparkline and when it was seen", () => {
     const now = 1_798_600_000_000;
     const site = siteFixtures(false, "24h", "1h", now);
-    const test = networkFixtures("healthy", false, "24h", "7d", now).status.latest_speed_test!;
-    const data = fixtures().fleet;
-    for (const node of data.nodes) node.online = true;
-    const devices = data.nodes.map((node) => ({
-      device_id: node.name,
-      health: "healthy" as const,
-      href: `/devices/${node.name}`,
-    }));
-    const views = {
+    const fleet = fixtures(false, "24h", "1h", now).fleet;
+    for (const node of fleet.nodes) node.online = true;
+    const views: Record<string, DeviceView | null> = {
       "factory-gpu": site.deviceView,
       "factory-console": site.consoleView,
       "factory-mac": site.macView,
       "factory-kvm": site.kvmView,
     };
-    const fleet = (props: Partial<Parameters<typeof FleetSection>[0]> = {}) => (
-      <FleetSection
-        resource={{ data, error: null, loading: false }}
-        devices={devices}
-        views={views}
-        speedTest={{ node: "factory-gpu", test }}
-        now={now}
-        icon={null}
-        {...props}
-      />
+    const machines = (nodes = fleet.nodes, shown = views): Machine[] =>
+      nodes.map((node) => {
+        const view = shown[node.name] ?? null;
+        return {
+          id: node.name,
+          href: `/devices/${node.name}`,
+          assessment: machineStatus({ node, health: "healthy", view, now }),
+          view,
+          history: node.name === "factory-gpu" ? site.deviceHistory : null,
+          seenMs: view?.device.observed_at_ms ?? node.last_seen_ms ?? null,
+        };
+      });
+    const { rerender } = render(
+      <MachinesSection machines={machines()} loading={false} error={null} now={now} />,
     );
-    const { rerender } = render(fleet());
-    const tile = (name: string) =>
-      screen.getAllByRole("article").find((node) => within(node).queryByText(name))!;
+    const tile = (name: string) => screen.getByRole("link", { name: new RegExp(`^${name}\\b`) });
     const gpu = tile("factory-gpu");
-    expect(within(gpu).getByText("GPU")).toBeInTheDocument();
-    expect(within(gpu).getByText("Pressure")).toBeInTheDocument();
-    expect(within(gpu).getByText(/^↓ .* · ↑ .* ago$/)).toBeInTheDocument();
-    // Summaries sit above the services, which keep their own rows and the device link.
-    expect(within(gpu).getByText("backup-timer")).toBeInTheDocument();
-    expect(within(gpu).getByRole("link", { name: /factory-gpu/ })).toHaveAttribute(
-      "href",
-      "/devices/factory-gpu",
+    expect(gpu).toHaveAttribute("href", "/devices/factory-gpu");
+    expect(gpu).toHaveTextContent(/^factory-gpu\S*\s*\w+/);
+    expect(gpu).toHaveTextContent(/CPU \d+% · RAM \d+% · disk \d+%/);
+    expect(
+      within(gpu).getByRole("img", { name: /^CPU 24 h: average \d+%, peak \d+%$/ }),
+    ).toBeVisible();
+    expect(tile("factory-kvm")).toHaveTextContent(/°C/);
+    expect(tile("factory-mac")).toHaveTextContent("No CPU history yet.");
+    for (const name of ["factory-gpu", "factory-console", "factory-mac", "factory-kvm"])
+      expect(tile(name).querySelector("[data-status]")).not.toBeNull();
+
+    // factory-mac switched off: Off in muted words, not counted as unhealthy. A machine with
+    // no view says so instead of inventing a reading.
+    const off = fleet.nodes.map((node) =>
+      node.name === "factory-mac"
+        ? { ...node, online: false, last_seen_ms: now - 3_600_000 }
+        : node,
     );
-    const console = tile("factory-console");
-    expect(console).toHaveTextContent("Battery86.5 % health · 193 cycles");
-    expect(console).toHaveTextContent("Kioskbrowser running · screen on");
-    expect(console).toHaveTextContent("QueueNothing unsent");
-    const mac = tile("factory-mac");
-    expect(within(mac).getByText("tech.metacomet.factory-mac-runner")).toBeInTheDocument();
-    expect(mac).toHaveTextContent("Runneronline · busy");
-    expect(mac).toHaveTextContent("Queue12 unsent · oldest 3 min");
-    const kvm = tile("factory-kvm");
-    expect(within(kvm).getByText("Throttling")).toBeInTheDocument();
-    expect(within(kvm).getByText("Undervoltage")).toBeInTheDocument();
-    // Only devices-agent hosts have a queue; factory-gpu and the PiKVM never get a fake one.
-    for (const name of ["factory-gpu", "factory-kvm"])
-      expect(within(tile(name)).queryByText("Queue")).not.toBeInTheDocument();
-    for (const name of ["factory-console", "factory-mac", "factory-kvm"])
-      expect(tile(name)).not.toHaveTextContent("Tailscale reachability only.");
-
-    // factory-mac off: its last frame is muted, with no warnings. An older console agent
-    // reports no queue, so the tile says so instead of claiming an empty one.
-    data.nodes.find((node) => node.name === "factory-mac")!.online = false;
-    const oldAgent = structuredClone(site.consoleView);
-    oldAgent.ingest!.queue = null;
-    const offMac = structuredClone(site.macView);
-    offMac.device.macos!.runner.online = false;
-    rerender(fleet({ views: { ...views, "factory-console": oldAgent, "factory-mac": offMac } }));
-    expect(tile("factory-console")).toHaveTextContent("QueueNot reported by this agent");
-    expect(tile("factory-mac")).toHaveTextContent("Off · satellite");
-    expect(tile("factory-mac")).toHaveTextContent("Runneroffline · busy");
-    expect(tile("factory-mac").querySelector(".node-summary.muted")).not.toBeNull();
-    expect(tile("factory-mac").querySelector(".status-warn")).toBeNull();
-    expect(tile("factory-mac")).toHaveTextContent(/Last sample .* ago/);
-
-    // No view yet keeps the reachability text; a failed read says why instead.
     rerender(
-      fleet({
-        views: { "factory-gpu": site.deviceView },
-        viewErrors: { "factory-kvm": "HTTP 502" },
-      }),
+      <MachinesSection
+        machines={machines(off, { ...views, "factory-kvm": null })}
+        loading={false}
+        error={null}
+        now={now}
+      />,
     );
-    expect(tile("factory-console")).toHaveTextContent("Tailscale reachability only.");
-    expect(tile("factory-kvm")).toHaveTextContent("Host details unavailable · HTTP 502");
-    expect(tile("factory-kvm")).not.toHaveTextContent("Tailscale reachability only.");
+    expect(tile("factory-mac")).toHaveTextContent("Off");
+    expect(tile("factory-mac")).toHaveTextContent("off · last seen 1 h ago");
+    expect(tile("factory-mac").querySelector(".machine-reading.muted")).not.toBeNull();
+    expect(tile("factory-kvm")).toHaveTextContent("No reading yet");
+    expect(screen.getByRole("region", { name: "Machines" })).toHaveTextContent(/· 1 off ·/);
+  });
+  it("reads a remote agent that stopped reporting as Stale with its last-seen time", () => {
+    const now = 1_798_600_000_000;
+    const site = siteFixtures(false, "24h", "1h", now - 10 * 60_000);
+    const node = { ...fixtures().fleet.nodes.find((item) => item.name === "factory-console")! };
+    node.online = true;
+    const assessment = machineStatus({ node, view: site.consoleView, now });
+    expect(assessment.status).toBe("stale");
+    render(
+      <MachinesSection
+        machines={[
+          {
+            id: "factory-console",
+            href: "/devices/factory-console",
+            assessment,
+            view: site.consoleView,
+            history: null,
+            seenMs: site.consoleView.device.observed_at_ms,
+          },
+        ]}
+        loading={false}
+        error={null}
+        now={now}
+      />,
+    );
+    const tile = screen.getByRole("link", { name: /^factory-console/ });
+    expect(tile).toHaveTextContent(/Stale · last seen [\d.]+ min ago/);
+    expect(tile).not.toHaveTextContent("Healthy");
   });
   it("confirms a pending reference model from its banner and drops the banner", async () => {
     const fetch = api();
@@ -889,24 +836,26 @@ describe("dashboard contract", () => {
     api();
     render(<App />);
     expect(screen.getAllByLabelText("Loading section").length).toBeGreaterThan(0);
-    await screen.findByText("$3.41");
+    const requests = within(await screen.findByRole("region", { name: "Requests" }));
+    expect(await requests.findByText("$71.61")).toBeInTheDocument();
     expect(screen.getByRole("contentinfo", { name: "Running versions" })).toHaveTextContent(
       "meter a1b2c3d",
     );
-    const fleet = within(screen.getByRole("region", { name: "Fleet" }));
-    expect(fleet.getByText("3 / 4 online")).toBeInTheDocument();
-    expect(fleet.getByText("Failing · —")).toBeInTheDocument();
-    // Satellites have no services: online or off, the tile names its tailscale-only check.
-    const tiles = fleet.getAllByRole("article");
-    const tile = (name: string) => tiles.find((node) => within(node).queryByText(name))!;
-    expect(tile("factory-kvm")).toHaveTextContent("Online");
-    expect(tile("factory-mac")).toHaveTextContent("Off · satellite");
-    for (const name of ["factory-console", "factory-mac", "factory-kvm"])
-      expect(tile(name)).toHaveTextContent("Tailscale reachability only.");
-    const usageCard = within(screen.getByRole("region", { name: "Local LLM" }));
-    expect(usageCard.getByText("Pricing update pending")).toBeInTheDocument();
-    expect(usageCard.getByText("+ $1.12 est.")).toBeInTheDocument();
-    expect(usageCard.queryByRole("table")).not.toBeInTheDocument();
+    // The banner names every problem, each linking to the page that explains it.
+    const banner = screen.getByRole("status", { name: "Status" });
+    await waitFor(() => expect(banner).toHaveTextContent("need attention"));
+    expect(within(banner).getByRole("link", { name: /^Local LLM · Degraded/ })).toHaveAttribute(
+      "href",
+      "/llm",
+    );
+    expect(requests.getByText("Degraded")).toBeInTheDocument();
+    const machines = within(screen.getByRole("region", { name: "Machines" }));
+    expect(machines.getByRole("link", { name: /^factory-gpu/ })).toHaveAttribute(
+      "href",
+      "/devices/factory-gpu",
+    );
+    // factory-mac is a satellite switched off: Off, and left out of the healthy count.
+    expect(screen.getByRole("region", { name: "Machines" })).toHaveTextContent("· 1 off ·");
     expect(
       within(screen.getByRole("region", { name: "GPU" })).getByText("9 GiB"),
     ).toBeInTheDocument();
@@ -930,8 +879,7 @@ describe("dashboard contract", () => {
       screen.getAllByRole("button", { name: /^Confirm / }).map((b) => b.getAttribute("aria-label")),
     ).toEqual(["Confirm anthropic/claude-sonnet-5.6 for Claude Sonnet"]);
     expect(within(screen.getByRole("table")).getByText("— / 56.8")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("link", { name: "factory" }));
-    await screen.findByRole("heading", { name: "Your local compute. In focus." });
+    // The live request log lives on /llm.
     const event: StreamEvent = {
       type: "llm.request",
       ts_ms: 1000,
@@ -946,19 +894,9 @@ describe("dashboard contract", () => {
     act(() => {
       MockSource.latest.onopen?.();
       MockSource.latest.onmessage?.(new MessageEvent("message", { data: JSON.stringify(event) }));
-      MockSource.latest.dispatchEvent(
-        new MessageEvent("gpu.sample", {
-          data: JSON.stringify({
-            type: "gpu.sample",
-            ts_ms: 1000,
-            data: { ...fixtures().gpu.current, utilization_percent: 91 },
-          }),
-        }),
-      );
     });
     expect(screen.getByText("Live")).toBeInTheDocument();
     expect(screen.getByRole("log")).toHaveTextContent("test-client");
-    expect(screen.getByText("91 %")).toBeInTheDocument();
     await act(() =>
       MockSource.latest.dispatchEvent(
         new MessageEvent("llm.request", {
@@ -978,18 +916,32 @@ describe("dashboard contract", () => {
     );
     expect(screen.getByRole("log")).toHaveTextContent("Non-model request");
     expect(screen.getByRole("log")).toHaveTextContent("— in · — out");
+    fireEvent.click(screen.getByRole("link", { name: "factory" }));
+    await screen.findByRole("heading", { name: "Factory at a glance" });
+    act(() => {
+      MockSource.latest.dispatchEvent(
+        new MessageEvent("gpu.sample", {
+          data: JSON.stringify({
+            type: "gpu.sample",
+            ts_ms: 1000,
+            data: { ...fixtures().gpu.current, utilization_percent: 91 },
+          }),
+        }),
+      );
+    });
+    expect(screen.getByText("91 %")).toBeInTheDocument();
+    expect(screen.getByText("Busy")).toBeInTheDocument();
     api(true);
     act(() => MockSource.latest.onerror?.());
     expect(screen.getByText("Reconnecting")).toBeInTheDocument();
     act(() => MockSource.latest.onopen?.());
     await screen.findByText("Meter unavailable. Usage cannot be retrieved.");
-    expect(screen.getByText("Upstream unavailable")).toBeInTheDocument();
-    expect(screen.getByRole("log")).toHaveTextContent("unknown-usage");
+    expect(await screen.findByText("factory-gpu is down")).toBeInTheDocument();
   });
   it("refreshes fleet, pricing and usage when their SSE change events arrive", async () => {
     api();
     render(<App />);
-    await screen.findByText("$3.41");
+    await screen.findByText("$71.61");
     api(true);
     act(() =>
       MockSource.latest.onmessage?.(
@@ -1002,8 +954,8 @@ describe("dashboard contract", () => {
         }),
       ),
     );
-    await screen.findByText("Upstream unavailable");
-    expect(screen.getByText("$3.41")).toBeInTheDocument();
+    expect(await screen.findByText("factory-gpu is down")).toBeInTheDocument();
+    expect(screen.getByText("$71.61")).toBeInTheDocument();
     await act(() =>
       MockSource.latest.dispatchEvent(
         new MessageEvent("pricing.changed", {
@@ -1022,8 +974,8 @@ describe("dashboard contract", () => {
     const fetch = api();
     render(<App />);
     const chart = await screen.findByLabelText("GPU utilization history");
-    const fleet = within(screen.getByRole("region", { name: "Fleet" }));
-    await waitFor(() => expect(fleet.getByRole("link", { name: /factory-gpu/ })).toBeVisible());
+    const machines = within(screen.getByRole("region", { name: "Machines" }));
+    await waitFor(() => expect(machines.getByRole("link", { name: /^factory-gpu/ })).toBeVisible());
     const calls = (path: string) => fetch.mock.calls.filter(([url]) => url === path).length;
     const before = [calls("/v1/gpu?range=1h"), calls("/v1/devices")];
     fetch.mockImplementation(() => new Promise<Response>(() => {}));
@@ -1040,7 +992,7 @@ describe("dashboard contract", () => {
     expect(screen.queryByLabelText("Loading section")).not.toBeInTheDocument();
     // Same node: the chart was not remounted, so Recharts tweens from its previous series.
     expect(screen.getByLabelText("GPU utilization history")).toBe(chart);
-    expect(fleet.getByRole("link", { name: /factory-gpu/ })).toBeVisible();
+    expect(machines.getByRole("link", { name: /^factory-gpu/ })).toBeVisible();
   });
   it("keeps the verdict chip list in place when every issue clears and comes back", async () => {
     const fetch = api();
@@ -1065,11 +1017,10 @@ describe("dashboard contract", () => {
       return response;
     });
     render(<App />);
-    const fleet = within(screen.getByRole("region", { name: "Fleet" }));
-    await fleet.findByText("Unit is inactive");
+    const banner = within(screen.getByRole("status", { name: "Status" }));
+    await banner.findByText(/backup-timer failing/);
     const items = screen.getByRole("list", { name: "Attention items" });
     const issues = within(items).getAllByRole("listitem").length;
-    const services = fleet.getAllByRole("listitem").length;
     const change = (ok: boolean) =>
       act(async () => {
         const event = (type: string, data: unknown) =>
@@ -1081,18 +1032,15 @@ describe("dashboard contract", () => {
       });
     recovered = true;
     await change(true);
-    expect(await screen.findByText("All systems nominal")).toBeVisible();
-    // The (now empty) chip list and the service rows stay; only their contents change.
+    await waitFor(() => expect(banner.queryByText(/backup-timer failing/)).not.toBeInTheDocument());
+    expect(banner.queryByText(/pricing update pending/)).not.toBeInTheDocument();
+    // The chip list stays mounted; only its contents change.
     expect(screen.getByRole("list", { name: "Attention items" })).toBe(items);
-    expect(within(items).queryAllByRole("listitem")).toHaveLength(0);
-    expect(fleet.queryByText("Unit is inactive")).not.toBeInTheDocument();
-    expect(fleet.getAllByRole("listitem")).toHaveLength(services);
     recovered = false;
     await change(false);
-    expect(await fleet.findByText("Unit is inactive")).toBeVisible();
+    expect(await banner.findByText(/backup-timer failing/)).toBeVisible();
     expect(screen.getByRole("list", { name: "Attention items" })).toBe(items);
     expect(within(items).getAllByRole("listitem")).toHaveLength(issues);
-    expect(fleet.getAllByRole("listitem")).toHaveLength(services);
   });
   it("renders outage nulls and warnings without dropping other sections", async () => {
     api(true);
@@ -1109,26 +1057,33 @@ describe("dashboard contract", () => {
   it("keeps endpoint errors isolated and exposes section empty states", async () => {
     api(false, "/v1/fleet", true);
     render(<App />);
-    await screen.findByText("Unable to load this section");
-    expect(screen.getByText(/HTTP 503/)).toBeInTheDocument();
+    // factory-gpu still has its tile from /v1/devices; the fleet read failure is said once.
+    const machines = within(await screen.findByRole("region", { name: "Machines" }));
+    expect(await machines.findByText("Couldn't refresh · HTTP 503")).toBeInTheDocument();
+    expect(machines.getByRole("link", { name: /^factory-gpu/ })).toBeInTheDocument();
     expect(screen.getByText("No GPU history available.")).toBeInTheDocument();
     await openLlmDetails();
     expect(screen.getByText("No model requests in this range.")).toBeInTheDocument();
     expect(screen.getByText("No reference pricing configured.")).toBeInTheDocument();
   });
   it("changes the usage range", async () => {
-    api();
+    const fetch = api();
     render(<App />);
-    await screen.findByText("$3.41");
-    expect(
-      within(screen.getByRole("region", { name: "Local LLM" })).queryByRole("button"),
-    ).not.toBeInTheDocument();
+    const day = count(fixtures().usage.totals.requests);
+    const requests = await screen.findByRole("region", { name: "Requests" });
+    await waitFor(() => expect(requests).toHaveTextContent(`Last 24 h${day}`));
+    expect(within(requests).queryByRole("button")).not.toBeInTheDocument();
     await openLlmDetails();
     fireEvent.click(screen.getByRole("button", { name: "7d" }));
     await screen.findByText("$23.87");
+    // The overview keeps saying the last 24 h, whatever range /llm last chose.
+    const before = fetch.mock.calls.filter(([url]) => url === "/v1/llm/usage?range=24h").length;
     fireEvent.click(screen.getByRole("link", { name: "factory" }));
-    expect(await screen.findByText("$23.87")).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "Local LLM" })).toHaveTextContent("7d");
+    const back = await screen.findByRole("region", { name: "Requests" });
+    await waitFor(() => expect(back).toHaveTextContent(`Last 24 h${day}`));
+    expect(fetch.mock.calls.filter(([url]) => url === "/v1/llm/usage?range=24h").length).toBe(
+      before + 1,
+    );
   });
   it("reopens the stream after silence and refetches on the next open, not before", async () => {
     vi.useFakeTimers();
@@ -1180,7 +1135,7 @@ describe("dashboard contract", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
-    expect(screen.getByText("$3.41")).toBeInTheDocument();
+    expect(screen.getByText("$71.61")).toBeInTheDocument();
     // Change usage; the other contracts stay unchanged.
     const data = fixtures();
     vi.stubGlobal("fetch", (path: string) => {
@@ -1207,7 +1162,7 @@ describe("dashboard contract", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(59_999);
     });
-    expect(screen.getByText("$3.41")).toBeInTheDocument();
+    expect(screen.getByText("$71.61")).toBeInTheDocument();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1);
     });

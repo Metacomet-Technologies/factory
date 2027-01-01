@@ -1,38 +1,16 @@
-import {
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type KeyboardEvent,
-  type ReactNode,
-} from "react";
-import { AlertTriangle, ArrowUpRight, Radio } from "lucide-react";
+import { lazy, Suspense, useState, type ReactNode } from "react";
+import { AlertTriangle, Radio } from "lucide-react";
 import type { Resource } from "../api/client";
 import type { LiveState } from "../api/stream";
-import type {
-  DeviceList,
-  DeviceView,
-  Fleet,
-  Gpu,
-  GpuSample,
-  NetworkSpeedTest,
-  Usage,
-  Pricing,
-  UsageRange,
-  GpuRange,
-} from "../api/types";
-import { NodeSummary, NodeSummaryError } from "./fleet-summary";
-import { count, ms, number, seen, time, usd } from "../lib/format";
-import { Panel, Tile } from "./ui/panel";
+import type { Gpu, GpuSample, GpuRange } from "../api/types";
+import { count, ms, number, time } from "../lib/format";
+import { gpuLevel, type Assessment } from "../lib/status";
+import { Panel } from "./ui/panel";
 import { Stat, StatGrid } from "./ui/stat";
-import { StatusChip, StatusText } from "./ui/status-chip";
+import { StatusBadge } from "./ui/status-chip";
 import { RangeToggle } from "./ui/range-toggle";
 import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
 import { Skeleton } from "./ui/skeleton";
-import { Separator } from "./ui/separator";
 
 const GpuChart = lazy(() => import("./gpu-chart"));
 
@@ -92,257 +70,13 @@ export function Warnings({ warnings, reserve = false }: { warnings: string[]; re
   ) : null;
   return reserve ? <div className="warning-slot">{list}</div> : list;
 }
-/**
- * A service's failure detail in a box of fixed height (two lines on its own row, one line
- * inline on desktop), so an error appearing, clearing or wrapping never resizes the tile.
- * A longer error scrolls inside the box: it is a focusable, labelled group, so keyboard
- * (Tab, then arrow keys), wheel and touch reach the whole text, and it fades while more text
- * is below. Keys and the wheel move one line at a time: the browser's 40 px key step and
- * ~100 px wheel notch would skip lines in a one-line box.
- */
-function ServiceDetail({ service, detail }: { service: string; detail: string | null }) {
-  const ref = useRef<HTMLParagraphElement>(null);
-  const [more, setMore] = useState(false);
-  const measure = useCallback(() => {
-    const box = ref.current;
-    setMore(!!box && box.scrollTop + box.clientHeight < box.scrollHeight - 1);
-  }, []);
-  useLayoutEffect(measure, [detail, measure]);
-  useEffect(() => {
-    const box = ref.current;
-    if (!box || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(box);
-    return () => observer.disconnect();
-  }, [measure]);
-  const hasDetail = detail !== null;
-  useEffect(() => {
-    const box = ref.current;
-    if (!box || !hasDetail) return;
-    let pending = 0;
-    // Non-passive, so a wheel over the box scrolls it line by line instead of the page.
-    const wheel = (event: WheelEvent) => {
-      if (box.scrollHeight <= box.clientHeight) return;
-      const line = parseFloat(getComputedStyle(box).lineHeight);
-      pending += event.deltaMode === 0 ? event.deltaY : event.deltaY * line;
-      const lines = Math.trunc(pending / line);
-      const end = box.scrollHeight - box.clientHeight;
-      if ((pending < 0 && box.scrollTop <= 0) || (pending > 0 && box.scrollTop >= end - 1)) {
-        pending = 0;
-        return; // at the edge: let the page scroll
-      }
-      event.preventDefault();
-      if (lines === 0) return;
-      pending -= lines * line;
-      box.scrollTop = Math.min(end, Math.max(0, box.scrollTop + lines * line));
-    };
-    box.addEventListener("wheel", wheel, { passive: false });
-    return () => box.removeEventListener("wheel", wheel);
-  }, [hasDetail]);
-  const onKeyDown = (event: KeyboardEvent<HTMLParagraphElement>) => {
-    const box = event.currentTarget;
-    const line = parseFloat(getComputedStyle(box).lineHeight);
-    const lines = { ArrowDown: 1, ArrowUp: -1, PageDown: 1, PageUp: -1 }[event.key];
-    if (lines === undefined) return;
-    event.preventDefault();
-    const page = Math.max(1, Math.floor(box.clientHeight / line));
-    box.scrollTop += lines * line * (event.key.startsWith("Page") ? page : 1);
-  };
-  return detail === null ? (
-    <p className="muted service-detail" aria-hidden="true" />
-  ) : (
-    <p
-      ref={ref}
-      className="muted service-detail"
-      role="group"
-      aria-label={`${service} failure detail`}
-      tabIndex={0}
-      data-more={more || undefined}
-      onScroll={measure}
-      onKeyDown={onKeyDown}
-    >
-      {detail}
-    </p>
-  );
-}
-const healthTone = (health: DeviceList["devices"][number]["health"]) =>
-  health === "critical"
-    ? "fail"
-    : health === "warning" || health === "stale"
-      ? "warn"
-      : health === "healthy"
-        ? "ok"
-        : "neutral";
-
-/**
- * Nodes with a device page (matched by name) render as links to their host health page,
- * with a compact reading from that device's view (`NodeSummary`).
- */
-export function FleetSection({
-  resource,
-  devices = [],
-  views = {},
-  viewErrors = {},
-  speedTest,
-  now,
-  icon,
-  index,
-}: {
-  resource: Resource<Fleet>;
-  devices?: DeviceList["devices"] | undefined;
-  /** `/v1/devices/{id}` per device, newest of fetched and pushed. */
-  views?: Record<string, DeviceView | null | undefined> | undefined;
-  /** Why a device's view could not be read, while there is none to show. */
-  viewErrors?: Record<string, string> | undefined;
-  /** The latest speed test and the node that ran it. */
-  speedTest?: { node: string; test: NetworkSpeedTest | null } | undefined;
-  now: number;
-  icon: ReactNode;
-  index?: number;
-}) {
-  const summary = (id: string, standby: boolean) => {
-    const view = views[id];
-    if (view)
-      return (
-        <NodeSummary
-          view={view}
-          standby={standby}
-          speedTest={speedTest?.node === id ? speedTest.test : undefined}
-          now={now}
-        />
-      );
-    const error = viewErrors[id];
-    return error ? <NodeSummaryError error={error} /> : null;
-  };
-  const data = resource.data;
-  const online = data?.nodes.filter((node) => node.online).length ?? 0;
-  // A satellite being off is expected, so it neither fails its tile nor the header chip.
-  const required = data?.nodes.every((node) => node.online || node.satellite) ?? false;
-  return (
-    <Panel
-      title="Fleet"
-      subtitle="Nodes & service health"
-      icon={icon}
-      className="fleet"
-      index={index}
-      action={
-        data ? (
-          <StatusChip tone={required ? "ok" : "warn"}>
-            {online} / {data.nodes.length} online
-          </StatusChip>
-        ) : null
-      }
-    >
-      <ResourceState
-        resource={resource}
-        empty={data?.nodes.length === 0 ? "No fleet nodes configured." : undefined}
-      />
-      <div className="node-grid">
-        {data?.nodes.map((node) => {
-          const device = devices.find((item) => item.device_id === node.name);
-          const standby = node.satellite && !node.online;
-          const tone = node.online || standby ? undefined : "fail";
-          const body = (
-            <>
-              <div className="row">
-                <h3>
-                  {/* The name is the link; its stretched hit area keeps the whole tile
-                      clickable without nesting the focusable service details inside it. */}
-                  {device ? (
-                    <a href={device.href} className="tile-link">
-                      {node.name}
-                      <ArrowUpRight aria-hidden="true" size={14} className="tile-link-hint" />
-                    </a>
-                  ) : (
-                    node.name
-                  )}
-                </h3>
-                <span className="row chips">
-                  {device && !standby && (
-                    <StatusChip tone={healthTone(device.health)}>
-                      Host health{device.health === "unknown" ? "" : ` · ${device.health}`}
-                    </StatusChip>
-                  )}
-                  <StatusChip tone={node.online ? "ok" : standby ? "neutral" : "fail"} dot>
-                    {node.online ? "Online" : standby ? "Off · satellite" : "Offline"}
-                  </StatusChip>
-                </span>
-              </div>
-              <p className="muted node-meta">
-                {node.tailscale_ip ?? "—"} · {node.os ?? "—"} · seen{" "}
-                {node.online && node.last_seen_ms == null ? "now" : seen(node.last_seen_ms)}
-              </p>
-              <Separator className="node-separator" />
-              {device && summary(device.device_id, standby)}
-              {node.services.length === 0 ? (
-                device && (views[device.device_id] || viewErrors[device.device_id]) ? null : (
-                  <p className="muted">
-                    {node.satellite ? "Tailscale reachability only." : "No services reported."}
-                  </p>
-                )
-              ) : (
-                <ul className="services">
-                  {node.services.map((service) => (
-                    <li key={service.name}>
-                      <div className="row">
-                        <span title={service.git_sha ?? undefined}>
-                          {service.name}
-                          {service.version ? ` v${service.version}` : ""}
-                        </span>
-                        {standby ? (
-                          <span className="muted service-state">Off</span>
-                        ) : (
-                          <StatusText tone={service.ok ? "ok" : "fail"} className="service-state">
-                            {service.ok ? "OK" : "Failing"} · {ms(service.latency_ms)}
-                          </StatusText>
-                        )}
-                      </div>
-                      <ServiceDetail
-                        service={service.name}
-                        detail={service.ok || standby ? null : (service.detail ?? "—")}
-                      />
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </>
-          );
-          return (
-            <Tile key={node.name} tone={tone}>
-              {body}
-            </Tile>
-          );
-        })}
-        {/* Devices without a matching fleet node still need a way into their host page. */}
-        {data &&
-          devices
-            .filter((device) => !data.nodes.some((node) => node.name === device.device_id))
-            .map((device) => (
-              <Tile key={device.device_id}>
-                <div className="row">
-                  <h3>
-                    <a href={device.href} className="tile-link">
-                      {device.device_id}
-                      <ArrowUpRight aria-hidden="true" size={14} className="tile-link-hint" />
-                    </a>
-                  </h3>
-                  <StatusChip tone={healthTone(device.health)}>
-                    Host health{device.health === "unknown" ? "" : ` · ${device.health}`}
-                  </StatusChip>
-                </div>
-                <p className="muted node-meta">Device collector only · not a fleet node</p>
-                {summary(device.device_id, false)}
-              </Tile>
-            ))}
-      </div>
-    </Panel>
-  );
-}
 export function GpuSection({
   resource,
   live,
   range,
   setRange,
+  assessment,
+  now,
   icon,
   index,
 }: {
@@ -350,15 +84,24 @@ export function GpuSection({
   live: GpuSample | null | undefined;
   range: GpuRange;
   setRange: (range: GpuRange) => void;
+  assessment: Assessment | null;
+  now: number;
   icon: ReactNode;
   index?: number;
 }) {
   const data = resource.data;
   const current = live === undefined ? data?.current : live;
+  const level = gpuLevel(current?.utilization_percent);
   return (
     <Panel
-      title="GPU"
-      subtitle="Live telemetry · utilization history"
+      title={
+        <>
+          GPU
+          {assessment && <StatusBadge assessment={assessment} now={now} brief />}
+        </>
+      }
+      aria-label="GPU"
+      subtitle="Utilization history · temperature, VRAM and power now"
       icon={icon}
       className="gpu"
       index={index}
@@ -374,9 +117,14 @@ export function GpuSection({
       <ResourceState resource={resource} />
       {!resource.loading && (
         <>
-          <StatGrid columns={2}>
+          <StatGrid columns={4}>
             <Stat
-              label="Memory"
+              label="Temperature"
+              value={current?.temperature_c ?? null}
+              format={(n) => number(n, "°C")}
+            />
+            <Stat
+              label="VRAM"
               value={current ? current.memory_used_mib / 1024 : null}
               format={(n) => number(n, "GiB")}
               note={
@@ -389,13 +137,9 @@ export function GpuSection({
               label="Utilization"
               value={current?.utilization_percent ?? null}
               format={(n) => number(n, "%")}
+              note={level}
               tone="accent"
               className="fk-hero"
-            />
-            <Stat
-              label="Temperature"
-              value={current?.temperature_c ?? null}
-              format={(n) => number(n, "°C")}
             />
             <Stat label="Power" value={current?.power_w ?? null} format={(n) => number(n, "W")} />
           </StatGrid>
@@ -414,68 +158,6 @@ export function GpuSection({
         </>
       )}
     </Panel>
-  );
-}
-export function UsageSection({
-  resource,
-  pricing,
-  range,
-  icon,
-  index,
-}: {
-  resource: Resource<Usage>;
-  pricing: Resource<Pricing>;
-  range: UsageRange;
-  icon: ReactNode;
-  index?: number;
-}) {
-  const data = resource.data;
-  // Pending pricing is a pricing state; while this section itself errors, the alert speaks alone.
-  const pending = resource.error
-    ? []
-    : (pricing.data?.families.filter((family) => family.pending) ?? []);
-  const warnings = [...(data?.warnings ?? []), ...(pricing.data?.warnings ?? [])];
-  return (
-    <a
-      href="/llm"
-      className="panel-link usage"
-      aria-label="Local LLM usage, pricing and model details"
-    >
-      <Panel
-        title="Local LLM"
-        subtitle={`Usage & spend avoided · ${range}`}
-        icon={icon}
-        index={index}
-        tone={pending.length ? "warn" : undefined}
-        action={
-          <StatusChip tone={pending.length ? "warn" : "neutral"} dot={pending.length > 0}>
-            {pending.length ? "Pricing update pending" : "Details"}
-            <ArrowUpRight aria-hidden="true" size={14} />
-          </StatusChip>
-        }
-      >
-        <ResourceState resource={resource} />
-        {data && (
-          <StatGrid columns={3}>
-            <Stat label="Requests" value={data.totals.requests} format={count} size="lg" />
-            <Stat label="Tokens in" value={data.totals.prompt_tokens} format={count} size="lg" />
-            <Stat label="Tokens out" value={data.totals.output_tokens} format={count} size="lg" />
-            {data.spend_avoided.map((family) => (
-              <Stat
-                key={family.family}
-                label={`${family.family} avoided`}
-                value={family.usd}
-                format={usd}
-                suffix={
-                  family.estimated_usd > 0 ? `+ ${usd(family.estimated_usd)} est.` : undefined
-                }
-              />
-            ))}
-          </StatGrid>
-        )}
-        <Warnings warnings={warnings} reserve />
-      </Panel>
-    </a>
   );
 }
 export function TickerSection({

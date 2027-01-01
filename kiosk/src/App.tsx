@@ -1,36 +1,24 @@
-import {
-  lazy,
-  Suspense,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
-import {
-  Activity,
-  Cpu,
-  Moon,
-  Mountain,
-  Server,
-  Sun,
-  Info,
-  Waypoints,
-  Workflow,
-} from "lucide-react";
-import { useApi, useDeviceViews } from "./api/client";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Cpu, Moon, Sun, Info, Workflow } from "lucide-react";
+import { useApi, useDayHistories, useDeviceViews } from "./api/client";
 import { useStream } from "./api/stream";
 import { useBuildUpdate } from "./api/build-update";
 import type { UsageRange, GpuRange, DeviceRange, DeviceView } from "./api/types";
-import { FleetSection, GpuSection, UsageSection, TickerSection } from "./components/sections";
+import { GpuSection } from "./components/sections";
+import {
+  EventsSection,
+  MachinesSection,
+  RequestsSection,
+  SystemsSection,
+  type Machine,
+} from "./components/overview";
 import { Button } from "./components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
 import { LiveIndicator } from "./components/ui/live-indicator";
 import { PageHeader } from "./components/ui/page-header";
 import { Verdict } from "./components/ui/verdict";
 import { VersionFooter } from "./components/version-footer";
-import { UpsBadge, UpsSection, upsState } from "./components/ups";
-import { NetworkSection } from "./components/network";
+import { UpsBadge, upsState } from "./components/ups";
 import UpsPage from "./components/ups-page";
 import DevicesPage from "./components/devices-page";
 import LlmPage from "./components/llm-page";
@@ -40,12 +28,25 @@ import { CiSection } from "./components/ci";
 import { parseAmbient } from "./ambient/mode";
 import { startAmbientPerf } from "./ambient/perf";
 import { AmbientScene } from "./ambient/scene";
+import { ciStatus, passRate, runsToday } from "./lib/ci";
+import { machineStatus } from "./lib/devices";
 import { pulse } from "./lib/motion";
 import { freshStatus, networkBadge } from "./lib/network";
-import { verdict } from "./lib/verdict";
+import { seen } from "./lib/format";
+import type { Assessment } from "./lib/status";
+import {
+  gpuStatus,
+  insight,
+  llmStatus,
+  networkStatus,
+  rollup,
+  syncStatus,
+  upsStatus,
+  type RollupItem,
+} from "./lib/verdict";
 
-// React Flow loads with the topology route only, so the overview bundle stays without it.
-const TopologyPage = lazy(() => import("./topology/topology-map"));
+// The topology map is gone; an old bookmark lands on the overview.
+if (window.location.pathname === "/topology") history.replaceState(history.state, "", "/");
 
 // Read once at load: `?ambient=none|static` is a diagnostic override, `?perf=1` samples frames.
 const ambient = parseAmbient(window.location.search);
@@ -84,6 +85,13 @@ function followLink(event: globalThis.MouseEvent) {
 }
 
 /** Breadcrumb segments for the top bar; every crumb except the last links to a higher level. */
+/** Tiles read in this order: the GPU server, then the satellites; others follow by name. */
+const MACHINE_ORDER = ["factory-gpu", "factory-mac", "factory-kvm", "factory-console"];
+const machineOrder = (id: string) => {
+  const at = MACHINE_ORDER.indexOf(id);
+  return at === -1 ? MACHINE_ORDER.length : at;
+};
+
 export function crumbs(path: string): { label: string; href: string }[] {
   const parts = path.split("/").filter(Boolean);
   if (parts.length === 0) return [{ label: "dashboard", href: "/" }];
@@ -190,8 +198,19 @@ export default function App() {
   const upsCurrent = live.upsAt > (ups.data?.generated_at_ms ?? 0) ? live.ups : ups.data?.current;
   const upsWarnings = ups.data?.warnings ?? (ups.error ? [ups.error] : []);
   const network = useApi("/v1/network", "", live.networkRevision + live.snapshotRevision);
-  // Only the dashboard card shows the 24 h trend; /network loads its own range.
-  const networkTrend = useApi("/v1/network/history", "?range=24h", live.snapshotRevision, {
+  // The overview's Requests card always reads the last 24 h and the week, whatever range /llm
+  // last chose; the 24 h read reuses `usage` while that is its range.
+  const usageOtherDay = useApi(
+    "/v1/llm/usage",
+    "?range=24h",
+    live.pricingRevision + live.snapshotRevision,
+    { enabled: path === "/" && usageRange !== "24h" },
+  );
+  const usageDay = usageRange === "24h" ? usage : usageOtherDay;
+  const usageWeek = useApi("/v1/llm/usage", "?range=7d", live.snapshotRevision, {
+    enabled: path === "/",
+  });
+  const alerts = useApi("/v1/alerts", "", live.snapshotRevision + live.fleetRevision, {
     enabled: path === "/",
   });
   const pricing = useApi("/v1/pricing", "", live.pricingRevision + live.snapshotRevision);
@@ -240,13 +259,18 @@ export default function App() {
   const tileFetched = useDeviceViews(tileIds, live.snapshotRevision);
   const tileViews: Record<string, DeviceView | null> = { "factory-gpu": deviceView };
   for (const id of tileIds) {
-    const fetched = tileFetched.views[id];
+    const fetched = tileFetched.data[id];
     const pushed = live.connected ? live.remoteDevices[id] : undefined;
     tileViews[id] =
       pushed && pushed.generated_at_ms > (fetched?.generated_at_ms ?? 0)
         ? pushed
         : (fetched ?? null);
   }
+  // The tiles' 24 h CPU sparklines, every machine including factory-gpu.
+  const dayHistories = useDayHistories(
+    path === "/" ? (devices.data?.devices ?? []).map((device) => device.device_id) : [],
+    live.snapshotRevision,
+  );
   useBuildUpdate(live.snapshotRevision, usage.loading || gpu.loading);
   // One pulse per refresh: every revision that triggers a refetch or a pushed frame, but
   // not the per-second GPU samples. The first render is the initial load, not an event.
@@ -265,19 +289,89 @@ export default function App() {
     }
     pulse();
   }, [refresh]);
-  const overview = (now: number) =>
-    verdict({
-      fleet,
-      gpu,
-      usage,
-      pricing,
-      devices,
-      network,
-      networkBadge: networkBadge(freshStatus(network.data, now)),
-      ups: upsState({ current: upsCurrent, now }),
-      upsCurrent,
-      stream: live.status,
+  const machines = (now: number): Machine[] => {
+    const nodes = fleet.data?.nodes ?? [];
+    const listed = devices.data?.devices ?? [];
+    const ids = [
+      ...new Set([...nodes.map((node) => node.name), ...listed.map((d) => d.device_id)]),
+    ].sort((a, b) => machineOrder(a) - machineOrder(b));
+    return ids.map((id) => {
+      const node = nodes.find((item) => item.name === id);
+      const device = listed.find((item) => item.device_id === id);
+      const view = tileViews[id] ?? null;
+      const error = id === "factory-gpu" ? (deviceError ?? undefined) : tileFetched.errors[id];
+      return {
+        id,
+        href: device?.href ?? null,
+        assessment: machineStatus({ node, health: device?.health, view, error, now }),
+        view,
+        history: dayHistories.data[id] ?? null,
+        seenMs:
+          view?.ingest?.last_received_at_ms ??
+          view?.device.observed_at_ms ??
+          node?.last_seen_ms ??
+          null,
+      };
     });
+  };
+  const overview = (now: number) => {
+    const fleetMachines = machines(now);
+    const gpuAssessment = gpuStatus(gpu, live.gpu, alerts.data, now);
+    const ciAssessment = ci.data ? ciStatus(ci.data, now) : ci.error ? ciStatus(null, now) : null;
+    const upsLabel = upsState({ current: upsCurrent, now });
+    const upsAssessment = upsStatus(upsLabel, upsCurrent);
+    const badge = networkBadge(freshStatus(network.data, now));
+    const networkAssessment = networkStatus(network, badge);
+    const sync = syncStatus(
+      alerts,
+      usageDay.data,
+      fleetMachines.flatMap((machine) =>
+        machine.view?.ingest
+          ? [{ id: machine.id, view: machine.view, off: machine.assessment.status === "off" }]
+          : [],
+      ),
+      now,
+    );
+    const llmAssessment = llmStatus(usageDay, pricing);
+    const shared: [string, string, Assessment | null][] = [
+      ["GPU", "/devices/factory-gpu", gpuAssessment],
+      ["CI", "/ci", ciAssessment],
+      ["UPS", "/ups", upsAssessment],
+      ["Network", "/network", networkAssessment],
+      ["Sync", "/", sync],
+      ["Local LLM", "/llm", llmAssessment],
+    ];
+    const items: RollupItem[] = [
+      ...fleetMachines.map((machine) => ({
+        name: machine.id,
+        href: machine.href ?? "/",
+        assessment: machine.assessment,
+        machine: true,
+      })),
+      ...shared.flatMap(([name, href, assessment]) =>
+        assessment ? [{ name, href, assessment, machine: false }] : [],
+      ),
+    ];
+    const rate = ci.data ? passRate(ci.data.runs, now).percent : null;
+    return {
+      fleetMachines,
+      gpuAssessment,
+      ciAssessment,
+      upsLabel,
+      upsAssessment,
+      badge,
+      networkAssessment,
+      sync,
+      llmAssessment,
+      banner: rollup(items),
+      insight: insight({
+        machines: fleetMachines.map((machine) => machine.assessment),
+        ciRunsToday: ci.data ? runsToday(ci.data.runs, now) : null,
+        ciPass: rate,
+        requests: usageDay.data ? usageDay.data.totals.requests : null,
+      }),
+    };
+  };
   return (
     <TooltipProvider>
       <AmbientScene mode={ambient.mode} dark={dark} />
@@ -287,10 +381,9 @@ export default function App() {
       <header className="topbar">
         <nav className="brand" aria-label="Breadcrumb">
           <a href="/" className="brand-home">
-            <span className="brand-mark">
-              <Mountain aria-hidden="true" size={18} />
-            </span>
-            <h1>factory</h1>
+            <img src="/lockup.svg" alt="" className="brand-lockup brand-lockup-light" />
+            <img src="/lockup-dark.svg" alt="" className="brand-lockup brand-lockup-dark" />
+            <h1 className="sr-only">factory</h1>
           </a>
           <ol className="crumbs">
             {crumbs(path).map((crumb, i, all) => (
@@ -308,13 +401,9 @@ export default function App() {
           </ol>
         </nav>
         <div className="header-actions">
-          <a href="/ci" className="topology-link">
+          <a href="/ci" className="topbar-link">
             <Workflow aria-hidden="true" size={18} />
             <span>CI</span>
-          </a>
-          <a href="/topology" className="topology-link">
-            <Waypoints aria-hidden="true" size={18} />
-            <span>Topology</span>
           </a>
           <LiveIndicator status={live.status} />
           <Clock>
@@ -402,7 +491,14 @@ export default function App() {
           )}
         </Clock>
       ) : path === "/llm" ? (
-        <LlmPage usage={usage} pricing={pricing} range={usageRange} setRange={setUsageRange} />
+        <LlmPage
+          usage={usage}
+          pricing={pricing}
+          range={usageRange}
+          setRange={setUsageRange}
+          requests={live.requests}
+          connected={live.connected}
+        />
       ) : path === "/network" ? (
         <Clock>
           {(now) => <NetworkPage status={network} now={now} revision={live.snapshotRevision} />}
@@ -422,74 +518,82 @@ export default function App() {
         </Clock>
       ) : path === "/ci" ? (
         <Clock>{(now) => <CiPage now={now} revision={live.snapshotRevision} />}</Clock>
-      ) : path === "/topology" ? (
-        <Suspense fallback={<p className="loading">Loading topology…</p>}>
-          <TopologyPage dark={dark} />
-        </Suspense>
       ) : (
         <main id="main" className="dashboard">
           <PageHeader
             eyebrow="Operations overview"
-            title="Your local compute. In focus."
+            title="Factory at a glance"
             aside="Auto-refreshes every 60s"
           />
           <Clock>
             {(now) => {
-              const { issues, okCount } = overview(now);
-              return <Verdict issues={issues} okCount={okCount} />;
+              const view = overview(now);
+              const updated = Math.max(
+                fleet.data?.generated_at_ms ?? 0,
+                devices.data?.generated_at_ms ?? 0,
+              );
+              return (
+                <>
+                  <Verdict
+                    status={view.banner.status}
+                    headline={view.banner.headline}
+                    insight={view.insight}
+                    problems={view.banner.problems}
+                    updated={updated ? `Updated ${seen(updated, now)}` : undefined}
+                    now={now}
+                  />
+                  <div className="dashboard-grid">
+                    <MachinesSection
+                      machines={view.fleetMachines}
+                      loading={fleet.loading || devices.loading}
+                      error={fleet.error ?? devices.error}
+                      now={now}
+                      index={0}
+                    />
+                    <GpuSection
+                      resource={gpu}
+                      live={live.gpu}
+                      range={gpuRange}
+                      setRange={setGpuRange}
+                      assessment={view.gpuAssessment}
+                      now={now}
+                      icon={<Cpu />}
+                      index={1}
+                    />
+                    <CiSection resource={ci} assessment={view.ciAssessment} now={now} index={2} />
+                    <RequestsSection
+                      day={usageDay}
+                      week={usageWeek}
+                      pricing={pricing}
+                      assessment={view.llmAssessment}
+                      now={now}
+                      index={3}
+                    />
+                    <SystemsSection
+                      ups={{
+                        label: view.upsLabel,
+                        current: upsCurrent,
+                        assessment: view.upsAssessment,
+                      }}
+                      network={{
+                        status: network.data,
+                        label: view.badge.label,
+                        assessment: view.networkAssessment,
+                      }}
+                      sync={{
+                        meter: view.sync.meter,
+                        agents: view.sync.agents,
+                        assessment: view.sync,
+                      }}
+                      now={now}
+                      index={4}
+                    />
+                    <EventsSection alerts={alerts} now={now} index={5} />
+                  </div>
+                </>
+              );
             }}
           </Clock>
-          <div className="dashboard-grid">
-            <Clock>
-              {(now) => (
-                <FleetSection
-                  resource={fleet}
-                  devices={devices.data?.devices}
-                  views={tileViews}
-                  viewErrors={{
-                    ...tileFetched.errors,
-                    ...(deviceError ? { "factory-gpu": deviceError } : {}),
-                  }}
-                  speedTest={
-                    network.data
-                      ? {
-                          node: network.data.device_id,
-                          test: network.data.latest_speed_test ?? null,
-                        }
-                      : undefined
-                  }
-                  now={now}
-                  icon={<Server />}
-                  index={0}
-                />
-              )}
-            </Clock>
-            <GpuSection
-              resource={gpu}
-              live={live.gpu}
-              range={gpuRange}
-              setRange={setGpuRange}
-              icon={<Cpu />}
-              index={1}
-            />
-            <Clock>
-              {(now) => (
-                <>
-                  <UpsSection current={upsCurrent} now={now} warnings={upsWarnings} index={2} />
-                  <NetworkSection status={network} trend={networkTrend} now={now} index={3} />
-                </>
-              )}
-            </Clock>
-            <UsageSection
-              resource={usage}
-              pricing={pricing}
-              range={usageRange}
-              icon={<Activity />}
-              index={4}
-            />
-            <Clock>{(now) => <CiSection resource={ci} now={now} index={5} />}</Clock>
-            <TickerSection requests={live.requests} connected={live.connected} index={6} />
-          </div>
         </main>
       )}
       <VersionFooter

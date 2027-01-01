@@ -579,7 +579,7 @@ describe("remote devices", () => {
       }),
     );
     render(<App />);
-    const fleet = await screen.findByRole("region", { name: "Fleet" });
+    const fleet = await screen.findByRole("region", { name: "Machines" });
     expect(await within(fleet).findAllByRole("link")).toHaveLength(2);
     fireEvent.click(within(fleet).getByRole("link", { name: /factory-console/ }));
     expect(window.location.pathname).toBe("/devices/factory-console");
@@ -781,8 +781,8 @@ describe("devices page", () => {
       }),
     );
     render(<App />);
-    // Only nodes with a device page are links; the satellites stay plain tiles.
-    const fleet = await screen.findByRole("region", { name: "Fleet" });
+    // Only machines with a device page are links; the others stay plain tiles.
+    const fleet = await screen.findByRole("region", { name: "Machines" });
     expect(await within(fleet).findAllByRole("link")).toHaveLength(1);
     fireEvent.click(within(fleet).getByRole("link", { name: /factory-gpu/ }));
     expect(window.location.pathname).toBe("/devices/factory-gpu");
@@ -796,9 +796,7 @@ describe("devices page", () => {
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
     await waitFor(() => expect(window.location.pathname).toBe("/"));
-    expect(
-      screen.getByRole("heading", { name: "Your local compute. In focus." }),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Factory at a glance" })).toBeInTheDocument();
   });
 });
 

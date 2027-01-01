@@ -517,11 +517,8 @@ try {
       });
       page.on("pageerror", (error) => errors.push(error.message));
       await page.goto("http://127.0.0.1:4180");
-      await expect(page.locator(".stat-value", { hasText: "$3.41" })).toBeVisible();
+      await expect(page.locator(".stat-value", { hasText: "$71.61" })).toBeVisible();
       await expect(page.getByText("Live", { exact: true })).toBeVisible();
-      await expect(page.getByRole("log")).toContainText("factory-console", { timeout: 10_000 });
-      if (width === 1728 && theme === "dark")
-        await expect(page.locator(".ticker li")).toHaveCount(6, { timeout: 35_000 });
       await expect(gpuChart(page)).toBeVisible();
       const name = `${width}-${theme}`;
       if (width === 1728) await checkState(page, name, `screenshots/${name}.png`);
@@ -602,10 +599,9 @@ try {
         await route.continue();
       });
       await states.goto("http://127.0.0.1:4180");
-      await expect(
-        states.getByRole("region", { name: "Fleet" }).getByLabel("Loading section"),
-      ).toBeVisible();
-      await expect(states.locator(".stat-value", { hasText: "$3.41" })).toBeVisible();
+      // /v1/fleet is held: the tiles come from /v1/devices while reachability loads.
+      await expect(states.getByRole("region", { name: "Machines" })).toBeVisible();
+      await expect(states.locator(".stat-value", { hasText: "$71.61" })).toBeVisible();
       await expect(states.getByLabel("Loading GPU chart")).toBeVisible();
       await checkState(
         states,
@@ -616,7 +612,7 @@ try {
       await expect(gpuChart(states)).toBeVisible();
       await checkState(states, `1728-${theme}-loading`, `screenshots/1728-${theme}-loading.png`);
       release();
-      await expect(states.getByText("Unable to load this section")).toBeVisible();
+      await expect(states.getByText("Couldn't refresh · HTTP 503")).toBeVisible();
       await expect(states.getByText("Live", { exact: true })).toBeVisible();
       await checkState(states, `1728-${theme}-error`, `screenshots/1728-${theme}-error.png`);
       await stopStreamMock();

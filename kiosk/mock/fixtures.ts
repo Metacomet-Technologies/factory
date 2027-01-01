@@ -1,4 +1,13 @@
-import type { Fleet, Gpu, Health, Pricing, Usage, UsageRange, GpuRange } from "../src/api/types.ts";
+import type {
+  Endpoints,
+  Fleet,
+  Gpu,
+  Health,
+  Pricing,
+  Usage,
+  UsageRange,
+  GpuRange,
+} from "../src/api/types.ts";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -255,7 +264,37 @@ export function fixtures(
     ],
     warnings: outage ? ["Pricing provider unavailable. Reference rates are unknown."] : [],
   };
-  return { health, fleet, usage, gpu, pricing };
+  // Alerts as Slack saw them: none open in the healthy fixtures, a node outage while the
+  // outage fixtures run, and two that cleared within the last day.
+  const alerts: Endpoints["/v1/alerts"] = {
+    active: outage
+      ? [
+          {
+            key: "node:factory-gpu",
+            severity: "critical",
+            summary: "factory-gpu offline for more than 5 min",
+            opened_at_ms: now - 7 * 60_000,
+          },
+        ]
+      : [],
+    recent: [
+      {
+        key: "node:factory-mac",
+        severity: "info",
+        summary: "factory-mac offline for more than 5 min",
+        opened_at_ms: now - 3 * 3_600_000 - 120_000,
+        cleared_at_ms: now - 3 * 3_600_000,
+      },
+      {
+        key: "devices:factory-console:telemetry",
+        severity: "warning",
+        summary: "factory-console: device telemetry stale: no fast sample for 2 min",
+        opened_at_ms: now - 6 * 3_600_000 - 230_000,
+        cleared_at_ms: now - 6 * 3_600_000,
+      },
+    ],
+  };
+  return { health, fleet, usage, gpu, pricing, alerts };
 }
 
 /** Busy, then idle in P8, with one hardware thermal slowdown spell mid-range. Healthy: no flags. */

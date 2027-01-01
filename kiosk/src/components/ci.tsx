@@ -1,79 +1,110 @@
-import { Workflow } from "lucide-react";
+import { ArrowUpRight, Workflow } from "lucide-react";
 import type { Resource } from "../api/client";
 import type { CiView } from "../api/types";
-import { ciBadge } from "../lib/ci";
-import { seen } from "../lib/format";
+import { passRate, runsPerDay, waitingJobs } from "../lib/ci";
+import { ms } from "../lib/format";
+import type { Assessment } from "../lib/status";
 import { ResourceState } from "./sections";
 import { Panel } from "./ui/panel";
-import { StatusChip } from "./ui/status-chip";
+import { Stat, StatGrid } from "./ui/stat";
+import { StatusBadge } from "./ui/status-chip";
+
+/** Passed and failed runs per day as stacked bars, with the counts in words for screen readers. */
+function RunsPerDay({ days }: { days: ReturnType<typeof runsPerDay> }) {
+  const top = Math.max(1, ...days.map((day) => day.passed + day.failed));
+  const weekday = (ms: number) => new Date(ms).toLocaleDateString("en-US", { weekday: "narrow" });
+  const passed = days.reduce((sum, day) => sum + day.passed, 0);
+  const failed = days.reduce((sum, day) => sum + day.failed, 0);
+  return (
+    <figure className="ci-bars">
+      <div
+        className="ci-bars-plot"
+        role="img"
+        aria-label={`CI runs per day over 7 days: ${passed} passed, ${failed} failed`}
+      >
+        {days.map((day) => (
+          <div
+            key={day.day}
+            className="ci-bar"
+            title={`${day.passed} passed · ${day.failed} failed`}
+          >
+            <span className="ci-bar-stack">
+              <i data-tone="fail" style={{ height: `${(100 * day.failed) / top}%` }} />
+              <i data-tone="ok" style={{ height: `${(100 * day.passed) / top}%` }} />
+            </span>
+            <span className="ci-bar-day" aria-hidden="true">
+              {weekday(day.day)}
+            </span>
+          </div>
+        ))}
+      </div>
+      <figcaption className="chart-caption">
+        <span>
+          <i data-tone="ok" /> Passed
+        </span>
+        <span>
+          <i data-tone="fail" /> Failed
+        </span>
+      </figcaption>
+    </figure>
+  );
+}
 
 /**
- * Overview card: queue verdict, runners, the latest run and how much GitHub lets the
- * collector read, laid out like a Fleet tile's host reading. Links to /ci.
+ * Overview card: CI's status, the 7-day pass rate, what is waiting for a runner and runs per
+ * day. Computed from the snapshot's latest 10 runs per repository. Links to /ci.
  */
 export function CiSection({
   resource,
+  assessment,
   now,
   index,
 }: {
   resource: Resource<CiView>;
+  assessment: Assessment | null;
   now: number;
   index?: number;
 }) {
   const view = resource.data;
-  const badge = ciBadge(view);
-  const runners = view?.runners.items ?? [];
-  const online = runners.filter((r) => r.status === "online").length;
-  const busy = runners.filter((r) => r.busy).length;
-  const latest = view?.runs.reduce<CiView["runs"][number] | null>(
-    (newest, run) => ((run.created_ms ?? 0) > (newest?.created_ms ?? 0) ? run : newest),
-    null,
-  );
-  const items = view?.queue.items ?? [];
-  const waiting = items.filter((job) => job.status !== "in_progress").length;
-  const readable = view?.repos.filter((repo) => repo.runs.availability === "available").length ?? 0;
-  const rows: [string, string][] = view
-    ? [
-        ["Runners", `${online} of ${runners.length} online · ${busy} busy`],
-        ["Queue", `${waiting} queued · ${items.length - waiting} running`],
-        [
-          "Last run",
-          latest
-            ? `${latest.repo} · ${latest.workflow ?? "?"} · ${latest.conclusion ?? latest.status ?? "?"} · ${seen(latest.created_ms, now)}`
-            : "—",
-        ],
-        ["Access", `${readable} of ${view.repos.length} repositories readable`],
-      ]
-    : [];
+  const rate = view ? passRate(view.runs, now) : null;
+  const waiting = view ? waitingJobs(view) : [];
+  const oldest = Math.max(0, ...waiting.map((job) => job.wait_ms));
+  const days = view ? runsPerDay(view.runs, now) : [];
   return (
     <a href="/ci" className="panel-link ci-card" aria-label="CI runners, queue and runs">
       <Panel
-        title="CI"
-        subtitle="GitHub Actions · runners, queue and runs"
+        title={
+          <>
+            CI
+            {assessment && <StatusBadge assessment={assessment} now={now} brief />}
+          </>
+        }
+        aria-label="CI"
+        subtitle="Runs per day · 7 days"
         icon={<Workflow />}
         index={index}
-        tone={badge.tone === "fail" ? "fail" : undefined}
-        action={
-          <StatusChip
-            tone={badge.tone}
-            dot={badge.tone !== "neutral"}
-            pulse={badge.tone === "fail"}
-          >
-            {badge.label}
-          </StatusChip>
-        }
+        tone={assessment?.status === "down" ? "fail" : undefined}
+        action={<ArrowUpRight aria-hidden="true" size={14} className="tile-link-hint" />}
       >
         <ResourceState resource={resource} />
-        {view ? (
-          <dl className="node-summary">
-            {rows.map(([label, value]) => (
-              <div key={label}>
-                <dt>{label}</dt>
-                <dd title={value}>{value}</dd>
-              </div>
-            ))}
-          </dl>
-        ) : null}
+        {view && rate && (
+          <>
+            <StatGrid columns={2}>
+              <Stat
+                label="Pass rate · 7 d"
+                value={rate.percent}
+                format={(n) => (n == null ? "—" : `${Math.round(n)}%`)}
+                note={`${rate.passed} passed · ${rate.failed} failed`}
+              />
+              <Stat
+                label="Queue"
+                value={waiting.length}
+                note={waiting.length ? `oldest waiting ${ms(oldest)}` : "nothing waiting"}
+              />
+            </StatGrid>
+            <RunsPerDay days={days} />
+          </>
+        )}
       </Panel>
     </a>
   );

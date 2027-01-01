@@ -1,22 +1,20 @@
 import type { Resource } from "../api/client";
-import type { StreamStatus } from "../api/stream";
-import type { DeviceList, Fleet, Gpu, GpuFlag, Pricing, Usage, UpsCurrent } from "../api/types";
-import type { VerdictIssue } from "../components/ui/verdict";
-import type { NetworkBadge } from "./network";
+import type {
+  DeviceView,
+  Endpoints,
+  Gpu,
+  GpuFlag,
+  GpuSample,
+  Pricing,
+  Usage,
+  UpsCurrent,
+} from "../api/types";
 import type { UpsLabel } from "../components/ups";
+import { linkState } from "./devices";
+import type { NetworkBadge } from "./network";
+import { band, LIMITS, rank, worst, type Assessment, type Status } from "./status";
 
-export type VerdictInput = {
-  fleet: Resource<Fleet>;
-  gpu: Resource<Gpu>;
-  usage: Resource<Usage>;
-  pricing: Resource<Pricing>;
-  devices: Resource<DeviceList>;
-  network: Resource<unknown>;
-  networkBadge: NetworkBadge;
-  ups: UpsLabel;
-  upsCurrent: UpsCurrent | null | undefined;
-  stream: StreamStatus;
-};
+type Alerts = Endpoints["/v1/alerts"];
 
 /** One line for a GPU advisory flag; flags never page. */
 export function gpuFlagText(flag: GpuFlag): string {
@@ -25,81 +23,236 @@ export function gpuFlagText(flag: GpuFlag): string {
     : `GPU ${flag.detail}`;
 }
 
-/**
- * Every signal the overview panels show, reduced to one list. A check is one of: a section
- * loading (fail when it errors), a fleet node, a service, a host's health, the UPS, the
- * network link, pricing freshness and the stream. Sections still loading count as neither, and
- * neither does an offline satellite node or its host.
- */
-export function verdict(input: VerdictInput): { issues: VerdictIssue[]; okCount: number } {
-  const issues: VerdictIssue[] = [];
-  let okCount = 0;
-  const check = (ok: boolean, tone: VerdictIssue["tone"], label: string) => {
-    if (ok) okCount += 1;
-    else issues.push({ tone, label });
-  };
-  const section = (name: string, resource: Resource<unknown>) => {
-    if (resource.loading) return false;
-    check(!resource.error, "fail", `${name} unavailable`);
-    return !resource.error;
-  };
+/** A sample this old is no current reading (alert `gpu:unavailable` uses the same age). */
+const GPU_SAMPLE_MAX_AGE_MS = 2 * 60_000;
+/** Agent backlog older than this means uploads are not keeping up. */
+const BACKLOG_MS = 5 * 60_000;
 
-  // Satellites (factory-console, factory-mac, factory-kvm, …) are optional: off is not an
-  // issue, and their problems only warn.
-  const nodes = input.fleet.data?.nodes ?? [];
-  const satellite = (name: string) => nodes.some((node) => node.name === name && node.satellite);
-  const off = (name: string) =>
-    nodes.some((node) => node.name === name && node.satellite && !node.online);
-  if (section("Fleet", input.fleet)) {
-    for (const node of nodes) {
-      if (off(node.name)) continue;
-      check(node.online, "fail", `${node.name} offline`);
-      if (!node.online) continue;
-      for (const service of node.services)
-        check(
-          service.ok,
-          node.satellite ? "warn" : "fail",
-          `${service.name} failing on ${node.name}`,
-        );
-    }
+const active = (alerts: Alerts | null | undefined, key: string) =>
+  alerts?.active.some((alert) => alert.key === key) ?? false;
+
+/** A section whose read failed and has nothing cached is Unknown; still loading, nothing yet. */
+const unread = (resource: Resource<unknown>): Assessment | null =>
+  resource.error && !resource.data ? { status: "unknown", reason: "unavailable" } : null;
+
+/**
+ * GPU: temperature (80 °C Degraded; Down only while alert `gpu:temperature` holds, which needs
+ * 85 °C for 2 min), VRAM (85% / 95%), hardware slowdown flags, and nvidia-smi or a sample older
+ * than 2 min as Unknown/stale. Utilization is a level, never a status.
+ */
+export function gpuStatus(
+  gpu: Resource<Gpu>,
+  live: GpuSample | null | undefined,
+  alerts: Alerts | null | undefined,
+  now: number,
+): Assessment | null {
+  if (gpu.loading && !gpu.data) return null;
+  const failed = unread(gpu);
+  if (failed) return failed;
+  const details = gpu.data?.details;
+  if (details?.status.nvidia_smi === "failed")
+    return { status: "unknown", reason: "nvidia-smi failing" };
+  const sample = live === undefined ? gpu.data?.current : live;
+  if (!sample) return { status: "unknown", reason: "no sample" };
+  if (now - sample.ts_ms > GPU_SAMPLE_MAX_AGE_MS) return { status: "stale", seenMs: sample.ts_ms };
+  const checks: Assessment[] = [];
+  const temperature = Math.round(sample.temperature_c);
+  if (active(alerts, "gpu:temperature"))
+    checks.push({ status: "down", reason: `${temperature} °C` });
+  else if (sample.temperature_c >= LIMITS.gpuTemp[0])
+    checks.push({ status: "degraded", reason: `${temperature} °C` });
+  const vram = sample.memory_total_mib
+    ? (100 * sample.memory_used_mib) / sample.memory_total_mib
+    : null;
+  const vramBand = band(vram, LIMITS.vram);
+  if (vramBand === "degraded" || vramBand === "down")
+    checks.push({ status: vramBand, reason: `VRAM ${Math.round(vram!)}%` });
+  for (const flag of details?.flags ?? [])
+    checks.push({ status: "degraded", reason: gpuFlagText(flag).replace(/^GPU /, "") });
+  return worst(checks);
+}
+
+/** UPS (existing `upsState`): on battery, a battery to replace, a failed self-test or charge
+ * at 30% or under is Degraded; low battery is Down; no recent sample is Unknown/stale. */
+export function upsStatus(label: UpsLabel, current: UpsCurrent | null | undefined): Assessment {
+  switch (label) {
+    case "Low battery":
+      return { status: "down", reason: "low battery" };
+    case "On battery":
+      return { status: "degraded", reason: "on battery" };
+    case "Replace battery":
+      return { status: "degraded", reason: "replace battery" };
+    case "No data":
+      return current ? { status: "stale", seenMs: current.ts_ms } : { status: "unknown" };
   }
-  if (section("Hosts", input.devices)) {
-    for (const device of input.devices.data?.devices ?? []) {
-      if (device.health === "unknown" || off(device.device_id)) continue;
-      check(
-        device.health === "healthy",
-        device.health === "critical" && !satellite(device.device_id) ? "fail" : "warn",
-        `${device.device_id} host ${device.health}`,
+  if (current?.test_result && /fail/i.test(current.test_result))
+    return { status: "degraded", reason: "self-test failed" };
+  if (current?.charge_percent != null && current.charge_percent <= 30)
+    return { status: "degraded", reason: `charge ${Math.round(current.charge_percent)}%` };
+  return { status: "healthy" };
+}
+
+/** Network: the server's link state, as the /network page shows it. */
+export function networkStatus(
+  network: Resource<Endpoints["/v1/network"]>,
+  badge: NetworkBadge,
+): Assessment | null {
+  if (network.loading && !network.data) return null;
+  const failed = unread(network);
+  if (failed) return failed;
+  const reason = badge.label.replace(/^(Degraded|Down)( · )?/, "") || null;
+  switch (badge.tone) {
+    case "ok":
+      return { status: "healthy" };
+    case "warn":
+      return { status: "degraded", reason };
+    case "fail":
+      return { status: "down", reason };
+    default:
+      // No target has a sample from the last 90 s (`freshStatus`).
+      const newest = Math.max(
+        0,
+        ...(network.data?.targets ?? []).map((target) => target.latest?.ts_ms ?? 0),
       );
+      return newest ? { status: "stale", seenMs: newest } : { status: "unknown" };
+  }
+}
+
+/**
+ * Sync: the meter → factory-api request sync (alert `meter:sync`, or the usage warning while
+ * request history rebuilds) and every live agent's upload queue. A satellite that is off is
+ * left out; its machine tile already says so.
+ */
+export function syncStatus(
+  alerts: Resource<Alerts>,
+  usage: Usage | null | undefined,
+  agents: { id: string; view: DeviceView; off: boolean }[],
+  now: number,
+): Assessment & { meter: string; agents: string } {
+  const checks: Assessment[] = [];
+  let meter = "Meter in sync";
+  if (alerts.error && !alerts.data) {
+    meter = "Meter sync unknown";
+    checks.push({ status: "unknown", reason: "alerts unavailable" });
+  } else if (active(alerts.data, "meter:sync")) {
+    meter = "Sync lagging";
+    checks.push({ status: "degraded", reason: "meter sync lagging" });
+  }
+  if (usage?.warnings.some((warning) => warning.startsWith("meter: rebuilding"))) {
+    meter = "Rebuilding request history";
+    checks.push({ status: "degraded", reason: "rebuilding request history" });
+  }
+  let backlog = 0;
+  let stale = 0;
+  for (const { id, view, off } of agents) {
+    if (off) continue;
+    const link = linkState(view, now);
+    if (link === "stale" || link === "offline") {
+      stale += 1;
+      checks.push({ status: "stale", reason: `${id} link stale` });
+      continue;
     }
+    const queue = view.ingest?.queue;
+    if (!queue) continue;
+    backlog += queue.backlog_samples;
+    if (queue.backlog_samples > 0 && (queue.oldest_backlog_age_ms ?? 0) > BACKLOG_MS)
+      checks.push({ status: "degraded", reason: `${id} upload backlog` });
   }
-  if (section("GPU", input.gpu)) {
-    // Sampler failure and advisory flags only add issues; a healthy GPU adds no new check.
-    const details = input.gpu.data?.details;
-    if (details?.status.nvidia_smi === "failed") check(false, "fail", "GPU nvidia-smi failing");
-    for (const flag of details?.flags ?? []) check(false, "warn", gpuFlagText(flag));
-  }
-  section("Local LLM", input.usage);
-  if (section("Pricing", input.pricing)) {
-    const pending = input.pricing.data?.families.filter((family) => family.pending).length ?? 0;
-    check(
-      pending === 0,
-      "warn",
-      `${pending} pricing ${pending === 1 ? "family" : "families"} pending`,
+  const live = agents.filter((agent) => !agent.off).length;
+  return {
+    ...worst(checks),
+    meter,
+    agents: !live
+      ? "no agents online"
+      : stale
+        ? `${stale} of ${live} agent links stale`
+        : `agents synced · ${backlog} backlog`,
+  };
+}
+
+/** Local LLM: its usage read, and a reference price waiting for confirmation. */
+export function llmStatus(usage: Resource<Usage>, pricing: Resource<Pricing>): Assessment | null {
+  if (usage.loading && !usage.data) return null;
+  const failed = unread(usage);
+  if (failed) return failed;
+  const pending = pricing.data?.families.filter((family) => family.pending).length ?? 0;
+  return pending ? { status: "degraded", reason: "pricing update pending" } : { status: "healthy" };
+}
+
+/** One banner entry: a machine or a shared system, where it is explained, and its status. */
+export type RollupItem = {
+  name: string;
+  href: string;
+  assessment: Assessment;
+  machine: boolean;
+};
+
+/**
+ * The banner (spec section b, "Rollup"): the worst status of every machine and shared
+ * system, Down > Degraded > Unknown/stale > Healthy. An off satellite never counts. The
+ * problems are every item that is not Healthy, worst first.
+ */
+export function rollup(items: RollupItem[]): {
+  status: Status;
+  headline: string;
+  problems: RollupItem[];
+} {
+  const counted = items.filter((item) => item.assessment.status !== "off");
+  const status = worst(counted.map((item) => item.assessment)).status;
+  const problems = counted
+    .filter((item) => rank(item.assessment.status) > rank("healthy"))
+    .sort((a, b) => rank(b.assessment.status) - rank(a.assessment.status));
+  const down = problems.filter((item) => item.assessment.status === "down");
+  const attention = problems.filter((item) => rank(item.assessment.status) >= rank("degraded"));
+  const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+  const headline =
+    status === "healthy"
+      ? "All systems healthy"
+      : status === "down"
+        ? down.length === 1
+          ? `${down[0]!.name} is down`
+          : `${down.length} things are down`
+        : status === "degraded"
+          ? `${plural(attention.length, "thing needs", "things need")} attention`
+          : problems.every((item) => item.machine)
+            ? `${plural(problems.length, "machine has", "machines have")} stale data`
+            : `${plural(problems.length, "thing has", "things have")} stale data`;
+  return { status, headline, problems };
+}
+
+/**
+ * The sentence under the headline: "All 4 machines healthy · 38 CI runs today · CI 65% pass
+ * (7d) · No LLM requests in 24 h". A part whose data has not loaded is left out.
+ */
+export function insight({
+  machines,
+  ciRunsToday,
+  ciPass,
+  requests,
+}: {
+  machines: Assessment[];
+  ciRunsToday: number | null;
+  ciPass: number | null;
+  requests: number | null;
+}): string {
+  const parts: string[] = [];
+  const counted = machines.filter((machine) => machine.status !== "off");
+  const off = machines.length - counted.length;
+  if (machines.length) {
+    const healthy = counted.filter((machine) => machine.status === "healthy").length;
+    parts.push(
+      healthy === counted.length
+        ? `${counted.length === 1 ? "1 machine" : `All ${counted.length} machines`} healthy${off ? ` (${off} off)` : ""}`
+        : `${healthy} of ${counted.length} machines healthy${off ? ` (${off} off)` : ""}`,
     );
   }
-  if (section("Network", input.network) && input.networkBadge.tone !== "neutral")
-    check(
-      input.networkBadge.tone === "ok",
-      input.networkBadge.tone === "fail" ? "fail" : "warn",
-      `Network ${input.networkBadge.label.charAt(0).toLowerCase()}${input.networkBadge.label.slice(1)}`,
+  if (ciRunsToday != null) parts.push(`${ciRunsToday} CI run${ciRunsToday === 1 ? "" : "s"} today`);
+  if (ciPass != null) parts.push(`CI ${ciPass}% pass (7d)`);
+  if (requests != null)
+    parts.push(
+      requests === 0
+        ? "No LLM requests in 24 h"
+        : `${requests} LLM request${requests === 1 ? "" : "s"} in 24 h`,
     );
-  if (input.ups !== "No data" || input.upsCurrent)
-    check(
-      input.ups === "Online",
-      input.ups === "On battery" || input.ups === "Low battery" ? "fail" : "warn",
-      `UPS ${input.ups.toLowerCase()}`,
-    );
-  if (input.stream !== "connecting") check(input.stream === "live", "warn", "Stream reconnecting");
-  return { issues, okCount };
+  return parts.join(" · ");
 }
