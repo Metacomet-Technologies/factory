@@ -2,7 +2,7 @@ import { lazy, Suspense } from "react";
 import { Activity, Gauge } from "lucide-react";
 import type { Resource } from "../api/client";
 import type { Gpu, GpuRange } from "../api/types";
-import { number, seen } from "../lib/format";
+import { number, seen, withMonth } from "../lib/format";
 import { gpuFlagText } from "../lib/verdict";
 import { KeyValue } from "./ui/key-value";
 import { Panel } from "./ui/panel";
@@ -174,7 +174,7 @@ export function GpuDetailsPanels({
       <Panel
         title="GPU history"
         subtitle={
-          range === "7d"
+          range === "7d" || range === "30d"
             ? "Hourly summaries stored by meter"
             : details?.history_since_ms == null
               ? "Readings stored by meter for 7 days"
@@ -186,7 +186,7 @@ export function GpuDetailsPanels({
         action={
           <RangeToggle
             value={range}
-            options={ranges}
+            options={withMonth(ranges, details?.samples_since_ms, now, range)}
             onChange={setRange}
             label="GPU detail range"
           />

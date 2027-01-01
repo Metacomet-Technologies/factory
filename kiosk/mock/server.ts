@@ -113,17 +113,19 @@ createServer((request, response) => {
   const range = url.searchParams.get("range");
   if (
     (url.pathname === "/v1/llm/usage" && range !== null && !["24h", "7d", "30d"].includes(range)) ||
-    (url.pathname === "/v1/gpu" && range !== null && !["1h", "24h", "7d"].includes(range)) ||
+    (url.pathname === "/v1/gpu" && range !== null && !["1h", "24h", "7d", "30d"].includes(range)) ||
     (url.pathname.startsWith("/v1/ups/") &&
       range !== null &&
       !["1h", "24h", "7d", "30d", "365d"].includes(range)) ||
     (/^\/v1\/devices\/factory-(gpu|kvm)\/history$/.test(url.pathname) &&
       range !== null &&
-      !["1h", "24h", "7d"].includes(range)) ||
+      !["1h", "24h", "7d", "30d"].includes(range)) ||
     (url.pathname === "/v1/network/history" &&
       range !== null &&
       !["1h", "24h", "7d", "30d"].includes(range)) ||
-    (url.pathname === "/v1/ci/history" && range !== null && !["1h", "24h", "7d"].includes(range)) ||
+    (url.pathname === "/v1/ci/history" &&
+      range !== null &&
+      !["1h", "24h", "7d", "30d"].includes(range)) ||
     (url.pathname === "/v1/network/speed-tests" &&
       range !== null &&
       !["24h", "7d", "30d"].includes(range))

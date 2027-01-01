@@ -49,3 +49,28 @@ export const bytes = (value: number | null | undefined) => {
 /** Job time as whole minutes (GitHub bills Actions in minutes). */
 export const minutes = (value: number | null | undefined) =>
   value == null ? "—" : `${new Intl.NumberFormat("en-US").format(Math.round(value / 60_000))} min`;
+
+/** The window a history range covers, for chart subtitles. */
+export const rangeWindow = (range: string) =>
+  range === "1h"
+    ? "last hour"
+    : range === "24h"
+      ? "last 24 h"
+      : range === "7d"
+        ? "last 7 days"
+        : range === "30d"
+          ? "last 30 days"
+          : range;
+/**
+ * A chart's range options, with 30d only once its stored history reaches back more than a
+ * week, or while 30d is selected elsewhere on the page, so the toggle always shows the range.
+ */
+export const withMonth = <R extends string>(
+  ranges: readonly R[],
+  sinceMs: number | null | undefined,
+  now: number,
+  current?: string,
+): readonly (R | "30d")[] =>
+  (sinceMs != null && now - sinceMs > 7 * 86_400_000) || current === "30d"
+    ? [...ranges, "30d"]
+    : ranges;

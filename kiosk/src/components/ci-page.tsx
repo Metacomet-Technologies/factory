@@ -42,7 +42,7 @@ import { Drilldown } from "./ui/drilldown";
 import { MetricGrid, MetricTile } from "./ui/metric-tile";
 import { Pager } from "./ui/pager";
 import { Select } from "./ui/select";
-import { bytes, minutes, ms, seen, usd } from "../lib/format";
+import { bytes, minutes, ms, rangeWindow, seen, usd, withMonth } from "../lib/format";
 import { ResourceState, Warnings } from "./sections";
 import { KeyValue } from "./ui/key-value";
 import { PageHeader } from "./ui/page-header";
@@ -1039,13 +1039,13 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
             </Panel>
             <TrendCard
               title="Queue depth"
-              subtitle={`Jobs waiting, as collected · ${range === "1h" ? "last hour" : range === "24h" ? "last 24 h" : "last 7 days"}${
+              subtitle={`Jobs waiting, as collected · ${rangeWindow(range)}${
                 left.length
                   ? ` · counts ${left.length} GitHub-hosted job${left.length === 1 ? "" : "s"} over 24 h the tiles leave out`
                   : ""
               }`}
               range={range}
-              ranges={RANGES}
+              ranges={withMonth(RANGES, history.data?.oldest_sample_ms, now, range)}
               setRange={setRange}
               rangeLabel="Queue depth range"
               loading={history.loading}

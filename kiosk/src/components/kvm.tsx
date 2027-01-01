@@ -1,7 +1,7 @@
 import { lazy, Suspense } from "react";
 import { Activity, MonitorCog } from "lucide-react";
 import type { DeviceHistory, DeviceRange, KvmFlag, KvmView } from "../api/types";
-import { number, seen } from "../lib/format";
+import { number, seen, withMonth } from "../lib/format";
 import { KeyValue } from "./ui/key-value";
 import { Panel } from "./ui/panel";
 import { RangeToggle } from "./ui/range-toggle";
@@ -148,7 +148,12 @@ export function KvmPanels({
         index={5}
         className="device-history"
         action={
-          <RangeToggle value={range} options={ranges} onChange={setRange} label="PiKVM range" />
+          <RangeToggle
+            value={range}
+            options={withMonth(ranges, history?.kvm_since_ms, now, range)}
+            onChange={setRange}
+            label="PiKVM range"
+          />
         }
       >
         {historyLoading || historyError ? (

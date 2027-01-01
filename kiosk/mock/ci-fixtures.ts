@@ -408,11 +408,14 @@ export function ciFixtures(
     },
     errors: [],
   };
-  const span = { "1h": 3_600_000, "24h": 86_400_000, "7d": 604_800_000 }[range];
+  const span = { "1h": 3_600_000, "24h": 86_400_000, "7d": 604_800_000, "30d": 2_592_000_000 }[
+    range
+  ];
   const points = 60;
   const history: CiHistory = {
     range,
     since_ms: now - span,
+    oldest_sample_ms: now - 30 * 86_400_000,
     samples: Array.from({ length: points }, (_, i) => ({
       ts_ms: now - span + ((i + 1) * span) / points,
       runners_online: 2,

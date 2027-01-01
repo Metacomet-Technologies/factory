@@ -36,7 +36,7 @@ import {
 } from "../lib/devices";
 import { band, LIMITS, rank, statusText, worst, type Assessment } from "../lib/status";
 import { gpuStatus } from "../lib/verdict";
-import { ms, number, seen } from "../lib/format";
+import { ms, number, rangeWindow, seen, withMonth } from "../lib/format";
 import { KeyValue } from "./ui/key-value";
 import { MeterBar } from "./ui/meter-bar";
 import { Drilldown } from "./ui/drilldown";
@@ -819,8 +819,7 @@ export default function DevicesPage({
     [history],
   );
 
-  const historyWindow =
-    range === "1h" ? "last hour" : range === "24h" ? "last 24 h" : "last 7 days";
+  const historyWindow = rangeWindow(range);
   const stale = rank(assessment.status) === rank("stale");
   const quiet = (status: Assessment): Assessment => (stale ? assessment : status);
 
@@ -890,7 +889,12 @@ export default function DevicesPage({
           kvm ? `kvmd readings · ${historyWindow}` : `Average per bucket · ${historyWindow}`
         }
         range={range}
-        ranges={ranges}
+        ranges={withMonth(
+          ranges,
+          kvm ? history?.kvm_since_ms : history?.hourly_since_ms,
+          now,
+          range,
+        )}
         setRange={setRange}
         rangeLabel="History range"
         loading={historyLoading}
@@ -948,7 +952,7 @@ export default function DevicesPage({
           title="Temperature"
           subtitle={`CPU temperature · ${historyWindow}`}
           range={range}
-          ranges={ranges}
+          ranges={withMonth(ranges, history?.kvm_since_ms, now, range)}
           setRange={setRange}
           rangeLabel="Temperature range"
           loading={historyLoading}
@@ -1113,9 +1117,14 @@ export default function DevicesPage({
                 </>
               }
               ariaLabel="GPU trend"
-              subtitle={`Utilization, temperature and VRAM · ${gpu.range === "1h" ? "last hour" : gpu.range === "24h" ? "last 24 h" : "last 7 days"}`}
+              subtitle={`Utilization, temperature and VRAM · ${rangeWindow(gpu.range)}`}
               range={gpu.range}
-              ranges={gpuRanges}
+              ranges={withMonth(
+                gpuRanges,
+                gpu.resource.data?.details?.samples_since_ms,
+                now,
+                gpu.range,
+              )}
               setRange={gpu.setRange}
               rangeLabel="GPU trend range"
               loading={gpu.resource.loading}
@@ -1201,7 +1210,7 @@ export default function DevicesPage({
             title="Disk and memory free"
             subtitle={`Data volume and memory free · ${historyWindow}`}
             range={range}
-            ranges={ranges}
+            ranges={withMonth(ranges, history?.macos_since_ms, now, range)}
             setRange={setRange}
             rangeLabel="Disk free range"
             loading={historyLoading}
@@ -1280,7 +1289,7 @@ export default function DevicesPage({
             title="Temperature and battery"
             subtitle={`CPU package, GPU and battery health · ${historyWindow}`}
             range={range}
-            ranges={ranges}
+            ranges={withMonth(ranges, history?.platform_since_ms, now, range)}
             setRange={setRange}
             rangeLabel="Temperature range"
             loading={historyLoading}

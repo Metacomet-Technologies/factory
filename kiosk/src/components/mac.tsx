@@ -1,7 +1,7 @@
 import { lazy, Suspense } from "react";
 import { Activity, Apple, Hammer } from "lucide-react";
 import type { DeviceHistory, DeviceRange, MacOs } from "../api/types";
-import { number, seen } from "../lib/format";
+import { number, seen, withMonth } from "../lib/format";
 import { KeyValue } from "./ui/key-value";
 import { MeterBar } from "./ui/meter-bar";
 import { Panel } from "./ui/panel";
@@ -262,7 +262,12 @@ export function MacPanels({
         index={6}
         className="device-history"
         action={
-          <RangeToggle value={range} options={ranges} onChange={setRange} label="Mac range" />
+          <RangeToggle
+            value={range}
+            options={withMonth(ranges, history?.macos_since_ms, now, range)}
+            onChange={setRange}
+            label="Mac range"
+          />
         }
       >
         {historyLoading || historyError ? (

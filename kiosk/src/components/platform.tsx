@@ -7,7 +7,7 @@ import type {
   Platform,
   PressureResource,
 } from "../api/types";
-import { number, seen } from "../lib/format";
+import { number, seen, withMonth } from "../lib/format";
 import { KeyValue } from "./ui/key-value";
 import { Panel } from "./ui/panel";
 import { RangeToggle } from "./ui/range-toggle";
@@ -279,7 +279,12 @@ export function PlatformPanels({
         index={6}
         className="device-history"
         action={
-          <RangeToggle value={range} options={ranges} onChange={setRange} label="Laptop range" />
+          <RangeToggle
+            value={range}
+            options={withMonth(ranges, history?.platform_since_ms, now, range)}
+            onChange={setRange}
+            label="Laptop range"
+          />
         }
       >
         {historyLoading || historyError ? (

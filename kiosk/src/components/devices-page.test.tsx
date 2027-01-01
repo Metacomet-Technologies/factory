@@ -950,3 +950,49 @@ describe("factory-kvm", () => {
     expect(kvm.queryByText("CPU temperature")).not.toBeInTheDocument();
   });
 });
+
+describe("30-day range", () => {
+  const DAY = 86_400_000;
+  const page = (hourlySince: number | null, range: "24h" | "30d" = "24h") => {
+    const now = 100 * DAY;
+    return (
+      <DevicesPage
+        deviceId="factory-gpu"
+        view={view()}
+        history={{
+          device_id: "factory-gpu",
+          range,
+          generated_at_ms: now,
+          points: [],
+          hourly_since_ms: hourlySince == null ? null : now - hourlySince,
+        }}
+        range={range}
+        setRange={() => {}}
+        error={null}
+        loading={false}
+        connected
+        live
+        now={now}
+      />
+    );
+  };
+  const options = () =>
+    within(screen.getByRole("group", { name: "History range" }))
+      .getAllByRole("button")
+      .map((button) => button.textContent);
+  it("offers 30d only once the stored hourly history reaches back more than 7 days", () => {
+    window.history.replaceState(null, "", "/devices/factory-gpu");
+    const { rerender } = render(page(7 * DAY - 60_000));
+    expect(options()).toEqual(["1h", "24h", "7d"]);
+    rerender(page(null));
+    expect(options()).toEqual(["1h", "24h", "7d"]);
+    rerender(page(7 * DAY + 60_000));
+    expect(options()).toEqual(["1h", "24h", "7d", "30d"]);
+  });
+  it("keeps 30d in the toggle while it is the selected range", () => {
+    window.history.replaceState(null, "", "/devices/factory-gpu");
+    render(page(DAY, "30d"));
+    expect(options()).toEqual(["1h", "24h", "7d", "30d"]);
+    expect(screen.getByText(/last 30 days/)).toBeInTheDocument();
+  });
+});

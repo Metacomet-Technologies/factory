@@ -1,7 +1,7 @@
 import type { components, paths } from "./generated.ts";
 
 export type UsageRange = "24h" | "7d" | "30d";
-export type GpuRange = "1h" | "24h" | "7d";
+export type GpuRange = "1h" | "24h" | "7d" | "30d";
 export type Health = components["schemas"]["Health"];
 export type Service = components["schemas"]["Service"];
 export type Fleet = components["schemas"]["Fleet"];
@@ -17,7 +17,7 @@ export type UpsEvent = components["schemas"]["UpsEvent"];
 export type UpsPoint = components["schemas"]["UpsPoint"];
 export type UpsSettings = components["schemas"]["UpsSettings"];
 export type UpsRange = "1h" | "24h" | "7d" | "30d" | "365d";
-export type DeviceRange = "1h" | "24h" | "7d";
+export type DeviceRange = "1h" | "24h" | "7d" | "30d";
 export type DeviceView = components["schemas"]["DeviceView"];
 export type DeviceList = components["schemas"]["DeviceList"];
 export type DeviceHistory = components["schemas"]["DeviceHistory"];
@@ -59,7 +59,7 @@ export type CiUsageWindow = components["schemas"]["CiUsageWindow"];
 export type CiMinutes = components["schemas"]["CiMinutes"];
 export type CiHistory = components["schemas"]["CiHistory"];
 export type CiJobWindow = components["schemas"]["CiJobWindow"];
-export type CiRange = "1h" | "24h" | "7d";
+export type CiRange = "1h" | "24h" | "7d" | "30d";
 
 // OpenAPI exposes an untyped SSE envelope. Payloads still come from its schemas;
 // event names and the nullable GPU payload are the documented transport contract.

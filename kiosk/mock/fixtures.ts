@@ -349,5 +349,6 @@ function gpuDetails(now: number, window: number): NonNullable<Gpu["details"]> {
     flags: [],
     history,
     history_since_ms: history[0]?.ts_ms ?? null,
+    samples_since_ms: now - 40 * 86_400_000,
   };
 }

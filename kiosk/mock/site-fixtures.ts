@@ -710,6 +710,7 @@ export function siteFixtures(
         })),
     monitoring: outage ? [] : monitoringHistory(now, deviceRange),
     monitoring_since_ms: outage ? null : now - 86_400_000,
+    hourly_since_ms: outage ? null : now - 40 * 86_400_000,
   };
   const macHistoryView: DeviceHistory = {
     device_id: "factory-mac",
@@ -720,6 +721,7 @@ export function siteFixtures(
     monitoring_since_ms: null,
     macos: outage ? [] : macHistory(now, deviceRange),
     macos_since_ms: outage ? null : now - 86_400_000,
+    hourly_since_ms: deviceHistory.hourly_since_ms ?? null,
   };
   // Read-only in the mock: the server answers control POSTs with 405, so no action can be confirmed.
   const control: ControlState = {
@@ -832,6 +834,7 @@ export function siteFixtures(
       points: deviceHistory.points,
       monitoring: [],
       monitoring_since_ms: null,
+      hourly_since_ms: deviceHistory.hourly_since_ms ?? null,
     } satisfies DeviceHistory,
     control,
   };

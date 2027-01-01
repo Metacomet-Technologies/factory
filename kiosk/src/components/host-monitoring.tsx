@@ -7,7 +7,7 @@ import type {
   PressureResource,
   RunnerStatus,
 } from "../api/types";
-import { ms, number, seen } from "../lib/format";
+import { ms, number, seen, withMonth } from "../lib/format";
 import { KeyValue } from "./ui/key-value";
 import { Panel } from "./ui/panel";
 import { RangeToggle } from "./ui/range-toggle";
@@ -188,7 +188,7 @@ export function HostMonitoringPanels({
         action={
           <RangeToggle
             value={range}
-            options={ranges}
+            options={withMonth(ranges, history?.monitoring_since_ms, now, range)}
             onChange={setRange}
             label="Pressure and services range"
           />
