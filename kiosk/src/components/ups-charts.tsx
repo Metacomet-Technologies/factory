@@ -26,8 +26,10 @@ const config = {
 const titles = {
   load: ["Load", "Watts · GPU dashed"],
   input: ["Input voltage", "100–139 V transfer band"],
-  charge: ["Charge", "Percent · runtime (min) on the right axis"],
+  charge: ["Charge", "Percent · runtime in minutes on the right axis"],
 } as const;
+/** Outage labels closer than this share of the time axis would overlap; their lines still draw. */
+const MARKER_LABEL_SPACING = 0.04;
 const date = (value: number) => new Date(value).toLocaleString();
 const tick = (value: number) =>
   new Date(value).toLocaleString(undefined, {
@@ -55,12 +57,23 @@ export default function UpsCharts({
       scatter: data.filter((point) => point.load != null && point.runtime != null),
     };
   }, [history, gpu]);
-  const markers = events.filter(
-    (event) =>
-      event.kind === "on_battery" &&
-      event.started_ms >= (history[0]?.ts_ms ?? Infinity) &&
-      event.started_ms <= now,
-  );
+  const start = history[0]?.ts_ms ?? Infinity;
+  const markers = useMemo(() => {
+    const outages = events
+      .filter(
+        (event) =>
+          event.kind === "on_battery" && event.started_ms >= start && event.started_ms <= now,
+      )
+      .sort((a, b) => a.started_ms - b.started_ms);
+    const out: { event: UpsEvent; labeled: boolean }[] = [];
+    let lastLabel = -Infinity;
+    for (const event of outages) {
+      const labeled = (event.started_ms - lastLabel) / (now - start) >= MARKER_LABEL_SPACING;
+      if (labeled) lastLabel = event.started_ms;
+      out.push({ event, labeled });
+    }
+    return out;
+  }, [events, start, now]);
   const animation = useChartMotion();
   return (
     <div className="ups-chart-grid">
@@ -104,13 +117,15 @@ export default function UpsCharts({
                 />
               )}
               {metric === "input" &&
-                markers.map((event) => (
+                markers.map(({ event, labeled }) => (
                   <ReferenceLine
                     key={event.id}
                     x={event.started_ms}
                     stroke="var(--warn)"
                     strokeDasharray="3 3"
-                    label={{ value: "OB", position: "top", fill: "var(--warn)", fontSize: 10 }}
+                    {...(labeled && {
+                      label: { value: "OB", position: "top", fill: "var(--warn)", fontSize: 10 },
+                    })}
                   />
                 ))}
               {metric === "charge" &&
@@ -148,18 +163,32 @@ export default function UpsCharts({
                 />
               )}
               {metric === "charge" && (
+                // Runtime estimates jump a minute or two between readings; a dashed, smoothed
+                // line over that jitter read as a band of text, so it is a thin solid line.
                 <Line
                   dataKey="runtime"
-                  type="monotone"
+                  type="linear"
                   yAxisId="runtime"
                   stroke="var(--muted-foreground)"
-                  strokeDasharray="5 3"
+                  strokeWidth={1.25}
                   dot={data.length === 1}
                   {...animation}
                 />
               )}
             </LineChart>
           </ChartContainer>
+          {metric === "charge" && (
+            <p className="series-legend">
+              <span>
+                <i aria-hidden="true" />
+                Charge (%)
+              </span>
+              <span>
+                <i data-look="muted" aria-hidden="true" />
+                Runtime (min), right axis
+              </span>
+            </p>
+          )}
           {!history.length && <p className="empty">No history in this range.</p>}
         </Panel>
       ))}
