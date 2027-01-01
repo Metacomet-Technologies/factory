@@ -711,6 +711,20 @@ export function siteFixtures(
     monitoring: outage ? [] : monitoringHistory(now, deviceRange),
     monitoring_since_ms: outage ? null : now - 86_400_000,
     hourly_since_ms: outage ? null : now - 40 * 86_400_000,
+    filesystems: outage
+      ? []
+      : [
+          { mountpoint: "/", base: 10 },
+          { mountpoint: "/var/lib/ollama", base: 46 },
+        ].map(({ mountpoint, base }) => ({
+          mountpoint,
+          points: Array.from({ length: deviceWindow.buckets }, (_, index) => ({
+            ts_ms:
+              now - deviceWindow.span_ms + (index * deviceWindow.span_ms) / deviceWindow.buckets,
+            sample_count: 1,
+            used_percent: metric(base + (index * 2) / deviceWindow.buckets, 0),
+          })),
+        })),
   };
   const macHistoryView: DeviceHistory = {
     device_id: "factory-mac",

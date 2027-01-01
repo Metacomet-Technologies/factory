@@ -1,5 +1,6 @@
 import type { DeviceHistory, DeviceList, DeviceView, Fleet, Metric } from "../api/types";
 import { ms, number, seen } from "./format";
+import type { SeriesPoint } from "./series";
 import { band, hostStatus, LIMITS, worst, type Assessment } from "./status";
 
 const GIB = 1024 ** 3;
@@ -27,6 +28,39 @@ export function metricText(metric: Metric | undefined) {
 
 /** Device history as chart points: CPU %, and memory as a share of `memoryTotal`. A missing
  * bucket stays null, so the chart draws a gap, never a zero. */
+/**
+ * The disk chart: used % of the fullest three mounts, fullest first by their latest reading,
+ * merged on their sample times. A mount without a reading at a time is a gap there.
+ */
+export function filesystemTrend(filesystems: DeviceHistory["filesystems"]) {
+  const latest = (points: { used_percent: { avg?: number | null } }[]) =>
+    points.findLast((point) => point.used_percent.avg != null)?.used_percent.avg ?? -1;
+  const mounts = (filesystems ?? [])
+    .filter((fs) => fs.points.some((point) => point.used_percent.avg != null))
+    .sort((a, b) => latest(b.points) - latest(a.points))
+    .slice(0, 3);
+  const byTime = new Map<number, SeriesPoint>();
+  mounts.forEach((fs, index) => {
+    for (const point of fs.points) {
+      const row: SeriesPoint = byTime.get(point.ts_ms) ?? { ts_ms: point.ts_ms };
+      row[`fs${index}`] = point.used_percent.avg ?? null;
+      byTime.set(point.ts_ms, row);
+    }
+  });
+  const keys = mounts.map((_, index) => `fs${index}`);
+  const points = [...byTime.values()]
+    .sort((a, b) => a.ts_ms - b.ts_ms)
+    .map((row) => {
+      for (const key of keys) row[key] ??= null;
+      return row;
+    });
+  return {
+    mounts: mounts.map((fs, index) => ({ key: `fs${index}`, mountpoint: fs.mountpoint })),
+    points,
+    sinceMs: points[0]?.ts_ms ?? null,
+  };
+}
+
 export function chartPoints(points: DeviceHistory["points"], memoryTotal: number | null = null) {
   return points.map((point) => ({
     ts_ms: point.ts_ms,

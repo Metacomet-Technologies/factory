@@ -2,7 +2,7 @@ import { render, screen, fireEvent, act, waitFor, within } from "@testing-librar
 import { describe, it, expect, vi, beforeEach } from "vite-plus/test";
 import App from "../App";
 import DevicesPage from "./devices-page";
-import { chartPoints, metricText } from "../lib/devices";
+import { chartPoints, filesystemTrend, metricText } from "../lib/devices";
 import { initialLiveState, parseEvent, streamReducer } from "../api/stream";
 import type { DeviceHistory, DeviceView, Metric } from "../api/types";
 import { fixtures } from "../../mock/fixtures";
@@ -792,6 +792,38 @@ describe("devices page", () => {
     expect(screen.getByText(/Reboot permission denied/)).toBeInTheDocument();
   });
 
+  it("charts the three fullest mounts by their latest reading, with gaps as null", () => {
+    const fs = (mountpoint: string, readings: [number, number | null][]) => ({
+      mountpoint,
+      points: readings.map(([ts_ms, avg]) => ({
+        ts_ms,
+        sample_count: 1,
+        used_percent: { min: avg, avg, max: avg },
+      })),
+    });
+    const trend = filesystemTrend([
+      // Peaked at 90% but now 40%: ranks below a mount at 60% now.
+      fs("/boot", [
+        [1, 90],
+        [2, 40],
+      ]),
+      fs("/", [
+        [1, 55],
+        [3, 60],
+      ]),
+      fs("/srv", [[2, 50]]),
+      fs("/tmp", [[2, 10]]),
+      fs("/empty", [[2, null]]),
+    ]);
+    expect(trend.mounts.map((m) => m.mountpoint)).toEqual(["/", "/srv", "/boot"]);
+    expect(trend.points).toEqual([
+      { ts_ms: 1, fs0: 55, fs1: null, fs2: 90 },
+      { ts_ms: 2, fs0: null, fs1: 50, fs2: 40 },
+      { ts_ms: 3, fs0: 60, fs1: null, fs2: null },
+    ]);
+    expect(trend.sinceMs).toBe(1);
+    expect(filesystemTrend(undefined)).toEqual({ mounts: [], points: [], sinceMs: null });
+  });
   it("keeps chart gaps null instead of zero", () => {
     const history = {
       points: [

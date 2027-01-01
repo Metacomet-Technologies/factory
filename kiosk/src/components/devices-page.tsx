@@ -30,6 +30,7 @@ import {
   machineInsight,
   machineStatus,
   memoryPercent,
+  filesystemTrend,
   metricText,
   queueState,
   type LinkState,
@@ -795,6 +796,7 @@ export default function DevicesPage({
       })) ?? null,
     [gpu?.resource.data, vramTotal],
   );
+  const diskTrend = useMemo(() => filesystemTrend(history?.filesystems), [history]);
   const kvmTemp = useMemo<SeriesPoint[] | null>(
     () => history?.kvm?.map((p) => ({ ts_ms: p.ts_ms, temp: p.cpu_temp_c ?? null })) ?? null,
     [history],
@@ -1310,6 +1312,35 @@ export default function DevicesPage({
       } else {
         trends.push(cpuHistoryCard);
       }
+      if (diskTrend.mounts.length || history?.filesystems)
+        trends.push(
+          <TrendCard
+            key="disk-trend"
+            id="disk-used"
+            title="Disk used"
+            subtitle={`Fullest filesystems · ${historyWindow}`}
+            range={range}
+            ranges={withMonth(ranges, diskTrend.sinceMs, now, range)}
+            setRange={setRange}
+            rangeLabel="Disk used range"
+            loading={historyLoading}
+            error={historyError}
+            data={diskTrend.points}
+            chart={{
+              series: diskTrend.mounts.map(({ key, mountpoint }, index) => ({
+                key,
+                label: `${mountpoint} %`,
+                look: (["accent", "muted", "dashed"] as const)[index]!,
+              })),
+              guides: [
+                { y: LIMITS.disk[0], label: `${LIMITS.disk[0]}%`, tone: "warn" },
+                { y: LIMITS.disk[1], label: `${LIMITS.disk[1]}%`, tone: "fail" },
+              ],
+              summary: `Disk used ${historyWindow}`,
+              now,
+            }}
+          />,
+        );
       if (remote && link) {
         const { text: backlog } = queueState(view.ingest!, now);
         tiles.push(
