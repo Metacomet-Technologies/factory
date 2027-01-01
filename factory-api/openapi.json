@@ -3901,6 +3901,17 @@
               "null"
             ]
           },
+          "meter_sync": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MeterSync",
+                "description": "Null only from servers before it was added."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "openapi_sha256": {
             "description": "SHA-256 (first 12 hex) of the served `/openapi.json`, byte-identical to\nthe committed `factory-api/openapi.json` snapshot: the kiosk's API contract.",
             "type": "string"
@@ -5541,6 +5552,44 @@
         "required": [
           "availability",
           "observed_at_ms"
+        ],
+        "type": "object"
+      },
+      "MeterSync": {
+        "description": "Meter to API request sync, the overview's Sync row.",
+        "properties": {
+          "error": {
+            "description": "The last sync attempt's error; null after a successful sync.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lag_ms": {
+            "description": "Time since the last successful sync, or since start before one.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "rebuilding": {
+            "type": "boolean"
+          },
+          "state": {
+            "description": "\"ok\" (synced under 2 min ago), \"lagging\" (2 to 5 min), \"stalled\" (over\n5 min, as the `meter:sync` alert), \"rebuilding\" (replaying request\nhistory, usage incomplete), or \"starting\" (no sync yet since start).",
+            "type": "string"
+          },
+          "synced_at_ms": {
+            "description": "Last successful sync; null before the first one since start.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "lag_ms",
+          "rebuilding"
         ],
         "type": "object"
       },

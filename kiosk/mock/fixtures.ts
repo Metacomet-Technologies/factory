@@ -44,6 +44,7 @@ export function fixtures(
     meter_openapi_sha256,
     uptime_ms: 9_840_000,
     retention: { status: "ok", oldest_retained_id: 1, pruned_rows: 0, pruned_rows_since_start: 0 },
+    meter_sync: { state: "ok", synced_at_ms: now - 12_000, lag_ms: 12_000, rebuilding: false },
   };
   const fleet: Fleet = {
     generated_at_ms: now,

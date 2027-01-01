@@ -2111,6 +2111,7 @@ export interface components {
       meter_openapi_expected: string;
       /** @description Meter's served contract hash; null when unreachable or not reported. */
       meter_openapi_sha256?: string | null;
+      meter_sync?: components["schemas"]["MeterSync"] | null;
       /**
        * @description SHA-256 (first 12 hex) of the served `/openapi.json`, byte-identical to
        *     the committed `factory-api/openapi.json` snapshot: the kiosk's API contract.
@@ -2578,6 +2579,28 @@ export interface components {
       level?: string | null;
       /** Format: int64 */
       observed_at_ms: number;
+    };
+    /** @description Meter to API request sync, the overview's Sync row. */
+    MeterSync: {
+      /** @description The last sync attempt's error; null after a successful sync. */
+      error?: string | null;
+      /**
+       * Format: int64
+       * @description Time since the last successful sync, or since start before one.
+       */
+      lag_ms: number;
+      rebuilding: boolean;
+      /**
+       * @description "ok" (synced under 2 min ago), "lagging" (2 to 5 min), "stalled" (over
+       *     5 min, as the `meter:sync` alert), "rebuilding" (replaying request
+       *     history, usage incomplete), or "starting" (no sync yet since start).
+       */
+      state: string;
+      /**
+       * Format: int64
+       * @description Last successful sync; null before the first one since start.
+       */
+      synced_at_ms?: number | null;
     };
     Metric: {
       availability: components["schemas"]["Availability"];

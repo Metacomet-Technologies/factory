@@ -617,6 +617,7 @@ describe("dashboard contract", () => {
       status: "ok",
       uptime_ms: 123,
       retention: { status: "pending", pruned_rows: 0, pruned_rows_since_start: 0 },
+      meter_sync: { state: "ok", lag_ms: 0, rebuilding: false },
     };
     const meter = {
       ...fixtures().fleet.nodes[0]!.services[0]!,

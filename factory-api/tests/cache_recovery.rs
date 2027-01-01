@@ -197,6 +197,9 @@ async fn exact_gap_recovery_resumes_committed_pages_and_keeps_unavailable_gaps()
         assert_eq!(usage.totals.requests, 500);
         assert!(usage.warnings.iter().any(|w| w == GAP));
         assert!(usage.warnings.iter().any(|w| w.contains("rebuilding")));
+        let sync = state.meter_sync().await;
+        assert_eq!(sync.state, "rebuilding");
+        assert!(sync.rebuilding && sync.synced_at_ms.is_none() && sync.error.is_some());
         state.db.close().await?;
         drop(state);
         let db = Connection::open(&path)?;
@@ -222,6 +225,9 @@ async fn exact_gap_recovery_resumes_committed_pages_and_keeps_unavailable_gaps()
         assert_eq!(usage.totals.output_tokens, count as u64 * 7);
         assert_eq!(usage.warnings.iter().any(|w| w == GAP), missing);
         assert!(!usage.warnings.iter().any(|w| w.contains("rebuilding")));
+        let sync = state.meter_sync().await;
+        assert_eq!((sync.state.as_str(), sync.rebuilding), ("ok", false));
+        assert!(sync.synced_at_ms.is_some() && sync.error.is_none());
         if !missing {
             assert!(usage.warnings.is_empty(), "{:?}", usage.warnings);
         }
@@ -414,6 +420,17 @@ async fn meter_retention_past_the_cursor_is_not_a_gap() -> Result<()> {
     assert_eq!(retention["oldest_retained_id"], 101);
     assert_eq!(retention["pruned_rows"], 0);
     assert!(retention["skipped_since_ms"].is_null());
+    // A failed attempt shortly after a success is reported, not yet lagging.
+    let sync = &health["meter_sync"];
+    assert_eq!(sync["state"], "ok");
+    assert!(sync["synced_at_ms"].is_i64());
+    assert!(
+        sync["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid meter cursor page"),
+        "{sync}"
+    );
     http.abort();
     api.db.close().await?;
     server.abort();

@@ -107,7 +107,7 @@ const KIOSK_REFRESH_MS: i64 = 5 * 60_000;
 const KIOSK_HOLD_MS: i64 = 2 * 60_000;
 pub const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 /// Meter sync runs every 30 s; ten missed cycles is a gap.
-const METER_GAP_MS: i64 = 5 * 60_000;
+pub(crate) const METER_GAP_MS: i64 = 5 * 60_000;
 const BACKUP_STALE_MS: i64 = 26 * 3_600_000;
 /// Request retention may skip transiently while rollups or costs catch up.
 const RETENTION_SKIP_MS: i64 = 24 * 3_600_000;

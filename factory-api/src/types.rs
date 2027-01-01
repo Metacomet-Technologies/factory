@@ -19,6 +19,24 @@ pub struct Health {
     pub meter_openapi_sha256: Option<String>,
     pub uptime_ms: u64,
     pub retention: RequestRetention,
+    /// Null only from servers before it was added.
+    #[serde(default)]
+    pub meter_sync: Option<MeterSync>,
+}
+/// Meter to API request sync, the overview's Sync row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct MeterSync {
+    /// "ok" (synced under 2 min ago), "lagging" (2 to 5 min), "stalled" (over
+    /// 5 min, as the `meter:sync` alert), "rebuilding" (replaying request
+    /// history, usage incomplete), or "starting" (no sync yet since start).
+    pub state: String,
+    /// Last successful sync; null before the first one since start.
+    pub synced_at_ms: Option<i64>,
+    /// Time since the last successful sync, or since start before one.
+    pub lag_ms: i64,
+    pub rebuilding: bool,
+    /// The last sync attempt's error; null after a successful sync.
+    pub error: Option<String>,
 }
 /// Raw request retention of the API copy (MET-206): rows older than 365 days,
 /// only when the verified rollup, the cost backfill and frozen costs cover them.

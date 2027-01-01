@@ -396,6 +396,7 @@ async fn health(state: &AppState) -> Json<Health> {
             .and_then(|m| m.openapi_sha256),
         uptime_ms: state.started.elapsed().as_millis() as u64,
         retention: state.retention(),
+        meter_sync: Some(state.meter_sync().await),
     })
 }
 #[utoipa::path(get, path="/v1/fleet", responses((status=200, description="OK", body=Fleet)))]
@@ -1354,6 +1355,7 @@ async fn ci_daily(state: &AppState, request: Request<Body>) -> Response {
     ),
     components(schemas(
         Health,
+        MeterSync,
         RequestRetention,
         ApiError,
         Fleet,

@@ -44,6 +44,8 @@ use tokio::sync::{RwLock, broadcast};
 use tokio_util::sync::CancellationToken;
 use types::*;
 
+/// Meter sync runs every 30 s; four missed cycles is lagging, short of the alert's gap.
+const METER_LAG_MS: i64 = 2 * 60_000;
 pub const INFERENCE_ENDPOINTS: [&str; 6] = [
     "/api/generate",
     "/api/chat",
@@ -112,6 +114,11 @@ pub struct AppState {
     /// The latest CI snapshot; history lives in `ci.db`.
     ci: Arc<std::sync::Mutex<ci::Store>>,
     meter_synced_at_ms: Arc<AtomicI64>,
+    /// False until the first successful sync since start; `meter_synced_at_ms`
+    /// starts at the process start so the sync alert waits a full gap.
+    meter_synced: Arc<AtomicBool>,
+    /// sync_state.rebuilding as of the last sync attempt.
+    meter_rebuilding: Arc<AtomicBool>,
     retention: Arc<std::sync::Mutex<RequestRetention>>,
     warnings: Arc<RwLock<BTreeMap<String, String>>>,
     events: broadcast::Sender<StreamEvent>,
@@ -195,6 +202,8 @@ impl AppState {
             kvm: Default::default(),
             ci: Default::default(),
             meter_synced_at_ms: Arc::new(AtomicI64::new(now_ms())),
+            meter_synced: Default::default(),
+            meter_rebuilding: Default::default(),
             retention: Default::default(),
             warnings: Default::default(),
             events: broadcast::channel(1024).0,
@@ -301,17 +310,18 @@ impl AppState {
         let _guard = self.meter_sync_lock.lock().await;
         let result = async {
             self.require_clock()?;
-            let mut cursor: i64 = self
+            let (mut cursor, rebuilding): (i64, bool) = self
                 .db
                 .requests
                 .read(&self.query_scope, |db| {
                     Ok(db.query_row(
-                        "SELECT last_after_id FROM sync_state WHERE id=1",
+                        "SELECT last_after_id,rebuilding FROM sync_state WHERE id=1",
                         [],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )?)
                 })
                 .await?;
+            self.meter_rebuilding.store(rebuilding, Ordering::Release);
             // At most 10,000 rows per collector tick; resume from committed state.
             for _ in 0..20 {
                 let response = self
@@ -377,6 +387,8 @@ impl AppState {
                     return Err(error);
                 }
                 if finished {
+                    // data::sync clears rebuilding on the caught-up page.
+                    self.meter_rebuilding.store(false, Ordering::Release);
                     return Ok(());
                 }
                 cursor = next;
@@ -404,6 +416,7 @@ impl AppState {
         .await;
         if result.is_ok() {
             self.meter_synced_at_ms.store(now_ms(), Ordering::Release);
+            self.meter_synced.store(true, Ordering::Release);
         }
         self.warning(
             "meter",
@@ -547,6 +560,37 @@ impl AppState {
         }
         drop(retention);
         result.map(|_| deleted)
+    }
+    /// Meter to API request sync, from memory: the Sync row reads this.
+    pub async fn meter_sync(&self) -> MeterSync {
+        let now = now_ms();
+        let at = self.meter_synced_at_ms.load(Ordering::Acquire);
+        let synced = self.meter_synced.load(Ordering::Acquire);
+        let rebuilding = self.meter_rebuilding.load(Ordering::Acquire);
+        let lag_ms = (now - at).max(0);
+        let state = if rebuilding {
+            "rebuilding"
+        } else if !synced && lag_ms <= alerts::METER_GAP_MS {
+            "starting"
+        } else if lag_ms > alerts::METER_GAP_MS {
+            "stalled"
+        } else if lag_ms >= METER_LAG_MS {
+            "lagging"
+        } else {
+            "ok"
+        };
+        MeterSync {
+            state: state.into(),
+            synced_at_ms: synced.then_some(at),
+            lag_ms,
+            rebuilding,
+            error: self
+                .warnings
+                .read()
+                .await
+                .get("meter")
+                .map(|w| w.trim_start_matches("meter: ").to_owned()),
+        }
     }
     pub fn retention(&self) -> RequestRetention {
         self.retention.lock().expect("retention lock").clone()

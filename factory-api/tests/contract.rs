@@ -411,7 +411,12 @@ async fn v1_contract_sync_ranges_events_and_outage() -> Result<()> {
             "meter_openapi_sha256",
             "uptime_ms",
             "retention",
+            "meter_sync",
         ],
+    );
+    keys(
+        &health["meter_sync"],
+        &["state", "synced_at_ms", "lag_ms", "rebuilding", "error"],
     );
     assert_eq!(health["status"], "ok");
     assert_eq!(health["retention"]["status"], "pending");
