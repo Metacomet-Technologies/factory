@@ -39,6 +39,7 @@ import { usePages } from "../lib/pages";
 import { band, LIMITS, passBand } from "../lib/status";
 import { RunsPerDay } from "./ci";
 import { TrendCard } from "./trend-card";
+import { useMarkers } from "../lib/markers";
 import { Drilldown } from "./ui/drilldown";
 import { MetricGrid, MetricTile } from "./ui/metric-tile";
 import { Pager } from "./ui/pager";
@@ -919,6 +920,8 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
   const median = view ? medianDuration(view.runs, now) : null;
   const left = view ? abandonedJobs(view) : [];
   const days = useMemo(() => runsPerDay(shown.data), [shown.data]);
+  // Deploys and CI alerts (stuck queue) mark the queue chart.
+  const markers = useMarkers("factory-gpu", "ci");
   const queue = useMemo(
     () =>
       history.data?.samples.map((sample) => ({
@@ -1074,6 +1077,7 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
                 domain: [0, "auto"],
                 unit: " jobs",
                 summary: `CI queue depth ${range}`,
+                markers,
                 now,
               }}
             />

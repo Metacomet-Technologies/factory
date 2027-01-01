@@ -464,6 +464,54 @@
 .series-legend i[data-look="dashed"] {
   background: repeating-linear-gradient(90deg, var(--foreground) 0 4px, transparent 4px 6px);
 }
+.series-legend i[data-look="marker"] {
+  width: 3px;
+  height: 12px;
+  background: repeating-linear-gradient(180deg, var(--muted-foreground) 0 3px, transparent 3px 5px);
+}
+/* Chart markers: deploys and alerts as thin dashed lines; the label shows on hover, focus or
+   tap. Down events (a critical alert opening) dash in --fail. */
+.chart-marker {
+  cursor: pointer;
+  outline: none;
+}
+.chart-marker-line {
+  stroke: var(--muted-foreground);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+.chart-marker[data-tone="fail"] .chart-marker-line {
+  stroke: var(--fail);
+}
+.chart-marker-hit {
+  stroke: transparent;
+  stroke-width: 14;
+}
+.chart-marker-label {
+  fill: var(--foreground);
+  font-size: 11px;
+  paint-order: stroke;
+  stroke: var(--card);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+.chart-marker:hover .chart-marker-label,
+.chart-marker:focus-visible .chart-marker-label,
+.chart-marker[data-open] .chart-marker-label {
+  opacity: 1;
+}
+.chart-marker:hover .chart-marker-line,
+.chart-marker:focus-visible .chart-marker-line,
+.chart-marker[data-open] .chart-marker-line {
+  stroke-width: 1.5;
+}
+.chart-marker:focus-visible .chart-marker-hit {
+  stroke: color-mix(in oklab, var(--primary) 30%, transparent);
+  stroke-width: 6;
+}
 /* Requests: one bar per window (volume) or per model (latency, p95 behind the median). */
 .volume-bars,
 .latency-bars {

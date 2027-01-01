@@ -54,6 +54,7 @@ import { Stat, StatGrid } from "./ui/stat";
 import { StatusBadge, StatusChip, type Tone } from "./ui/status-chip";
 import type { SeriesPoint } from "../lib/series";
 import { TrendCard } from "./trend-card";
+import { useMarkers } from "../lib/markers";
 
 type Availability = components["schemas"]["Availability"];
 
@@ -796,6 +797,12 @@ export default function DevicesPage({
       })) ?? null,
     [gpu?.resource.data, vramTotal],
   );
+  // Deploys onto this machine and its alerts mark its charts; the GPU card adds GPU alerts.
+  const markers = useMarkers(
+    deviceId === "factory-gpu" || deviceId === "factory-console" ? deviceId : null,
+    deviceId,
+  );
+  const gpuMarkers = useMarkers(gpu ? "factory-gpu" : null, gpu ? "gpu" : null);
   const diskTrend = useMemo(() => filesystemTrend(history?.filesystems), [history]);
   const kvmTemp = useMemo<SeriesPoint[] | null>(
     () => history?.kvm?.map((p) => ({ ts_ms: p.ts_ms, temp: p.cpu_temp_c ?? null })) ?? null,
@@ -908,6 +915,7 @@ export default function DevicesPage({
             { key: "memory", label: "Memory %", look: "muted", area: true },
           ],
           summary: `CPU ${historyWindow}`,
+          markers,
           now,
         }}
       />
@@ -964,6 +972,7 @@ export default function DevicesPage({
             series: [{ key: "temp", label: "CPU °C", look: "accent" }],
             guides: [{ y: 80, label: "80 °C", tone: "warn" }],
             summary: `PiKVM temperature ${historyWindow}`,
+            markers,
             now,
           }}
         />,
@@ -1143,6 +1152,7 @@ export default function DevicesPage({
                   { y: 85, label: "85 °C", tone: "fail" },
                 ],
                 summary: `GPU utilization ${gpu.range}`,
+                markers: gpuMarkers,
                 now,
               }}
             />,
@@ -1225,6 +1235,7 @@ export default function DevicesPage({
               ],
               guides: [{ y: 15, label: "15% free", tone: "warn" }],
               summary: `Mac disk free ${historyWindow}`,
+              markers,
               now,
             }}
           />,
@@ -1305,6 +1316,7 @@ export default function DevicesPage({
               ],
               guides: [{ y: 80, label: "80 °C", tone: "warn" }],
               summary: `Console CPU package temperature ${historyWindow}`,
+              markers,
               now,
             }}
           />,
@@ -1337,6 +1349,7 @@ export default function DevicesPage({
                 { y: LIMITS.disk[1], label: `${LIMITS.disk[1]}%`, tone: "fail" },
               ],
               summary: `Disk used ${historyWindow}`,
+              markers,
               now,
             }}
           />,

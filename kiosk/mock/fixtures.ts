@@ -352,3 +352,18 @@ function gpuDetails(now: number, window: number): NonNullable<Gpu["details"]> {
     samples_since_ms: now - 40 * 86_400_000,
   };
 }
+
+/** `/v1/deploys`: factory-api and kiosk at one commit 5 h ago, the devices agent 2 days ago. */
+export function deploysFixture(now = Date.now()): Endpoints["/v1/deploys"] {
+  const sha = "0b5b55b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7";
+  return {
+    range: "30d",
+    since_ms: now - 30 * 86_400_000,
+    history_since_ms: now - 2 * 86_400_000,
+    events: [
+      { component: "devices-agent", sha, deployed_at_ms: now - 2 * 86_400_000 },
+      { component: "factory-api", sha, deployed_at_ms: now - 5 * 3_600_000 },
+      { component: "kiosk", sha, deployed_at_ms: now - 5 * 3_600_000 + 40_000 },
+    ],
+  };
+}

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Cpu, Moon, Sun, Info, Workflow } from "lucide-react";
 import { useApi, useDayHistories, useDeviceViews } from "./api/client";
 import { useStream } from "./api/stream";
@@ -30,6 +30,7 @@ import { parseAmbient } from "./ambient/mode";
 import { startAmbientPerf } from "./ambient/perf";
 import { AmbientScene } from "./ambient/scene";
 import { ciStatus, dailyQuery, passRate, runsToday } from "./lib/ci";
+import { MarkerSource } from "./lib/markers";
 import { machineStatus } from "./lib/devices";
 import { pulse } from "./lib/motion";
 import { freshStatus, networkBadge } from "./lib/network";
@@ -224,9 +225,18 @@ export default function App() {
     { enabled: onLlm && usageRange !== "30d" },
   );
   const usageMonth = usageRange === "30d" ? usage : usageOtherMonth;
+  // Chart markers: alerts and deploys on the overview, the machine pages and /ci.
+  const charted = path === "/" || path === "/ci" || path.startsWith("/devices/");
   const alerts = useApi("/v1/alerts", "", live.snapshotRevision + live.fleetRevision, {
-    enabled: path === "/" || onLlm,
+    enabled: charted || onLlm,
   });
+  const deploys = useApi("/v1/deploys", "?range=30d", live.snapshotRevision, {
+    enabled: charted,
+  });
+  const markerSource = useMemo(
+    () => ({ deploys: deploys.data, alerts: alerts.data }),
+    [deploys.data, alerts.data],
+  );
   const pricing = useApi("/v1/pricing", "", live.pricingRevision + live.snapshotRevision);
   // The overview's CI tile; /ci reads its own copy.
   const ci = useApi("/v1/ci", "", live.snapshotRevision, { enabled: path === "/" });
@@ -404,258 +414,260 @@ export default function App() {
   };
   return (
     <TooltipProvider>
-      <AmbientScene mode={ambient.mode} dark={dark} />
-      <a href="#main" className="skip-link">
-        Skip to dashboard
-      </a>
-      <header className="topbar">
-        <nav className="brand" aria-label="Breadcrumb">
-          <a href="/" className="brand-home">
-            <img src="/lockup.svg" alt="" className="brand-lockup brand-lockup-light" />
-            <img src="/lockup-dark.svg" alt="" className="brand-lockup brand-lockup-dark" />
-            <h1 className="sr-only">factory</h1>
-          </a>
-          <ol className="crumbs">
-            {crumbs(path).map((crumb, i, all) => (
-              <li key={crumb.href}>
-                <span className="crumb-sep" aria-hidden="true">
-                  /
-                </span>
-                {i === all.length - 1 ? (
-                  <span aria-current="page">{crumb.label}</span>
-                ) : (
-                  <a href={crumb.href}>{crumb.label}</a>
-                )}
-              </li>
-            ))}
-          </ol>
-        </nav>
-        <div className="header-actions">
-          <a href="/ci" className="topbar-link">
-            <Workflow aria-hidden="true" size={18} />
-            <span>CI</span>
-          </a>
-          <LiveIndicator status={live.status} />
+      <MarkerSource value={markerSource}>
+        <AmbientScene mode={ambient.mode} dark={dark} />
+        <a href="#main" className="skip-link">
+          Skip to dashboard
+        </a>
+        <header className="topbar">
+          <nav className="brand" aria-label="Breadcrumb">
+            <a href="/" className="brand-home">
+              <img src="/lockup.svg" alt="" className="brand-lockup brand-lockup-light" />
+              <img src="/lockup-dark.svg" alt="" className="brand-lockup brand-lockup-dark" />
+              <h1 className="sr-only">factory</h1>
+            </a>
+            <ol className="crumbs">
+              {crumbs(path).map((crumb, i, all) => (
+                <li key={crumb.href}>
+                  <span className="crumb-sep" aria-hidden="true">
+                    /
+                  </span>
+                  {i === all.length - 1 ? (
+                    <span aria-current="page">{crumb.label}</span>
+                  ) : (
+                    <a href={crumb.href}>{crumb.label}</a>
+                  )}
+                </li>
+              ))}
+            </ol>
+          </nav>
+          <div className="header-actions">
+            <a href="/ci" className="topbar-link">
+              <Workflow aria-hidden="true" size={18} />
+              <span>CI</span>
+            </a>
+            <LiveIndicator status={live.status} />
+            <Clock>
+              {(now) => <UpsBadge current={upsCurrent} now={now} warnings={upsWarnings} />}
+            </Clock>
+            {/* Opens on hover and focus, and toggles on a tap: touch screens have no hover. */}
+            <Tooltip open={healthOpen} onOpenChange={setHealthOpen}>
+              <TooltipTrigger
+                closeOnClick={false}
+                onClick={() => setHealthOpen((open) => !open)}
+                render={
+                  <Button variant="ghost" size="icon" aria-label="API health details">
+                    <Info />
+                  </Button>
+                }
+              />
+              <TooltipContent>
+                {health.error
+                  ? `API health: ${health.error}`
+                  : health.data
+                    ? `API ${health.data.version} · uptime ${Math.round(health.data.uptime_ms / 60000)} min`
+                    : "Checking API health…"}
+              </TooltipContent>
+            </Tooltip>
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label={dark ? "Use light theme" : "Use dark theme"}
+              onClick={() => {
+                const preference = dark ? "light" : "dark";
+                const followsSystem = !dark === matchMedia("(prefers-color-scheme: dark)").matches;
+                if (followsSystem) delete document.documentElement.dataset.themePreference;
+                else document.documentElement.dataset.themePreference = preference;
+                setFollowsSystem(followsSystem);
+                setDark(!dark);
+                try {
+                  if (followsSystem) localStorage.removeItem("factory-theme");
+                  else localStorage.setItem("factory-theme", preference);
+                } catch {}
+              }}
+            >
+              {dark ? <Sun /> : <Moon />}
+            </Button>
+          </div>
+        </header>
+        {remote ? (
           <Clock>
-            {(now) => <UpsBadge current={upsCurrent} now={now} warnings={upsWarnings} />}
+            {(now) => (
+              <DevicesPage
+                deviceId={remote}
+                view={remoteView}
+                node={fleet.data?.nodes.find((node) => node.name === remote)}
+                history={deviceHistory.data}
+                historyLoading={deviceHistory.loading}
+                historyError={deviceHistory.error}
+                range={deviceRange}
+                setRange={setDeviceRange}
+                error={deviceCurrent.error}
+                loading={deviceCurrent.loading}
+                connected={live.connected}
+                // A pushed frame triggers a refetch, so the newer GET is just as current; the
+                // page shows Live only while the agent link itself is live.
+                live={live.connected && remoteView != null}
+                now={now}
+              />
+            )}
           </Clock>
-          {/* Opens on hover and focus, and toggles on a tap: touch screens have no hover. */}
-          <Tooltip open={healthOpen} onOpenChange={setHealthOpen}>
-            <TooltipTrigger
-              closeOnClick={false}
-              onClick={() => setHealthOpen((open) => !open)}
-              render={
-                <Button variant="ghost" size="icon" aria-label="API health details">
-                  <Info />
-                </Button>
-              }
-            />
-            <TooltipContent>
-              {health.error
-                ? `API health: ${health.error}`
-                : health.data
-                  ? `API ${health.data.version} · uptime ${Math.round(health.data.uptime_ms / 60000)} min`
-                  : "Checking API health…"}
-            </TooltipContent>
-          </Tooltip>
-          <Button
-            variant="ghost"
-            size="icon"
-            aria-label={dark ? "Use light theme" : "Use dark theme"}
-            onClick={() => {
-              const preference = dark ? "light" : "dark";
-              const followsSystem = !dark === matchMedia("(prefers-color-scheme: dark)").matches;
-              if (followsSystem) delete document.documentElement.dataset.themePreference;
-              else document.documentElement.dataset.themePreference = preference;
-              setFollowsSystem(followsSystem);
-              setDark(!dark);
-              try {
-                if (followsSystem) localStorage.removeItem("factory-theme");
-                else localStorage.setItem("factory-theme", preference);
-              } catch {}
-            }}
-          >
-            {dark ? <Sun /> : <Moon />}
-          </Button>
-        </div>
-      </header>
-      {remote ? (
-        <Clock>
-          {(now) => (
-            <DevicesPage
-              deviceId={remote}
-              view={remoteView}
-              node={fleet.data?.nodes.find((node) => node.name === remote)}
-              history={deviceHistory.data}
-              historyLoading={deviceHistory.loading}
-              historyError={deviceHistory.error}
-              range={deviceRange}
-              setRange={setDeviceRange}
-              error={deviceCurrent.error}
-              loading={deviceCurrent.loading}
-              connected={live.connected}
-              // A pushed frame triggers a refetch, so the newer GET is just as current; the
-              // page shows Live only while the agent link itself is live.
-              live={live.connected && remoteView != null}
-              now={now}
-            />
-          )}
-        </Clock>
-      ) : path === "/devices/factory-gpu" ? (
-        <Clock>
-          {(now) => (
-            <DevicesPage
-              deviceId="factory-gpu"
-              gpu={{ resource: gpu, range: gpuRange, setRange: setGpuRange, live: live.gpu }}
-              view={deviceView}
-              node={fleet.data?.nodes.find((node) => node.name === "factory-gpu")}
-              history={deviceHistory.data}
-              historyLoading={deviceHistory.loading}
-              historyError={deviceHistory.error}
-              range={deviceRange}
-              setRange={setDeviceRange}
-              error={deviceError}
-              loading={deviceCurrent.loading}
-              connected={live.connected}
-              live={live.connected && live.devices != null}
-              now={now}
-            />
-          )}
-        </Clock>
-      ) : path === "/llm" ? (
-        <Clock>
-          {(now) => (
-            <LlmPage
-              usage={usage}
-              day={usageDay}
-              week={usageWeek}
-              month={usageMonth}
-              pricing={pricing}
-              health={health.data}
-              range={usageRange}
-              setRange={setUsageRange}
-              requests={live.requests}
-              connected={live.connected}
-              sync={syncSummary(machines(now), now)}
-              now={now}
-            />
-          )}
-        </Clock>
-      ) : path === "/network" ? (
-        <Clock>
-          {(now) => <NetworkPage status={network} now={now} revision={live.snapshotRevision} />}
-        </Clock>
-      ) : path === "/ups" ? (
-        <Clock>
-          {(now) => (
-            <UpsPage
-              current={upsCurrent}
-              status={{ loading: ups.loading && upsCurrent == null, error: ups.error }}
-              now={now}
-              warnings={ups.data?.warnings ?? []}
-              live={live}
-              revision={live.snapshotRevision + live.upsEventRevision}
-            />
-          )}
-        </Clock>
-      ) : path === "/ci" ? (
-        <Clock>{(now) => <CiPage now={now} revision={live.snapshotRevision} />}</Clock>
-      ) : (
-        <main id="main" className="dashboard">
-          <PageHeader
-            eyebrow="Operations overview"
-            title="Factory at a glance"
-            aside="Auto-refreshes every 60s"
-          />
+        ) : path === "/devices/factory-gpu" ? (
           <Clock>
-            {(now) => {
-              const view = overview(now);
-              const updated = Math.max(
-                fleet.data?.generated_at_ms ?? 0,
-                devices.data?.generated_at_ms ?? 0,
-              );
-              return (
-                <>
-                  <Verdict
-                    status={view.banner.status}
-                    headline={view.banner.headline}
-                    insight={view.insight}
-                    problems={view.banner.problems}
-                    updated={updated ? `Updated ${seen(updated, now)}` : undefined}
-                    now={now}
-                  />
-                  <div className="dashboard-grid">
-                    <MachinesSection
-                      machines={view.fleetMachines}
-                      loading={fleet.loading || devices.loading}
-                      error={fleet.error ?? devices.error}
-                      now={now}
-                      index={0}
-                    />
-                    <GpuSection
-                      resource={gpu}
-                      live={live.gpu}
-                      range={gpuRange}
-                      setRange={setGpuRange}
-                      assessment={view.gpuAssessment}
-                      now={now}
-                      icon={<Cpu />}
-                      index={1}
-                    />
-                    <CiSection
-                      resource={ci}
-                      daily={ciDaily.data}
-                      assessment={view.ciAssessment}
-                      now={now}
-                      index={2}
-                    />
-                    <RequestsSection
-                      day={usageDay}
-                      week={usageWeek}
-                      pricing={pricing}
-                      assessment={view.llmAssessment}
-                      now={now}
-                      index={3}
-                    />
-                    <SystemsSection
-                      ups={{
-                        label: view.upsLabel,
-                        current: upsCurrent,
-                        assessment: view.upsAssessment,
-                      }}
-                      network={{
-                        status: network.data,
-                        label: view.badge.label,
-                        assessment: view.networkAssessment,
-                      }}
-                      sync={{
-                        meter: view.sync.meter,
-                        agents: view.sync.agents,
-                        assessment: view.sync,
-                      }}
-                      now={now}
-                      index={4}
-                    />
-                    <EventsSection alerts={alerts} now={now} index={5} />
-                  </div>
-                </>
-              );
-            }}
+            {(now) => (
+              <DevicesPage
+                deviceId="factory-gpu"
+                gpu={{ resource: gpu, range: gpuRange, setRange: setGpuRange, live: live.gpu }}
+                view={deviceView}
+                node={fleet.data?.nodes.find((node) => node.name === "factory-gpu")}
+                history={deviceHistory.data}
+                historyLoading={deviceHistory.loading}
+                historyError={deviceHistory.error}
+                range={deviceRange}
+                setRange={setDeviceRange}
+                error={deviceError}
+                loading={deviceCurrent.loading}
+                connected={live.connected}
+                live={live.connected && live.devices != null}
+                now={now}
+              />
+            )}
           </Clock>
-        </main>
-      )}
-      <VersionFooter
-        api={health.data}
-        meter={fleet.data?.nodes
-          .flatMap((node) => node.services)
-          .find(
-            (service) =>
-              service.name === "meter-http" ||
-              (service.kind === "http" &&
-                URL.canParse(service.target) &&
-                new URL(service.target).pathname === "/meter/health"),
-          )}
-      />
+        ) : path === "/llm" ? (
+          <Clock>
+            {(now) => (
+              <LlmPage
+                usage={usage}
+                day={usageDay}
+                week={usageWeek}
+                month={usageMonth}
+                pricing={pricing}
+                health={health.data}
+                range={usageRange}
+                setRange={setUsageRange}
+                requests={live.requests}
+                connected={live.connected}
+                sync={syncSummary(machines(now), now)}
+                now={now}
+              />
+            )}
+          </Clock>
+        ) : path === "/network" ? (
+          <Clock>
+            {(now) => <NetworkPage status={network} now={now} revision={live.snapshotRevision} />}
+          </Clock>
+        ) : path === "/ups" ? (
+          <Clock>
+            {(now) => (
+              <UpsPage
+                current={upsCurrent}
+                status={{ loading: ups.loading && upsCurrent == null, error: ups.error }}
+                now={now}
+                warnings={ups.data?.warnings ?? []}
+                live={live}
+                revision={live.snapshotRevision + live.upsEventRevision}
+              />
+            )}
+          </Clock>
+        ) : path === "/ci" ? (
+          <Clock>{(now) => <CiPage now={now} revision={live.snapshotRevision} />}</Clock>
+        ) : (
+          <main id="main" className="dashboard">
+            <PageHeader
+              eyebrow="Operations overview"
+              title="Factory at a glance"
+              aside="Auto-refreshes every 60s"
+            />
+            <Clock>
+              {(now) => {
+                const view = overview(now);
+                const updated = Math.max(
+                  fleet.data?.generated_at_ms ?? 0,
+                  devices.data?.generated_at_ms ?? 0,
+                );
+                return (
+                  <>
+                    <Verdict
+                      status={view.banner.status}
+                      headline={view.banner.headline}
+                      insight={view.insight}
+                      problems={view.banner.problems}
+                      updated={updated ? `Updated ${seen(updated, now)}` : undefined}
+                      now={now}
+                    />
+                    <div className="dashboard-grid">
+                      <MachinesSection
+                        machines={view.fleetMachines}
+                        loading={fleet.loading || devices.loading}
+                        error={fleet.error ?? devices.error}
+                        now={now}
+                        index={0}
+                      />
+                      <GpuSection
+                        resource={gpu}
+                        live={live.gpu}
+                        range={gpuRange}
+                        setRange={setGpuRange}
+                        assessment={view.gpuAssessment}
+                        now={now}
+                        icon={<Cpu />}
+                        index={1}
+                      />
+                      <CiSection
+                        resource={ci}
+                        daily={ciDaily.data}
+                        assessment={view.ciAssessment}
+                        now={now}
+                        index={2}
+                      />
+                      <RequestsSection
+                        day={usageDay}
+                        week={usageWeek}
+                        pricing={pricing}
+                        assessment={view.llmAssessment}
+                        now={now}
+                        index={3}
+                      />
+                      <SystemsSection
+                        ups={{
+                          label: view.upsLabel,
+                          current: upsCurrent,
+                          assessment: view.upsAssessment,
+                        }}
+                        network={{
+                          status: network.data,
+                          label: view.badge.label,
+                          assessment: view.networkAssessment,
+                        }}
+                        sync={{
+                          meter: view.sync.meter,
+                          agents: view.sync.agents,
+                          assessment: view.sync,
+                        }}
+                        now={now}
+                        index={4}
+                      />
+                      <EventsSection alerts={alerts} now={now} index={5} />
+                    </div>
+                  </>
+                );
+              }}
+            </Clock>
+          </main>
+        )}
+        <VersionFooter
+          api={health.data}
+          meter={fleet.data?.nodes
+            .flatMap((node) => node.services)
+            .find(
+              (service) =>
+                service.name === "meter-http" ||
+                (service.kind === "http" &&
+                  URL.canParse(service.target) &&
+                  new URL(service.target).pathname === "/meter/health"),
+            )}
+        />
+      </MarkerSource>
     </TooltipProvider>
   );
 }

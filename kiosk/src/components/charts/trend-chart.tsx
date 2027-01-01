@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useId, useState } from "react";
 import {
   Area,
   AreaChart,
@@ -12,13 +12,15 @@ import {
 import { useChartMotion } from "@/lib/motion";
 import { time } from "@/lib/format";
 import { ChartContainer, ChartTooltip, ChartTooltipContent } from "../ui/chart";
+import type { Marker } from "@/lib/markers";
+import { markerLines } from "./markers";
 
 /**
  * TrendChart: one accent series over time with an animated first draw and a hover tooltip.
  * The `comet` variant (default) fades the stroke in from the left and ends in a lit "now"
  * head with a halo and a steady ring; `area` keeps the soft gradient fill for multi-hour
- * views. Import it only from lazily loaded chart modules so Recharts stays out of the main
- * bundle.
+ * views. Deploy and alert `markers` inside the data's time span draw as dashed vertical lines.
+ * Import it only from lazily loaded chart modules so Recharts stays out of the main bundle.
  */
 export function TrendChart<T extends { ts_ms: number }>({
   data,
@@ -29,6 +31,7 @@ export function TrendChart<T extends { ts_ms: number }>({
   className = "trend-chart",
   caption,
   variant = "comet",
+  markers = [],
 }: {
   data: T[];
   dataKey: Extract<keyof T, string>;
@@ -38,18 +41,22 @@ export function TrendChart<T extends { ts_ms: number }>({
   className?: string | undefined;
   caption?: string | undefined;
   variant?: "comet" | "area" | undefined;
+  markers?: Marker[] | undefined;
 }) {
   const motion = useChartMotion();
+  const [openMarker, setOpenMarker] = useState<number | null>(null);
+  const span: [number, number] = [data[0]?.ts_ms ?? 0, data.at(-1)?.ts_ms ?? 0];
   const gradient = `trend-${useId().replace(/:/g, "")}`;
   const last = data.findLast((point) => typeof point[dataKey] === "number");
   const margin = { left: 0, right: 8, top: 8, bottom: 0 };
   const grid = <CartesianGrid vertical={false} strokeDasharray="3 5" />;
   const axes = (
     <>
-      <XAxis dataKey="ts_ms" hide />
+      <XAxis dataKey="ts_ms" type="number" domain={span} hide />
       <YAxis domain={domain} hide />
     </>
   );
+  const lines = markerLines(markers, span, openMarker, setOpenMarker);
   const tooltip = (
     <ChartTooltip
       content={<ChartTooltipContent />}
@@ -75,6 +82,7 @@ export function TrendChart<T extends { ts_ms: number }>({
               {grid}
               {axes}
               {tooltip}
+              {lines}
               <Area
                 type="monotone"
                 dataKey={dataKey}
@@ -107,6 +115,7 @@ export function TrendChart<T extends { ts_ms: number }>({
               {grid}
               {axes}
               {tooltip}
+              {lines}
               <Line
                 type="monotone"
                 dataKey={dataKey}

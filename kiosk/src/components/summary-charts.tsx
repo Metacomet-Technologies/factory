@@ -1,9 +1,11 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Area, CartesianGrid, ComposedChart, Line, ReferenceLine, XAxis, YAxis } from "recharts";
 import { useChartMotion } from "../lib/motion";
 import { time } from "../lib/format";
 import { breakGaps, type SeriesPoint } from "../lib/series";
 import { ChartContainer, ChartTooltip, ChartTooltipContent } from "./ui/chart";
+import { markerLines } from "./charts/markers";
+import type { Marker } from "../lib/markers";
 
 export type Series = {
   key: string;
@@ -23,8 +25,8 @@ const STROKE = {
 /**
  * A details page's trend card chart: up to three series on one 0–100 axis, drawn with gaps
  * where samples are missing (a gap longer than two sample intervals breaks the line, never
- * drops to zero), dashed threshold guides with their labels, a legend under the chart and a
- * text summary of the first series for screen readers.
+ * drops to zero), dashed threshold guides with their labels, deploy and alert markers, a legend
+ * under the chart and a text summary of the first series for screen readers.
  */
 export default function SeriesChart({
   data,
@@ -33,6 +35,7 @@ export default function SeriesChart({
   domain = [0, 100],
   unit,
   summary,
+  markers = [],
   now,
 }: {
   data: SeriesPoint[];
@@ -43,9 +46,12 @@ export default function SeriesChart({
   unit?: string | undefined;
   /** "CPU 24 h" becomes "CPU 24 h: average 4%, peak 62%". */
   summary: string;
+  /** Deploys and alerts inside the window, as thin dashed vertical lines. */
+  markers?: Marker[] | undefined;
   now: number;
 }) {
   const motion = useChartMotion();
+  const [openMarker, setOpenMarker] = useState<number | null>(null);
   const points = useMemo(
     () =>
       breakGaps(
@@ -128,6 +134,7 @@ export default function SeriesChart({
               }}
             />
           ))}
+          {markerLines(markers, [start, now], openMarker, setOpenMarker)}
           {series.map((s) =>
             s.area ? (
               <Area
@@ -167,6 +174,12 @@ export default function SeriesChart({
             {s.label}
           </span>
         ))}
+        {markers.some((marker) => marker.ts_ms >= start && marker.ts_ms <= now) && (
+          <span>
+            <i data-look="marker" aria-hidden="true" />
+            Deploys and alerts
+          </span>
+        )}
       </figcaption>
     </figure>
   );

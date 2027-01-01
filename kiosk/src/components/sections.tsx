@@ -3,7 +3,7 @@ import { AlertTriangle, Radio } from "lucide-react";
 import type { Resource } from "../api/client";
 import type { LiveState } from "../api/stream";
 import type { Gpu, GpuSample, GpuRange } from "../api/types";
-import { count, ms, number, time } from "../lib/format";
+import { count, ms, number, time, withMonth } from "../lib/format";
 import { gpuLevel, type Assessment } from "../lib/status";
 import { Panel } from "./ui/panel";
 import { Stat, StatGrid } from "./ui/stat";
@@ -108,7 +108,12 @@ export function GpuSection({
       action={
         <RangeToggle
           value={range}
-          options={["1h", "24h", "7d"] as const}
+          options={withMonth(
+            ["1h", "24h", "7d"] as const,
+            data?.details?.samples_since_ms,
+            now,
+            range,
+          )}
           onChange={setRange}
           label="GPU history range"
         />
