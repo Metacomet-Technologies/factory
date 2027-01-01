@@ -415,17 +415,22 @@ fn ipv4_first(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
     addrs.sort_by_key(SocketAddr::is_ipv6);
     addrs
 }
-/// A client keeps one HTTP/1.1 connection alive between its requests, so a
-/// new client means a new connection.
+/// A client keeps its HTTP/1.1 connection alive between its requests, so a
+/// new client means a new connection. hyper races each request's pool checkout
+/// against a fresh connect; over a real link the returned connection wins
+/// because a connect costs a round trip.
 fn connection() -> Result<reqwest::Client, Fault> {
-    Ok(reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("factory-speedtest/0.1")
         .http1_only()
         .pool_max_idle_per_host(1)
-        .dns_resolver(Arc::new(Ipv4First))
-        .build()?)
+        .dns_resolver(Arc::new(Ipv4First));
+    // Over loopback that race is a coin toss on a loaded machine.
+    #[cfg(test)]
+    let builder = builder.connector_layer(tests::OneConnection::default());
+    Ok(builder.build()?)
 }
 async fn unstalled<T>(
     stall: Duration,
@@ -839,6 +844,52 @@ mod tests {
             "https://speed.cloudflare.com/#x",
         ] {
             assert!(base_url(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    /// Connects a client once. Over loopback hyper's fresh connect can beat a
+    /// connection on its way back to the pool, so a client's later connects
+    /// wait instead and the returned connection always wins, as over a real
+    /// link. A fresh client connects at once, so retries still get fresh
+    /// connections, and a connection that is not reused stalls its request.
+    #[derive(Clone, Default)]
+    pub(super) struct OneConnection(Arc<std::sync::atomic::AtomicBool>);
+    impl<S> tower::Layer<S> for OneConnection {
+        type Service = OneConnectionService<S>;
+        fn layer(&self, inner: S) -> Self::Service {
+            OneConnectionService {
+                inner,
+                connected: self.0.clone(),
+            }
+        }
+    }
+    #[derive(Clone)]
+    pub(super) struct OneConnectionService<S> {
+        inner: S,
+        connected: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl<S, R> tower::Service<R> for OneConnectionService<S>
+    where
+        S: tower::Service<R>,
+        S::Future: Send + 'static,
+        S::Response: Send + 'static,
+        S::Error: Send + 'static,
+    {
+        type Response = S::Response;
+        type Error = S::Error;
+        type Future =
+            std::pin::Pin<Box<dyn Future<Output = Result<S::Response, S::Error>> + Send + 'static>>;
+        fn poll_ready(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), S::Error>> {
+            self.inner.poll_ready(cx)
+        }
+        fn call(&mut self, request: R) -> Self::Future {
+            if self.connected.swap(true, Ordering::SeqCst) {
+                return Box::pin(std::future::pending());
+            }
+            Box::pin(self.inner.call(request))
         }
     }
 
