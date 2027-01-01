@@ -70,11 +70,15 @@ pub struct GpuDetails {
     pub flags: Vec<GpuFlag>,
     /// Read from meter's database, so it survives restarts. 1h and 24h use raw
     /// readings (meter keeps them 7 days); 24h is bucketed to about 360 points.
-    /// 7d uses meter's hourly summaries (kept indefinitely), one point per hour
-    /// with `ts_ms` at the hour start.
+    /// 7d and 30d use meter's hourly summaries (kept indefinitely), one point per
+    /// hour with `ts_ms` at the hour start.
     pub history: Vec<GpuDetailPoint>,
     /// Oldest raw extended reading meter still stores.
     pub history_since_ms: Option<i64>,
+    /// Oldest basic GPU sample meter stores (hourly summaries included): how far
+    /// back `/v1/gpu` history reaches. Null before the first sample.
+    #[serde(default)]
+    pub samples_since_ms: Option<i64>,
 }
 
 fn mean(values: impl Iterator<Item = Option<f64>>) -> Option<f64> {

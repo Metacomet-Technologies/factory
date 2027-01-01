@@ -255,7 +255,7 @@ async fn history(
     State(meter): State<Meter>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Result<Json<Value>, StatusCode> {
-    assert!(matches!(query["range"].as_str(), "24h" | "7d"));
+    assert!(matches!(query["range"].as_str(), "24h" | "7d" | "30d"));
     if meter.down.load(Ordering::Relaxed) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -283,13 +283,17 @@ async fn gpu_details(State(meter): State<Meter>) -> Result<Json<Value>, StatusCo
         "gpus":[gpu_detail(meter.ts, "4")],
         "processes":[{"pid":4242,"process_name":"/usr/local/bin/ollama","used_memory_mib":9120.0}],
         "history_since_ms":meter.ts - 600_000,
+        "samples_since_ms":meter.ts - 40 * 86_400_000_i64,
     })))
 }
 async fn gpu_details_history(
     State(meter): State<Meter>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Result<Json<Value>, StatusCode> {
-    assert!(matches!(query["range"].as_str(), "1h" | "24h"));
+    assert!(matches!(
+        query["range"].as_str(),
+        "1h" | "24h" | "7d" | "30d"
+    ));
     if meter.down.load(Ordering::Relaxed) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -579,14 +583,10 @@ async fn v1_contract_sync_ranges_events_and_outage() -> Result<()> {
         gpu["history"],
         json!([{"ts_ms":ts-1000,"memory_used_mib":321.0,"utilization_percent":27.0,"temperature_c":43.0,"power_w":48.5}])
     );
-    for range in ["24h", "7d"] {
-        assert_eq!(
-            fetch(&client, &format!("{url}/v1/gpu?range={range}")).await["history"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
+    for range in ["24h", "7d", "30d"] {
+        let gpu = fetch(&client, &format!("{url}/v1/gpu?range={range}")).await;
+        assert_eq!(gpu["history"].as_array().unwrap().len(), 2);
+        assert_eq!(gpu["details"]["samples_since_ms"], ts - 40 * 86_400_000_i64);
     }
     let prices = fetch(&client, &format!("{url}/v1/pricing")).await;
     keys(&prices, &["families", "warnings"]);
@@ -687,7 +687,7 @@ async fn v1_contract_sync_ranges_events_and_outage() -> Result<()> {
     }
     references(&openapi, &openapi);
     for (path, method, status) in [
-        ("/v1/gpu?range=30d", "GET", 400),
+        ("/v1/gpu?range=365d", "GET", 400),
         ("/v1/llm/usage?range=1h", "GET", 400),
         ("/v1/gpu?range=1h&range=7d", "GET", 400),
         ("/missing", "GET", 404),
@@ -1471,7 +1471,8 @@ async fn measured_endpoint_budgets_and_all_connection_settings() -> Result<()> {
             ("/v1/gpu", NO_DATABASE),
             ("/v1/devices", NO_DATABASE),
             ("/v1/devices/factory-gpu", NO_DATABASE),
-            ("/v1/devices/factory-gpu/history", 1),
+            ("/v1/devices/factory-gpu/history", 2),
+            ("/v1/devices/factory-gpu/history?range=30d", 2),
             ("/v1/stream", NO_DATABASE),
             ("/", NO_DATABASE),
             ("/openapi.json", NO_DATABASE),

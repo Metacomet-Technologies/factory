@@ -587,7 +587,22 @@ async fn fixture_api_keeps_nulls_partial_failure_and_history_bounds() {
             .iter()
             .any(|point| point["cpu_percent"]["avg"].as_f64().is_some())
     );
-    assert_eq!(history_scope.counts().data, 1);
+    // The raw buckets plus the oldest hourly rollup.
+    assert_eq!(history_scope.counts().data, 2);
+    assert!(history["hourly_since_ms"].as_i64().is_some());
+    let month: Value = client
+        .get(format!("{url}/v1/devices/factory-gpu/history?range=30d"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(month["range"], "30d");
+    assert!(!month["points"].as_array().unwrap().is_empty());
+    assert_eq!(month["hourly_since_ms"], history["hourly_since_ms"]);
     history_server.abort();
     server.abort();
 

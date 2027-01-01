@@ -533,6 +533,8 @@ pub struct CiJobWindow {
 pub struct CiHistory {
     pub range: String,
     pub since_ms: i64,
+    /// Oldest queue sample still stored (kept 30 days): how far back `samples` reach.
+    pub oldest_sample_ms: Option<i64>,
     /// Queue and runner counts, at most 360 points (bucket maximums past 6 h).
     pub samples: Vec<CiSample>,
     pub job_windows: Vec<CiJobWindow>,
@@ -914,6 +916,7 @@ pub fn history(db: &Connection, range: &str, since: i64, now: i64) -> Result<CiH
     Ok(CiHistory {
         range: range.into(),
         since_ms: since,
+        oldest_sample_ms: db.query_row("SELECT min(ts_ms) FROM ci_samples", [], |r| r.get(0))?,
         samples,
         job_windows,
     })

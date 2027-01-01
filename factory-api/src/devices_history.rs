@@ -21,7 +21,11 @@ pub struct DeviceHistory {
     pub device_id: String,
     pub range: String,
     pub generated_at_ms: i64,
+    /// Raw buckets for 1h; hourly rollups for 24h, 7d and 30d (at most 744 points).
     pub points: Vec<DevicePoint>,
+    /// Oldest hourly rollup stored for this device: history reaches back this far.
+    /// Null before the first sample.
+    pub hourly_since_ms: Option<i64>,
     /// factory-gpu host monitoring (pressure, journal error rate, Ollama latency, runner
     /// state), kept in memory only: at most the last 24 h and empty after a factory-api
     /// restart. Ranges past 1 h are bucketed to about 360 points. Empty for remote devices.
@@ -224,7 +228,14 @@ pub fn retain(db: &mut Connection, now: i64) -> Result<usize> {
 }
 
 pub const RAW_HISTORY_SQL: &str = "SELECT MIN(ts_ms),COUNT(*),MIN(cpu_percent),AVG(cpu_percent),MAX(cpu_percent),MIN(memory_used_bytes),AVG(memory_used_bytes),MAX(memory_used_bytes),MIN(load1),AVG(load1),MAX(load1),MIN(disk_read_bps),AVG(disk_read_bps),MAX(disk_read_bps),MIN(disk_write_bps),AVG(disk_write_bps),MAX(disk_write_bps),MIN(net_rx_bps),AVG(net_rx_bps),MAX(net_rx_bps),MIN(net_tx_bps),AVG(net_tx_bps),MAX(net_tx_bps),MIN(cpu_temp_c),AVG(cpu_temp_c),MAX(cpu_temp_c) FROM device_samples INDEXED BY sqlite_autoindex_device_samples_1 WHERE device_id=?1 AND ts_ms>=?2 AND ts_ms<=?3 GROUP BY (ts_ms-?2)/?4 ORDER BY (ts_ms-?2)/?4";
-pub const HOURLY_HISTORY_SQL: &str = "SELECT ts_ms,sample_count,cpu_min,cpu_avg,cpu_max,mem_min,mem_avg,mem_max,load_min,load_avg,load_max,read_min,read_avg,read_max,write_min,write_avg,write_max,rx_min,rx_avg,rx_max,tx_min,tx_avg,tx_max,temp_min,temp_avg,temp_max FROM device_rollup_hourly INDEXED BY sqlite_autoindex_device_rollup_hourly_1 WHERE device_id=?1 AND ts_ms>=?2 AND ts_ms<=?3 ORDER BY ts_ms LIMIT 720";
+pub const HOURLY_HISTORY_SQL: &str = "SELECT ts_ms,sample_count,cpu_min,cpu_avg,cpu_max,mem_min,mem_avg,mem_max,load_min,load_avg,load_max,read_min,read_avg,read_max,write_min,write_avg,write_max,rx_min,rx_avg,rx_max,tx_min,tx_avg,tx_max,temp_min,temp_avg,temp_max FROM device_rollup_hourly INDEXED BY sqlite_autoindex_device_rollup_hourly_1 WHERE device_id=?1 AND ts_ms>=?2 AND ts_ms<=?3 ORDER BY ts_ms LIMIT 744";
+
+pub const HOURLY_SINCE_SQL: &str = "SELECT MIN(ts_ms) FROM device_rollup_hourly WHERE device_id=?1";
+
+/// The device's oldest hourly rollup: how far back its history reaches.
+pub fn hourly_since(db: &Connection, device_id: &str) -> Result<Option<i64>> {
+    Ok(db.query_row(HOURLY_SINCE_SQL, [device_id], |row| row.get(0))?)
+}
 
 pub fn history(
     db: &Connection,
@@ -400,6 +411,18 @@ mod tests {
     }
 
     #[test]
+    fn thirty_days_of_hourly_rollups_end_at_the_newest_hour() {
+        let db = db();
+        db.execute_batch("WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<799) INSERT INTO device_rollup_hourly(device_id, ts_ms, sample_count, cpu_avg) SELECT 'factory-gpu', x*3600000, 1, x FROM n;").unwrap();
+        // 30 days from mid-hour: 721 hours touch the window, the newest one included.
+        let now = 799 * HOUR_MS + 1_800_000;
+        let points = history(&db, "factory-gpu", now - 720 * HOUR_MS, now, false).unwrap();
+        assert_eq!(points.len(), 721);
+        assert_eq!(points.last().unwrap().ts_ms, 799 * HOUR_MS);
+        assert_eq!(points[0].ts_ms, 79 * HOUR_MS);
+    }
+
+    #[test]
     fn history_query_plans_use_indexes_and_cap_points() {
         let db = db();
         db.execute_batch("WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<8000) INSERT INTO device_samples(device_id, ts_ms, cpu_percent) SELECT 'factory-gpu', x*10000, x%17 FROM n; INSERT INTO device_rollup_hourly(device_id, ts_ms, sample_count, cpu_min, cpu_avg, cpu_max) SELECT 'factory-gpu', ts_ms, 1, cpu_percent, cpu_percent, cpu_percent FROM device_samples WHERE ts_ms%3600000=0; ANALYZE;").unwrap();
@@ -407,7 +430,9 @@ mod tests {
         assert!(raw.len() <= 720);
         assert!(raw.iter().map(|point| point.sample_count).sum::<i64>() > 0);
         let hourly = history(&db, "factory-gpu", 0, 8 * DAY_MS, false).unwrap();
-        assert!(hourly.len() <= 720);
+        assert!(hourly.len() <= 744);
+        assert_eq!(hourly_since(&db, "factory-gpu").unwrap(), Some(0));
+        assert_eq!(hourly_since(&db, "factory-console").unwrap(), None);
         assert_eq!(latest_ts(&db, "factory-gpu").unwrap(), Some(8000 * 10000));
         assert_eq!(latest_ts(&db, "factory-console").unwrap(), None);
         let cases: Vec<(&str, Vec<rusqlite::types::Value>, &str, bool)> = vec![
@@ -426,6 +451,12 @@ mod tests {
                 LATEST_SQL,
                 vec!["factory-gpu".to_string().into()],
                 "device_samples",
+                false,
+            ),
+            (
+                HOURLY_SINCE_SQL,
+                vec!["factory-gpu".to_string().into()],
+                "device_rollup_hourly",
                 false,
             ),
             (

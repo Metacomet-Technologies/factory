@@ -65,9 +65,11 @@ cache, installs packages, or changes settings.
 hourly min, avg, and max. A raw row is deleted only after its hour's rollup is
 committed, and only in batches of 1000. Hourly rows stay.
 
-`GET /v1/devices/factory-gpu/history?range=1h|24h|7d` returns at most 720
-points. The 1 hour range buckets raw rows. The longer ranges read hourly
-rollups. Missing hours are left empty.
+`GET /v1/devices/factory-gpu/history?range=1h|24h|7d|30d` returns at most 720
+raw buckets for 1 hour and at most 744 hourly points otherwise. The 1 hour range
+buckets raw rows. The longer ranges read hourly rollups, so `30d` reaches back as
+far as rollups exist; `hourly_since_ms` is the oldest one. Missing hours are left
+empty.
 
 ## Schema
 
@@ -110,7 +112,7 @@ without an NVMe counter omits that field. It is not a SMART health threshold.
 
 - `GET /v1/devices`
 - `GET /v1/devices/factory-gpu`
-- `GET /v1/devices/factory-gpu/history?range=1h|24h|7d`
+- `GET /v1/devices/factory-gpu/history?range=1h|24h|7d|30d`
 - `GET /v1/devices/{device_id}` and `/history` for an enrolled remote device,
   or `factory-kvm`
 - `POST /v1/devices/{device_id}/samples` (remote devices, bearer token)

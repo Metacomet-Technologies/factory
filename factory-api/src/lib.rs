@@ -625,16 +625,18 @@ impl AppState {
         }
     }
     /// Meter's stored extended GPU readings and sampler health. Flags always come
-    /// from raw readings (1h, else 24h); the 7d chart reads meter's hourly points.
+    /// from raw readings (1h, else 24h); the 7d and 30d charts read meter's hourly
+    /// points.
     pub async fn gpu_details(&self, range: &str, since: i64) -> Option<gpu::GpuDetails> {
         let meter_range = if range == "1h" { "1h" } else { "24h" };
         let history_path = format!("/meter/gpu/details/history?range={meter_range}");
-        let hourly_path = (range == "7d").then_some("/meter/gpu/details/history?range=7d");
+        let hourly_path = matches!(range, "7d" | "30d")
+            .then(|| format!("/meter/gpu/details/history?range={range}"));
         let (latest, history, hourly) = tokio::join!(
             self.get::<shared::GpuDetailsResponse>("/meter/gpu/details"),
             self.get::<Vec<shared::GpuDetail>>(&history_path),
             async {
-                match hourly_path {
+                match &hourly_path {
                     Some(path) => self.get::<Vec<shared::GpuDetail>>(path).await.map(Some),
                     None => Ok(None),
                 }
@@ -656,6 +658,7 @@ impl AppState {
             flags: gpu::flags(&history, now),
             history: gpu::history(hourly.as_ref().unwrap_or(&history), since, now - since),
             history_since_ms: latest.history_since_ms,
+            samples_since_ms: latest.samples_since_ms,
         })
     }
     pub async fn pricing(&self) -> Result<Pricing> {

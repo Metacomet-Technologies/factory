@@ -720,9 +720,14 @@ async fn ingest_semantics_history_and_restart() {
     let (_, gpu) = api.get("/v1/devices/factory-gpu/history?range=1h").await;
     assert_eq!(gpu["points"], json!([]));
     let (status, _) = api
-        .get("/v1/devices/factory-console/history?range=30d")
+        .get("/v1/devices/factory-console/history?range=365d")
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, month) = api
+        .get("/v1/devices/factory-console/history?range=30d")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(month["hourly_since_ms"].as_i64().is_some());
     api.server.abort();
     first.db.close().await.unwrap();
 
@@ -783,11 +788,11 @@ async fn remote_views_go_stale_and_reads_keep_their_budgets() {
         scope.counts().data
     );
 
-    // Reads: list and current from memory, history in one statement.
+    // Reads: list and current from memory, history and its oldest hour in two statements.
     for (path, budget) in [
         ("/v1/devices", 0),
         ("/v1/devices/factory-console", 0),
-        ("/v1/devices/factory-console/history?range=24h", 1),
+        ("/v1/devices/factory-console/history?range=24h", 2),
     ] {
         let scope = factory_db::Scope::default();
         let api = serve_scoped(state.clone(), scope.clone()).await;

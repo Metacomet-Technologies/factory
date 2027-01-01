@@ -522,6 +522,14 @@
             },
             "type": "array"
           },
+          "oldest_sample_ms": {
+            "description": "Oldest queue sample still stored (kept 30 days): how far back `samples` reach.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "range": {
             "type": "string"
           },
@@ -2364,6 +2372,14 @@
             "format": "int64",
             "type": "integer"
           },
+          "hourly_since_ms": {
+            "description": "Oldest hourly rollup stored for this device: history reaches back this far.\nNull before the first sample.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "kvm": {
             "description": "factory-kvm kvmd samples (temperature, memory, throttling flags), one a minute,\nin memory only like `monitoring`: at most 24 h, empty after a restart. Ranges\npast 1 h are bucketed to about 360 points. Empty for every other device.",
             "items": {
@@ -2425,6 +2441,7 @@
             ]
           },
           "points": {
+            "description": "Raw buckets for 1h; hourly rollups for 24h, 7d and 30d (at most 744 points).",
             "items": {
               "$ref": "#/components/schemas/DevicePoint"
             },
@@ -3415,7 +3432,7 @@
             "type": "array"
           },
           "history": {
-            "description": "Read from meter's database, so it survives restarts. 1h and 24h use raw\nreadings (meter keeps them 7 days); 24h is bucketed to about 360 points.\n7d uses meter's hourly summaries (kept indefinitely), one point per hour\nwith `ts_ms` at the hour start.",
+            "description": "Read from meter's database, so it survives restarts. 1h and 24h use raw\nreadings (meter keeps them 7 days); 24h is bucketed to about 360 points.\n7d and 30d use meter's hourly summaries (kept indefinitely), one point per\nhour with `ts_ms` at the hour start.",
             "items": {
               "$ref": "#/components/schemas/GpuDetailPoint"
             },
@@ -3436,6 +3453,14 @@
             },
             "type": [
               "array",
+              "null"
+            ]
+          },
+          "samples_since_ms": {
+            "description": "Oldest basic GPU sample meter stores (hourly summaries included): how far\nback `/v1/gpu` history reaches. Null before the first sample.",
+            "format": "int64",
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -8174,7 +8199,7 @@
         "operationId": "ci_history",
         "parameters": [
           {
-            "description": "1h, 24h (default), 7d",
+            "description": "1h, 24h (default), 7d, 30d (queue samples are kept 30 days; oldest_sample_ms says how far back they reach)",
             "in": "query",
             "name": "range",
             "required": false,
@@ -8270,7 +8295,7 @@
         "operationId": "device_history",
         "parameters": [
           {
-            "description": "1h (default), 24h, or 7d",
+            "description": "1h (default), 24h, 7d, or 30d. 24h and longer read the hourly rollups, kept indefinitely; hourly_since_ms says how far back they reach.",
             "in": "query",
             "name": "range",
             "required": false,
@@ -8366,7 +8391,7 @@
             }
           },
           {
-            "description": "1h (default), 24h, or 7d",
+            "description": "1h (default), 24h, 7d, or 30d. 24h and longer read the hourly rollups, kept indefinitely; hourly_since_ms says how far back they reach.",
             "in": "query",
             "name": "range",
             "required": false,
@@ -8703,7 +8728,7 @@
         "operationId": "gpu",
         "parameters": [
           {
-            "description": "1h (default), 24h, 7d",
+            "description": "1h (default), 24h, 7d, 30d. 30d is hourly before meter's 7-day raw retention; details.samples_since_ms says how far back meter's history reaches.",
             "in": "query",
             "name": "range",
             "required": false,

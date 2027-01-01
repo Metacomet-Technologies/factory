@@ -21,7 +21,8 @@ Slack alert, `ci:stuck_queue` ([alerts](alerts.md#alerts)).
 3. factory-api reads `ci.json` every 15 s, merges runner unit health from host
    monitoring and the factory-mac agent, and records jobs and queue samples in
    `ci.db` next to `requests.db`. `GET /v1/ci` serves the current view and
-   `GET /v1/ci/history` the queue and busy-runner series.
+   `GET /v1/ci/history?range=1h|24h|7d|30d` the queue and busy-runner series
+   (queue samples are kept 30 days; `oldest_sample_ms` is the first one).
 
 factory-api never reads the GitHub App key.
 

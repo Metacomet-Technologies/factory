@@ -136,11 +136,11 @@ fn range(request: &Request<Body>, gpu: bool) -> Result<(String, i64), String> {
         (true, "1h") => 1,
         (_, "24h") => 24,
         (_, "7d") => 168,
-        (false, "30d") => 720,
+        (_, "30d") => 720,
         (false, "365d") => 8760,
         _ => {
             return Err(if gpu {
-                "range must be 1h, 24h, or 7d"
+                "range must be 1h, 24h, 7d, or 30d"
             } else {
                 "range must be 24h, 7d, 30d, or 365d"
             }
@@ -475,18 +475,19 @@ fn device_range(request: &Request<Body>) -> Result<(String, i64, i64, bool), Str
         "1h" => (1, true),
         "24h" => (24, false),
         "7d" => (168, false),
-        _ => return Err("range must be 1h, 24h, or 7d".into()),
+        "30d" => (720, false),
+        _ => return Err("range must be 1h, 24h, 7d, or 30d".into()),
     };
     let now = now_ms();
     Ok((range, now - hours * devices_history::HOUR_MS, now, raw))
 }
 
-#[utoipa::path(get, path="/v1/devices/factory-gpu/history", params(("range"=Option<String>, Query, description="1h (default), 24h, or 7d")), responses((status=200, description="OK", body=DeviceHistory),(status=400, description="Invalid request", body=ApiError),(status=404, description="Not found", body=ApiError)))]
+#[utoipa::path(get, path="/v1/devices/factory-gpu/history", params(("range"=Option<String>, Query, description="1h (default), 24h, 7d, or 30d. 24h and longer read the hourly rollups, kept indefinitely; hourly_since_ms says how far back they reach.")), responses((status=200, description="OK", body=DeviceHistory),(status=400, description="Invalid request", body=ApiError),(status=404, description="Not found", body=ApiError)))]
 async fn device_history(state: &AppState, request: Request<Body>) -> Response {
     history_for(state, devices::DEVICE_ID, request).await
 }
 
-#[utoipa::path(get, path="/v1/devices/{device_id}/history", params(("device_id"=String, Path), ("range"=Option<String>, Query, description="1h (default), 24h, or 7d")), responses((status=200, description="OK", body=DeviceHistory),(status=400, description="Invalid request", body=ApiError),(status=404, description="Not found", body=ApiError)))]
+#[utoipa::path(get, path="/v1/devices/{device_id}/history", params(("device_id"=String, Path), ("range"=Option<String>, Query, description="1h (default), 24h, 7d, or 30d. 24h and longer read the hourly rollups, kept indefinitely; hourly_since_ms says how far back they reach.")), responses((status=200, description="OK", body=DeviceHistory),(status=400, description="Invalid request", body=ApiError),(status=404, description="Not found", body=ApiError)))]
 async fn remote_device_history(
     state: &AppState,
     device_id: &str,
@@ -505,7 +506,10 @@ async fn history_for(state: &AppState, device_id: &str, request: Request<Body>) 
         .db
         .requests
         .read(&state.query_scope, move |db| {
-            devices_history::history(db, &id, since, now, raw)
+            Ok((
+                devices_history::history(db, &id, since, now, raw)?,
+                devices_history::hourly_since(db, &id)?,
+            ))
         })
         .await;
     let (monitoring, monitoring_since_ms) = if device_id == devices::DEVICE_ID {
@@ -522,11 +526,12 @@ async fn history_for(state: &AppState, device_id: &str, request: Request<Body>) 
         state.remote.platform_history(device_id, since, now - since);
     let (macos, macos_since_ms) = state.remote.macos_history(device_id, since, now - since);
     match points {
-        Ok(points) => Json(DeviceHistory {
+        Ok((points, hourly_since_ms)) => Json(DeviceHistory {
             device_id: device_id.into(),
             range,
             generated_at_ms: now,
             points,
+            hourly_since_ms,
             monitoring,
             monitoring_since_ms,
             kvm,
@@ -1130,7 +1135,7 @@ fn stream(
 async fn usage(state: &AppState, range: String, since: i64) -> Response {
     response(state.usage(range, since).await)
 }
-#[utoipa::path(get, path="/v1/gpu", params(("range"=Option<String>, Query, description="1h (default), 24h, 7d")), responses((status=200, description="OK", body=Gpu),(status=400, description="Invalid request", body=ApiError)))]
+#[utoipa::path(get, path="/v1/gpu", params(("range"=Option<String>, Query, description="1h (default), 24h, 7d, 30d. 30d is hourly before meter's 7-day raw retention; details.samples_since_ms says how far back meter's history reaches.")), responses((status=200, description="OK", body=Gpu),(status=400, description="Invalid request", body=ApiError)))]
 async fn gpu(state: &AppState, range: &str, since: i64) -> Response {
     Json(state.gpu(range, since).await).into_response()
 }
@@ -1161,7 +1166,7 @@ async fn ci(state: &AppState) -> Json<crate::ci::CiView> {
 }
 /// Queue and runner counts per collector snapshot, and the windows of jobs that ran on
 /// factory hosts, for overlaying on their resource charts.
-#[utoipa::path(get, path="/v1/ci/history", params(("range"=Option<String>, Query, description="1h, 24h (default), 7d")), responses((status=200, description="OK", body=crate::ci::CiHistory),(status=400, description="Invalid request", body=ApiError),(status=500, description="Internal error", body=ApiError)))]
+#[utoipa::path(get, path="/v1/ci/history", params(("range"=Option<String>, Query, description="1h, 24h (default), 7d, 30d (queue samples are kept 30 days; oldest_sample_ms says how far back they reach)")), responses((status=200, description="OK", body=crate::ci::CiHistory),(status=400, description="Invalid request", body=ApiError),(status=500, description="Internal error", body=ApiError)))]
 async fn ci_history(state: &AppState, request: Request<Body>) -> Response {
     let Ok(Query(query)) = Query::<RangeQuery>::try_from_uri(request.uri()) else {
         return error(StatusCode::BAD_REQUEST, "invalid_range", "malformed query");
@@ -1171,11 +1176,12 @@ async fn ci_history(state: &AppState, request: Request<Body>) -> Response {
         "1h" => 1,
         "24h" => 24,
         "7d" => 168,
+        "30d" => 720,
         _ => {
             return error(
                 StatusCode::BAD_REQUEST,
                 "invalid_range",
-                "range must be 1h, 24h, or 7d",
+                "range must be 1h, 24h, 7d, or 30d",
             );
         }
     };
@@ -1465,7 +1471,16 @@ mod tests {
             .unwrap();
         assert_eq!(history["samples"][0]["runners_busy"], 1);
         assert_eq!(history["job_windows"][0]["local_runner"], "factory-linux");
-        let bad = reqwest::get(format!("{url}/v1/ci/history?range=30d"))
+        assert!(history["oldest_sample_ms"].as_i64().is_some());
+        let month = reqwest::get(format!("{url}/v1/ci/history?range=30d"))
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(month["range"], "30d");
+        assert_eq!(month["samples"][0]["runners_busy"], 1);
+        let bad = reqwest::get(format!("{url}/v1/ci/history?range=365d"))
             .await
             .unwrap();
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
@@ -1530,13 +1545,16 @@ mod tests {
             .unwrap();
         assert_eq!(kvm.status(), StatusCode::NOT_FOUND);
         let range = client
-            .get(format!("{url}/v1/devices/factory-gpu/history?range=30d"))
+            .get(format!("{url}/v1/devices/factory-gpu/history?range=365d"))
             .send()
             .await
             .unwrap();
         assert_eq!(range.status(), StatusCode::BAD_REQUEST);
         let body: serde_json::Value = range.json().await.unwrap();
-        assert_eq!(body["error"]["message"], "range must be 1h, 24h, or 7d");
+        assert_eq!(
+            body["error"]["message"],
+            "range must be 1h, 24h, 7d, or 30d"
+        );
         server.abort();
     }
 }

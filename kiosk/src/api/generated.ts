@@ -681,6 +681,11 @@ export interface components {
     /** @description `GET /v1/ci/history`. */
     CiHistory: {
       job_windows: components["schemas"]["CiJobWindow"][];
+      /**
+       * Format: int64
+       * @description Oldest queue sample still stored (kept 30 days): how far back `samples` reach.
+       */
+      oldest_sample_ms?: number | null;
       range: string;
       /** @description Queue and runner counts, at most 360 points (bucket maximums past 6 h). */
       samples: components["schemas"]["CiSample"][];
@@ -1510,6 +1515,12 @@ export interface components {
       /** Format: int64 */
       generated_at_ms: number;
       /**
+       * Format: int64
+       * @description Oldest hourly rollup stored for this device: history reaches back this far.
+       *     Null before the first sample.
+       */
+      hourly_since_ms?: number | null;
+      /**
        * @description factory-kvm kvmd samples (temperature, memory, throttling flags), one a minute,
        *     in memory only like `monitoring`: at most 24 h, empty after a restart. Ranges
        *     past 1 h are bucketed to about 360 points. Empty for every other device.
@@ -1556,6 +1567,7 @@ export interface components {
        * @description Oldest platform sample still held.
        */
       platform_since_ms?: number | null;
+      /** @description Raw buckets for 1h; hourly rollups for 24h, 7d and 30d (at most 744 points). */
       points: components["schemas"]["DevicePoint"][];
       range: string;
     };
@@ -1861,8 +1873,8 @@ export interface components {
       /**
        * @description Read from meter's database, so it survives restarts. 1h and 24h use raw
        *     readings (meter keeps them 7 days); 24h is bucketed to about 360 points.
-       *     7d uses meter's hourly summaries (kept indefinitely), one point per hour
-       *     with `ts_ms` at the hour start.
+       *     7d and 30d use meter's hourly summaries (kept indefinitely), one point per
+       *     hour with `ts_ms` at the hour start.
        */
       history: components["schemas"]["GpuDetailPoint"][];
       /**
@@ -1872,6 +1884,12 @@ export interface components {
       history_since_ms?: number | null;
       /** @description Compute processes and their GPU memory; null when nvidia-smi could not list them. */
       processes?: components["schemas"]["GpuProcess"][] | null;
+      /**
+       * Format: int64
+       * @description Oldest basic GPU sample meter stores (hourly summaries included): how far
+       *     back `/v1/gpu` history reaches. Null before the first sample.
+       */
+      samples_since_ms?: number | null;
       /** @description The meter sampler's health and GPU PCI presence. */
       status: components["schemas"]["GpuSamplerStatus"];
     };
@@ -3421,7 +3439,7 @@ export interface operations {
   ci_history: {
     parameters: {
       query?: {
-        /** @description 1h, 24h (default), 7d */
+        /** @description 1h, 24h (default), 7d, 30d (queue samples are kept 30 days; oldest_sample_ms says how far back they reach) */
         range?: string;
       };
       header?: never;
@@ -3511,7 +3529,7 @@ export interface operations {
   device_history: {
     parameters: {
       query?: {
-        /** @description 1h (default), 24h, or 7d */
+        /** @description 1h (default), 24h, 7d, or 30d. 24h and longer read the hourly rollups, kept indefinitely; hourly_since_ms says how far back they reach. */
         range?: string;
       };
       header?: never;
@@ -3583,7 +3601,7 @@ export interface operations {
   remote_device_history: {
     parameters: {
       query?: {
-        /** @description 1h (default), 24h, or 7d */
+        /** @description 1h (default), 24h, 7d, or 30d. 24h and longer read the hourly rollups, kept indefinitely; hourly_since_ms says how far back they reach. */
         range?: string;
       };
       header?: never;
@@ -3848,7 +3866,7 @@ export interface operations {
   gpu: {
     parameters: {
       query?: {
-        /** @description 1h (default), 24h, 7d */
+        /** @description 1h (default), 24h, 7d, 30d. 30d is hourly before meter's 7-day raw retention; details.samples_since_ms says how far back meter's history reaches. */
         range?: string;
       };
       header?: never;
