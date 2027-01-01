@@ -64,6 +64,9 @@ struct Args {
     backup_status: PathBuf,
     #[arg(long, env = "FACTORY_API_DEPLOY_STATUS", default_value = alerts::DEFAULT_DEPLOY_STATUS)]
     deploy_status: PathBuf,
+    /// factory-deploy's log of healthy component deploys, read for chart markers.
+    #[arg(long, env = "FACTORY_API_DEPLOY_LOG", default_value = factory_api::deploys::DEFAULT_LOG)]
+    deploy_log: PathBuf,
     /// Ollama itself, behind meter's proxy; the host collector times its /api/tags.
     #[arg(long, env = "FACTORY_API_OLLAMA_URL", default_value = factory_api::host::DEFAULT_OLLAMA_URL)]
     ollama_url: String,
@@ -225,6 +228,7 @@ async fn main() -> anyhow::Result<()> {
     state.disable_pricing_collector = args.disable_pricing_collector;
     state.backup_status = args.backup_status;
     state.deploy_status = args.deploy_status;
+    state.deploy_log = args.deploy_log;
     state.devices_root = args.devices_root;
     state.ollama_url = args.ollama_url.trim_end_matches('/').into();
     state.reboot_status = args.reboot_status;
@@ -241,6 +245,11 @@ async fn main() -> anyhow::Result<()> {
             state.deploy_status = state
                 .devices_root
                 .join(alerts::DEFAULT_DEPLOY_STATUS.trim_start_matches('/'));
+        }
+        if state.deploy_log == std::path::Path::new(factory_api::deploys::DEFAULT_LOG) {
+            state.deploy_log = state
+                .devices_root
+                .join(factory_api::deploys::DEFAULT_LOG.trim_start_matches('/'));
         }
         if state.reboot_status == std::path::Path::new(devices::DEFAULT_REBOOT_STATUS) {
             state.reboot_status = state

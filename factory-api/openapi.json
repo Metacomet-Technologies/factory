@@ -2454,6 +2454,62 @@
         ],
         "type": "object"
       },
+      "DeployEvent": {
+        "description": "One component that passed its health probes at a commit.",
+        "properties": {
+          "component": {
+            "description": "A deploy/components.conf name, such as factory-api or kiosk.",
+            "type": "string"
+          },
+          "deployed_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "sha": {
+            "description": "The full commit SHA.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "component",
+          "sha",
+          "deployed_at_ms"
+        ],
+        "type": "object"
+      },
+      "Deploys": {
+        "description": "`GET /v1/deploys`.",
+        "properties": {
+          "events": {
+            "description": "Oldest first.",
+            "items": {
+              "$ref": "#/components/schemas/DeployEvent"
+            },
+            "type": "array"
+          },
+          "history_since_ms": {
+            "description": "Oldest stored deploy: no deploy before it is known.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "range": {
+            "type": "string"
+          },
+          "since_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "range",
+          "since_ms",
+          "events"
+        ],
+        "type": "object"
+      },
       "DerivedData": {
         "description": "Size of the CI user's `~/Library/Developer/Xcode/DerivedData`.",
         "properties": {
@@ -8469,6 +8525,56 @@
           }
         },
         "summary": "Queue and runner counts per collector snapshot, and the windows of jobs that ran on\nfactory hosts, for overlaying on their resource charts.",
+        "tags": []
+      }
+    },
+    "/v1/deploys": {
+      "get": {
+        "operationId": "deploys",
+        "parameters": [
+          {
+            "description": "1h, 24h, 7d (default) or 30d",
+            "in": "query",
+            "name": "range",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deploys"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Healthy component deploys on factory-gpu (component, commit, time), oldest first, from\nfactory-deploy's log, for chart markers. History starts when factory-deploy first\nlogged a deploy (`history_since_ms`).",
         "tags": []
       }
     },

@@ -80,6 +80,27 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/deploys": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Healthy component deploys on factory-gpu (component, commit, time), oldest first, from
+     *     factory-deploy's log, for chart markers. History starts when factory-deploy first
+     *     logged a deploy (`history_since_ms`).
+     */
+    get: operations["deploys"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/devices": {
     parameters: {
       query?: never;
@@ -1585,6 +1606,28 @@ export interface components {
       observed_at_ms: number;
       /** Format: int64 */
       size_bytes?: number | null;
+    };
+    /** @description One component that passed its health probes at a commit. */
+    DeployEvent: {
+      /** @description A deploy/components.conf name, such as factory-api or kiosk. */
+      component: string;
+      /** Format: int64 */
+      deployed_at_ms: number;
+      /** @description The full commit SHA. */
+      sha: string;
+    };
+    /** @description `GET /v1/deploys`. */
+    Deploys: {
+      /** @description Oldest first. */
+      events: components["schemas"]["DeployEvent"][];
+      /**
+       * Format: int64
+       * @description Oldest stored deploy: no deploy before it is known.
+       */
+      history_since_ms?: number | null;
+      range: string;
+      /** Format: int64 */
+      since_ms: number;
     };
     /** @description Size of the CI user's `~/Library/Developer/Xcode/DerivedData`. */
     DerivedData: {
@@ -3599,6 +3642,47 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["CiHistory"];
+        };
+      };
+      /** @description Invalid request */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Internal error */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+    };
+  };
+  deploys: {
+    parameters: {
+      query?: {
+        /** @description 1h, 24h, 7d (default) or 30d */
+        range?: string;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description OK */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["Deploys"];
         };
       };
       /** @description Invalid request */

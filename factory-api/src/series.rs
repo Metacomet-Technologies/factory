@@ -33,6 +33,11 @@ pub fn initialize(db: &mut Connection) -> Result<()> {
                 sql: crate::filesystem_history::SCHEMA,
                 checksum: 0xeef9611a8bc6b24f,
             },
+            Migration {
+                version: 3,
+                sql: crate::deploys::SCHEMA,
+                checksum: 0x869d7bd9bb560353,
+            },
         ],
         None,
         |_, _| Ok(()),

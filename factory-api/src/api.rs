@@ -230,6 +230,7 @@ async fn dispatch(State(mut state): State<AppState>, request: Request<Body>) -> 
             | "/v1/ci"
             | "/v1/ci/history"
             | "/v1/ci/daily"
+            | "/v1/deploys"
             | "/v1/pricing"
             | "/v1/pricing/refresh"
             | "/v1/alerts"
@@ -284,6 +285,7 @@ async fn dispatch(State(mut state): State<AppState>, request: Request<Body>) -> 
         "/v1/ci" => ci(&state).await.into_response(),
         "/v1/ci/history" => ci_history(&state, request).await,
         "/v1/ci/daily" => ci_daily(&state, request).await,
+        "/v1/deploys" => deploys(&state, request).await,
         "/openapi.json" => Json(ApiDoc::openapi()).into_response(),
         "/v1/stream" => stream(&state).into_response(),
         "/v1/gpu" => match range(&request, true) {
@@ -1235,6 +1237,40 @@ async fn ci_history(state: &AppState, request: Request<Body>) -> Response {
             .await,
     )
 }
+/// Healthy component deploys on factory-gpu (component, commit, time), oldest first, from
+/// factory-deploy's log, for chart markers. History starts when factory-deploy first
+/// logged a deploy (`history_since_ms`).
+#[utoipa::path(get, path="/v1/deploys", params(("range"=Option<String>, Query, description="1h, 24h, 7d (default) or 30d")), responses((status=200, description="OK", body=crate::deploys::Deploys),(status=400, description="Invalid request", body=ApiError),(status=500, description="Internal error", body=ApiError)))]
+async fn deploys(state: &AppState, request: Request<Body>) -> Response {
+    let Ok(Query(query)) = Query::<RangeQuery>::try_from_uri(request.uri()) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_range", "malformed query");
+    };
+    let range = query.range.unwrap_or_else(|| "7d".into());
+    let hours = match range.as_str() {
+        "1h" => 1,
+        "24h" => 24,
+        "7d" => 168,
+        "30d" => 720,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "invalid_range",
+                "range must be 1h, 24h, 7d, or 30d",
+            );
+        }
+    };
+    let now = now_ms();
+    let since = now - hours * 3_600_000;
+    response(
+        state
+            .db
+            .history
+            .read(&state.query_scope, move |db| {
+                crate::deploys::list(db, &range, since, now)
+            })
+            .await,
+    )
+}
 #[derive(serde::Deserialize)]
 struct DailyQuery {
     range: Option<String>,
@@ -1311,6 +1347,7 @@ async fn ci_daily(state: &AppState, request: Request<Body>) -> Response {
         ci,
         ci_history,
         ci_daily,
+        deploys,
         pricing,
         refresh,
         confirm_selection
@@ -1445,6 +1482,74 @@ mod tests {
             get("/v1/devices/factory-gpu").await["kvm"],
             serde_json::Value::Null
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn deploys_come_from_the_factory_deploy_log() {
+        let directory = tempfile::tempdir().unwrap();
+        pricing::migrate(directory.path().join("pricing.db")).unwrap();
+        let mut state = AppState::new(
+            "http://127.0.0.1:1".into(),
+            directory.path().join("requests.db"),
+            directory.path().join("pricing.db"),
+            crate::fleet::Config { nodes: vec![] },
+        )
+        .await
+        .unwrap();
+        state
+            .db
+            .clock_synchronized
+            .store(true, std::sync::atomic::Ordering::Release);
+        state.deploy_log = directory.path().join("deploys.jsonl");
+        // No log yet: no deploys and no warning.
+        state.collect_deploys().await;
+        let now = now_ms();
+        let sha = "00fcb01a1b2c3d4e5f60718293a4b5c6d7e8f901";
+        let line = |component: &str, at: i64| {
+            format!("{{\"component\":\"{component}\",\"sha\":\"{sha}\",\"deployed_at_ms\":{at}}}\n")
+        };
+        std::fs::write(
+            &state.deploy_log,
+            line("factory-api", now - 8 * 86_400_000)
+                + &line("factory-api", now - 60_000)
+                + &line("kiosk", now - 30_000),
+        )
+        .unwrap();
+        state.collect_deploys().await;
+        state.collect_deploys().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let week: serde_json::Value = reqwest::get(format!("{url}/v1/deploys"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(week["range"], "7d");
+        let events = week["events"].as_array().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| e["component"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["factory-api", "kiosk"]
+        );
+        assert_eq!(events[0]["sha"], sha);
+        assert_eq!(week["history_since_ms"], now - 8 * 86_400_000);
+        let month: serde_json::Value = reqwest::get(format!("{url}/v1/deploys?range=30d"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(month["events"].as_array().unwrap().len(), 3);
+        let bad = reqwest::get(format!("{url}/v1/deploys?range=365d"))
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
         server.abort();
     }
 

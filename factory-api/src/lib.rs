@@ -3,6 +3,7 @@ mod api;
 pub mod ci;
 pub mod costs;
 pub mod data;
+pub mod deploys;
 pub mod device_auth;
 pub mod devices;
 pub mod devices_history;
@@ -62,6 +63,8 @@ pub struct AppState {
     pub backup_status: PathBuf,
     /// Auto-deploy status file read by the alert engine.
     pub deploy_status: PathBuf,
+    /// factory-deploy's log of healthy component deploys, for chart markers.
+    pub deploy_log: PathBuf,
     pub devices_root: PathBuf,
     pub reboot_status: PathBuf,
     /// Ollama itself (not meter's proxy), timed with `/api/tags` by the host collector.
@@ -147,6 +150,7 @@ impl AppState {
             static_dir: "/var/lib/factory-api/kiosk".into(),
             backup_status: alerts::DEFAULT_BACKUP_STATUS.into(),
             deploy_status: alerts::DEFAULT_DEPLOY_STATUS.into(),
+            deploy_log: deploys::DEFAULT_LOG.into(),
             devices_root: PathBuf::from("/"),
             reboot_status: devices::DEFAULT_REBOOT_STATUS.into(),
             ollama_url: host::DEFAULT_OLLAMA_URL.into(),
@@ -939,6 +943,25 @@ impl AppState {
                 .await;
         }
     }
+    /// Copies new lines of factory-deploy's log into history.db; never on a request path.
+    pub async fn collect_deploys(&self) {
+        let path = self.deploy_log.clone();
+        let result = async {
+            let events = tokio::task::spawn_blocking(move || deploys::read_log(&path)).await??;
+            if events.is_empty() {
+                return Ok(0);
+            }
+            self.db
+                .write_history(&self.query_scope, move |db| deploys::record(db, &events))
+                .await
+        }
+        .await;
+        self.warning(
+            "deploys",
+            result.err().map(|e: anyhow::Error| e.to_string()),
+        )
+        .await;
+    }
     fn ci_store(&self) -> std::sync::MutexGuard<'_, ci::Store> {
         self.ci.lock().expect("ci store")
     }
@@ -1215,6 +1238,7 @@ impl AppState {
             "host",
             "kvm",
             "ci",
+            "deploys",
             "network",
             "speedtest",
             "pricing",
@@ -1311,6 +1335,7 @@ impl AppState {
                             "host" => state.collect_host().await,
                             "kvm" => state.collect_kvm().await,
                             "ci" => state.collect_ci().await,
+                            "deploys" => state.collect_deploys().await,
                             "clock" => {
                                 state.check_clock().await;
                             }
