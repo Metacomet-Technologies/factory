@@ -130,7 +130,7 @@ export function syncStatus(
   now: number,
 ): Assessment & { meter: string; agents: string } {
   const checks: Assessment[] = [];
-  let meter = "Meter in sync";
+  let meter = "Meter sync OK";
   if (alerts.error && !alerts.data) {
     meter = "Meter sync unknown";
     checks.push({ status: "unknown", reason: "alerts unavailable" });

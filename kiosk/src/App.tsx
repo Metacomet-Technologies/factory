@@ -22,6 +22,7 @@ import { UpsBadge, upsState } from "./components/ups";
 import UpsPage from "./components/ups-page";
 import DevicesPage from "./components/devices-page";
 import LlmPage from "./components/llm-page";
+import type { SyncSummary } from "./components/llm-summary";
 import NetworkPage from "./components/network-page";
 import CiPage from "./components/ci-page";
 import { CiSection } from "./components/ci";
@@ -198,20 +199,33 @@ export default function App() {
   const upsCurrent = live.upsAt > (ups.data?.generated_at_ms ?? 0) ? live.ups : ups.data?.current;
   const upsWarnings = ups.data?.warnings ?? (ups.error ? [ups.error] : []);
   const network = useApi("/v1/network", "", live.networkRevision + live.snapshotRevision);
-  // The overview's Requests card always reads the last 24 h and the week, whatever range /llm
-  // last chose; the 24 h read reuses `usage` while that is its range.
+  // The overview's Requests card and the /llm insight and volume bars always read the last
+  // 24 h, 7 days and (on /llm) 30 days, whatever range /llm last chose; a window reuses
+  // `usage` while that is its range.
+  const onLlm = path === "/llm";
   const usageOtherDay = useApi(
     "/v1/llm/usage",
     "?range=24h",
     live.pricingRevision + live.snapshotRevision,
-    { enabled: path === "/" && usageRange !== "24h" },
+    { enabled: (path === "/" || onLlm) && usageRange !== "24h" },
   );
   const usageDay = usageRange === "24h" ? usage : usageOtherDay;
-  const usageWeek = useApi("/v1/llm/usage", "?range=7d", live.snapshotRevision, {
-    enabled: path === "/",
-  });
+  const usageOtherWeek = useApi(
+    "/v1/llm/usage",
+    "?range=7d",
+    live.pricingRevision + live.snapshotRevision,
+    { enabled: (path === "/" || onLlm) && usageRange !== "7d" },
+  );
+  const usageWeek = usageRange === "7d" ? usage : usageOtherWeek;
+  const usageOtherMonth = useApi(
+    "/v1/llm/usage",
+    "?range=30d",
+    live.pricingRevision + live.snapshotRevision,
+    { enabled: onLlm && usageRange !== "30d" },
+  );
+  const usageMonth = usageRange === "30d" ? usage : usageOtherMonth;
   const alerts = useApi("/v1/alerts", "", live.snapshotRevision + live.fleetRevision, {
-    enabled: path === "/",
+    enabled: path === "/" || onLlm,
   });
   const pricing = useApi("/v1/pricing", "", live.pricingRevision + live.snapshotRevision);
   // The overview's CI tile; /ci reads its own copy.
@@ -250,8 +264,9 @@ export default function App() {
       : deviceCurrent.data;
   // Fleet tiles: one read per device at load and on reconnect (60 s fallback), then the
   // stream's frames. factory-gpu reuses the view above.
+  // /llm reads them too, for the agents' upload queues in its sync details.
   const tileIds =
-    path === "/"
+    path === "/" || onLlm
       ? (devices.data?.devices ?? [])
           .map((device) => device.device_id)
           .filter((id) => id !== "factory-gpu")
@@ -314,6 +329,20 @@ export default function App() {
       };
     });
   };
+  /** Meter sync and the agents' upload queues: the overview's Sync row and /llm's sync details. */
+  const syncSummary = (fleetMachines: Machine[], now: number): SyncSummary => {
+    const devices = fleetMachines.flatMap((machine) =>
+      machine.view?.ingest
+        ? [{ id: machine.id, view: machine.view, off: machine.assessment.status === "off" }]
+        : [],
+    );
+    return {
+      ...syncStatus(alerts, usageDay.data, devices, now),
+      laggingSince:
+        alerts.data?.active.find((alert) => alert.key === "meter:sync")?.opened_at_ms ?? null,
+      devices,
+    };
+  };
   const overview = (now: number) => {
     const fleetMachines = machines(now);
     const gpuAssessment = gpuStatus(gpu, live.gpu, alerts.data, now);
@@ -322,16 +351,7 @@ export default function App() {
     const upsAssessment = upsStatus(upsLabel, upsCurrent);
     const badge = networkBadge(freshStatus(network.data, now));
     const networkAssessment = networkStatus(network, badge);
-    const sync = syncStatus(
-      alerts,
-      usageDay.data,
-      fleetMachines.flatMap((machine) =>
-        machine.view?.ingest
-          ? [{ id: machine.id, view: machine.view, off: machine.assessment.status === "off" }]
-          : [],
-      ),
-      now,
-    );
+    const sync = syncSummary(fleetMachines, now);
     const llmAssessment = llmStatus(usageDay, pricing);
     const shared: [string, string, Assessment | null][] = [
       ["GPU", "/devices/factory-gpu", gpuAssessment],
@@ -493,14 +513,24 @@ export default function App() {
           )}
         </Clock>
       ) : path === "/llm" ? (
-        <LlmPage
-          usage={usage}
-          pricing={pricing}
-          range={usageRange}
-          setRange={setUsageRange}
-          requests={live.requests}
-          connected={live.connected}
-        />
+        <Clock>
+          {(now) => (
+            <LlmPage
+              usage={usage}
+              day={usageDay}
+              week={usageWeek}
+              month={usageMonth}
+              pricing={pricing}
+              health={health.data}
+              range={usageRange}
+              setRange={setUsageRange}
+              requests={live.requests}
+              connected={live.connected}
+              sync={syncSummary(machines(now), now)}
+              now={now}
+            />
+          )}
+        </Clock>
       ) : path === "/network" ? (
         <Clock>
           {(now) => <NetworkPage status={network} now={now} revision={live.snapshotRevision} />}

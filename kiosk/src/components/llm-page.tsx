@@ -1,21 +1,34 @@
-import { Activity, AlertTriangle, Gauge, Receipt } from "lucide-react";
+import { AlertTriangle, Gauge, Receipt } from "lucide-react";
 import { useState } from "react";
 import { apiUrl } from "../api/client";
 import type { Resource } from "../api/client";
-import type { ModelUsage, Pricing, Usage, UsageRange } from "../api/types";
-import { count, ms, number, usd } from "../lib/format";
+import type { Health, ModelUsage, Pricing, Usage, UsageRange } from "../api/types";
 import type { LiveState } from "../api/stream";
+import { count, ms, number, usd } from "../lib/format";
+import { busiestModel, requestsInsight } from "../lib/llm";
+import { llmStatus } from "../lib/verdict";
+import { LatencyCard, SyncPanel, VolumeCard, type SyncSummary } from "./llm-summary";
 import { ResourceState, TickerSection, Warnings } from "./sections";
 import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
 import { Button } from "./ui/button";
+import { Drilldown } from "./ui/drilldown";
 import { KeyValue } from "./ui/key-value";
+import { MetricGrid, MetricTile } from "./ui/metric-tile";
 import { PageHeader } from "./ui/page-header";
 import { Panel, Tile } from "./ui/panel";
 import { RangeToggle } from "./ui/range-toggle";
-import { Stat, StatGrid } from "./ui/stat";
+import { Stat } from "./ui/stat";
+import { StatusBadge } from "./ui/status-chip";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./ui/table";
 
 const ranges = ["24h", "7d", "30d"] as const;
+/** `syncStatus`'s meter sentence, as one word for the Meter sync tile. */
+const METER_WORD: Record<string, string> = {
+  "Meter sync OK": "OK",
+  "Sync lagging": "Lagging",
+  "Rebuilding request history": "Rebuilding",
+  "Meter sync unknown": "Unknown",
+};
 
 /**
  * Confirms a family's pending reference model. The API emits pricing.changed, so the banner
@@ -83,179 +96,293 @@ function ModelCards({ models }: { models: ModelUsage[] }) {
   );
 }
 
-/**
- * Full Local LLM details: totals, spend avoided per family, reference pricing state and the
- * per-model performance table, then the live request log. The overview only shows the
- * Requests card that links here.
- */
-export default function LlmPage({
+/** Pending reference models: an action, so it stays above the fold while one waits. */
+function PendingPricing({ pricing }: { pricing: Resource<Pricing> }) {
+  const pending = pricing.data?.families.filter((family) => family.pending) ?? [];
+  return pending.map((family) => (
+    <Alert className="pending" key={family.family}>
+      <AlertTriangle aria-hidden="true" />
+      <AlertTitle>New reference model available: {family.pending!.model_id}</AlertTitle>
+      <AlertDescription>
+        {family.family} · Spend avoided keeps pricing at {family.selected?.model_id ?? "no model"}{" "}
+        until you confirm.
+        <ConfirmPending family={family.family} model={family.pending!.model_id} />
+      </AlertDescription>
+    </Alert>
+  ));
+}
+
+function SpendPanel({
   usage,
   pricing,
   range,
-  setRange,
-  requests,
-  connected,
 }: {
   usage: Resource<Usage>;
   pricing: Resource<Pricing>;
   range: UsageRange;
-  setRange: (range: UsageRange) => void;
-  requests: LiveState["requests"];
-  connected: boolean;
 }) {
   const data = usage.data;
   return (
+    <Panel
+      title="Spend avoided"
+      subtitle={`Reference pricing · USD · last ${range}`}
+      icon={<Receipt />}
+      className="llm-spend"
+    >
+      {data && (
+        <div className="spend-grid">
+          {data.spend_avoided.map((family) => (
+            <Tile key={family.family} className="spend-card">
+              <h4>{family.family}</h4>
+              <Stat
+                label={null}
+                value={family.usd}
+                format={usd}
+                size="lg"
+                suffix="priced"
+                className="spend-stat"
+              />
+              {family.estimated_usd > 0 && (
+                <p className="spend-estimate">
+                  + {usd(family.estimated_usd)} estimated (pre-history)
+                </p>
+              )}
+              <p className="muted">
+                {family.unpriced_requests} unpriced · {family.model_id ?? "—"}
+              </p>
+            </Tile>
+          ))}
+        </div>
+      )}
+      {data && data.spend_avoided.length === 0 && (
+        <p className="empty">No spend-avoided estimates available.</p>
+      )}
+      <div className="pricing-state">
+        <ResourceState
+          resource={pricing}
+          empty={
+            pricing.data?.families.length === 0 ? "No reference pricing configured." : undefined
+          }
+        />
+        {pricing.data?.families.map((family) =>
+          family.selected == null || family.rates == null ? (
+            <p className="muted" key={family.family}>
+              {family.family} reference: {family.selected?.model_id ?? "—"} · rates:{" "}
+              {family.rates
+                ? `${usd(family.rates.input_per_mtok)} / ${usd(family.rates.output_per_mtok)} per Mtok`
+                : "—"}
+            </p>
+          ) : null,
+        )}
+        <Warnings warnings={pricing.data?.warnings ?? []} />
+      </div>
+    </Panel>
+  );
+}
+
+function ModelsPanel({ usage, range }: { usage: Resource<Usage>; range: UsageRange }) {
+  const data = usage.data;
+  return (
+    <Panel
+      title="Model performance"
+      subtitle={`Last ${range} · latency includes load; total load is also reported separately.`}
+      icon={<Gauge />}
+      className="llm-models"
+    >
+      {data &&
+        (data.models.length === 0 ? (
+          <p className="empty">No model requests in this range.</p>
+        ) : (
+          <>
+            <div className="model-table">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    {[
+                      "Model",
+                      "Requests",
+                      "Tokens in / out",
+                      "Prompt / gen tps",
+                      "p50 / p95",
+                      "Total load",
+                    ].map((label) => (
+                      <TableHead key={label}>{label}</TableHead>
+                    ))}
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {data.models.map((model) => (
+                    <TableRow key={model.model ?? "non-model"}>
+                      <TableCell className="font-medium">
+                        {model.model ?? "Non-model requests"}
+                      </TableCell>
+                      <TableCell>{count(model.requests)}</TableCell>
+                      <TableCell>
+                        {count(model.prompt_tokens)} / {count(model.output_tokens)}
+                      </TableCell>
+                      <TableCell>
+                        {number(model.avg_prompt_tps)} / {number(model.avg_gen_tps)}
+                      </TableCell>
+                      <TableCell>
+                        {ms(model.p50_latency_ms)} / {ms(model.p95_latency_ms)}
+                      </TableCell>
+                      <TableCell>{ms(model.total_load_ms)}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+            <ModelCards models={data.models} />
+          </>
+        ))}
+    </Panel>
+  );
+}
+
+/**
+ * Requests (Local LLM): status and the insight sentence, then requests, tokens, median
+ * latency, spend avoided and sync as tiles, request volume beside latency per model, and the
+ * live log, model table, pricing and sync details behind drill-downs. The range toggle picks
+ * the window for the tiles, latency and drill-downs; the insight always says 24 h and 7 days.
+ */
+export default function LlmPage({
+  usage,
+  day,
+  week,
+  month,
+  pricing,
+  health,
+  range,
+  setRange,
+  requests,
+  connected,
+  sync,
+  now,
+}: {
+  usage: Resource<Usage>;
+  day: Resource<Usage>;
+  week: Resource<Usage>;
+  month: Resource<Usage>;
+  pricing: Resource<Pricing>;
+  health: Health | null | undefined;
+  range: UsageRange;
+  setRange: (range: UsageRange) => void;
+  requests: LiveState["requests"];
+  connected: boolean;
+  sync: SyncSummary;
+  now: number;
+}) {
+  const data = usage.data;
+  const assessment = llmStatus(day, pricing);
+  const busiest = busiestModel(data);
+  const avoided = data ? data.spend_avoided.reduce((sum, family) => sum + family.usd, 0) : null;
+  const estimated = data
+    ? data.spend_avoided.reduce((sum, family) => sum + family.estimated_usd, 0)
+    : 0;
+  const span = range === "24h" ? "24 h" : range === "7d" ? "7 days" : "30 days";
+  return (
     <main id="main" className="dashboard llm-page">
       <PageHeader
-        eyebrow="Local LLM"
+        eyebrow="Requests"
         title="Local LLM · Usage & spend"
+        status={
+          assessment ? (
+            <StatusBadge assessment={assessment} now={now} subject="Local LLM" brief />
+          ) : undefined
+        }
+        insight={
+          requestsInsight({ day: day.data, week: week.data, meter: sync.meter }) || undefined
+        }
         aside={
-          <>
-            <RangeToggle value={range} options={ranges} onChange={setRange} label="Usage range" />
-          </>
+          <RangeToggle value={range} options={ranges} onChange={setRange} label="Usage range" />
         }
       />
-      <Panel
-        title="Totals"
-        subtitle={`Requests served in the last ${range}`}
-        icon={<Activity />}
-        index={0}
+      <ResourceState resource={usage} title="Usage unavailable" />
+      {data && (
+        <>
+          <MetricGrid columns={5}>
+            <MetricTile
+              label={`Requests ${range}`}
+              value={data.totals.requests}
+              format={count}
+              note={`last ${span}`}
+              now={now}
+            />
+            <MetricTile
+              label="Tokens in / out"
+              value={`${count(data.totals.prompt_tokens)} / ${count(data.totals.output_tokens)}`}
+              note={`last ${span}`}
+              now={now}
+            />
+            <MetricTile
+              label="Median latency"
+              value={busiest?.p50_latency_ms == null ? "—" : ms(busiest.p50_latency_ms)}
+              note={
+                busiest
+                  ? `${busiest.model} · p95 ${ms(busiest.p95_latency_ms)}`
+                  : "no requests in this window"
+              }
+              now={now}
+            />
+            <MetricTile
+              label="Spend avoided"
+              value={avoided}
+              format={usd}
+              note={estimated > 0 ? `+ ${usd(estimated)} estimated · last ${span}` : `last ${span}`}
+              now={now}
+            />
+            <MetricTile
+              label="Meter sync"
+              value={METER_WORD[sync.meter] ?? sync.meter}
+              assessment={sync}
+              note={sync.agents}
+              now={now}
+            />
+          </MetricGrid>
+          <Warnings warnings={data.warnings} />
+        </>
+      )}
+      <PendingPricing pricing={pricing} />
+      <div className="trend-pair">
+        <VolumeCard
+          windows={[
+            { label: "24 h", days: 1, resource: day },
+            { label: "7 days", days: 7, resource: week },
+            { label: "30 days", days: 30, resource: month },
+          ]}
+          lastRequestMs={requests[0]?.ts_ms ?? null}
+          now={now}
+        />
+        <LatencyCard usage={usage} range={span} />
+      </div>
+      <Drilldown
+        id="requests"
+        title="recent requests"
+        description="The live request log, newest first"
       >
-        <ResourceState resource={usage} />
-        {data && (
-          <>
-            <StatGrid columns={3}>
-              <Stat label="Requests" value={data.totals.requests} format={count} size="lg" />
-              <Stat label="Tokens in" value={data.totals.prompt_tokens} format={count} size="lg" />
-              <Stat label="Tokens out" value={data.totals.output_tokens} format={count} size="lg" />
-            </StatGrid>
-            <Warnings warnings={data.warnings} />
-          </>
-        )}
-      </Panel>
-      <Panel
-        title="Spend avoided"
-        subtitle="Reference pricing · USD"
-        icon={<Receipt />}
-        index={1}
-        className="llm-spend"
+        <TickerSection requests={requests} connected={connected} />
+      </Drilldown>
+      <Drilldown
+        id="models"
+        title="model performance"
+        description="Requests, tokens, throughput, latency and load per model"
       >
-        {data && (
-          <div className="spend-grid">
-            {data.spend_avoided.map((family) => (
-              <Tile key={family.family} className="spend-card">
-                <h4>{family.family}</h4>
-                <Stat
-                  label={null}
-                  value={family.usd}
-                  format={usd}
-                  size="lg"
-                  suffix="priced"
-                  className="spend-stat"
-                />
-                {family.estimated_usd > 0 && (
-                  <p className="spend-estimate">
-                    + {usd(family.estimated_usd)} estimated (pre-history)
-                  </p>
-                )}
-                <p className="muted">
-                  {family.unpriced_requests} unpriced · {family.model_id ?? "—"}
-                </p>
-              </Tile>
-            ))}
-          </div>
-        )}
-        {data && data.spend_avoided.length === 0 && (
-          <p className="empty">No spend-avoided estimates available.</p>
-        )}
-        <div className="pricing-state">
-          <ResourceState
-            resource={pricing}
-            empty={
-              pricing.data?.families.length === 0 ? "No reference pricing configured." : undefined
-            }
-          />
-          {pricing.data?.families.map((family) => (
-            <div key={family.family}>
-              {family.pending && (
-                <Alert className="pending">
-                  <AlertTriangle aria-hidden="true" />
-                  <AlertTitle>New reference model available: {family.pending.model_id}</AlertTitle>
-                  <AlertDescription>
-                    {family.family} · Spend avoided keeps pricing at{" "}
-                    {family.selected?.model_id ?? "no model"} until you confirm.
-                    <ConfirmPending family={family.family} model={family.pending.model_id} />
-                  </AlertDescription>
-                </Alert>
-              )}
-              {(family.selected == null || family.rates == null) && (
-                <p className="muted">
-                  {family.family} reference: {family.selected?.model_id ?? "—"} · rates:{" "}
-                  {family.rates
-                    ? `${usd(family.rates.input_per_mtok)} / ${usd(family.rates.output_per_mtok)} per Mtok`
-                    : "—"}
-                </p>
-              )}
-            </div>
-          ))}
-          <Warnings warnings={pricing.data?.warnings ?? []} />
-        </div>
-      </Panel>
-      <Panel
-        title="Model performance"
-        subtitle="Latency includes load; total load is also reported separately."
-        icon={<Gauge />}
-        index={2}
-        className="llm-models"
+        <ModelsPanel usage={usage} range={range} />
+      </Drilldown>
+      <Drilldown
+        id="pricing"
+        title="pricing and spend avoided"
+        description="Spend avoided per family and the reference pricing state"
       >
-        {data &&
-          (data.models.length === 0 ? (
-            <p className="empty">No model requests in this range.</p>
-          ) : (
-            <>
-              <div className="model-table">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      {[
-                        "Model",
-                        "Requests",
-                        "Tokens in / out",
-                        "Prompt / gen tps",
-                        "p50 / p95",
-                        "Total load",
-                      ].map((label) => (
-                        <TableHead key={label}>{label}</TableHead>
-                      ))}
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {data.models.map((model) => (
-                      <TableRow key={model.model ?? "non-model"}>
-                        <TableCell className="font-medium">
-                          {model.model ?? "Non-model requests"}
-                        </TableCell>
-                        <TableCell>{count(model.requests)}</TableCell>
-                        <TableCell>
-                          {count(model.prompt_tokens)} / {count(model.output_tokens)}
-                        </TableCell>
-                        <TableCell>
-                          {number(model.avg_prompt_tps)} / {number(model.avg_gen_tps)}
-                        </TableCell>
-                        <TableCell>
-                          {ms(model.p50_latency_ms)} / {ms(model.p95_latency_ms)}
-                        </TableCell>
-                        <TableCell>{ms(model.total_load_ms)}</TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              </div>
-              <ModelCards models={data.models} />
-            </>
-          ))}
-      </Panel>
-      <TickerSection requests={requests} connected={connected} index={3} />
+        <SpendPanel usage={usage} pricing={pricing} range={range} />
+      </Drilldown>
+      <Drilldown
+        id="sync"
+        title="sync"
+        description="Meter request sync, retention and agent upload queues"
+      >
+        <SyncPanel sync={sync} health={health} now={now} />
+      </Drilldown>
     </main>
   );
 }

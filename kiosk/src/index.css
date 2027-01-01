@@ -464,6 +464,61 @@
 .series-legend i[data-look="dashed"] {
   background: repeating-linear-gradient(90deg, var(--foreground) 0 4px, transparent 4px 6px);
 }
+/* Requests: one bar per window (volume) or per model (latency, p95 behind the median). */
+.volume-bars,
+.latency-bars {
+  display: grid;
+  gap: 12px;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.volume-bars li,
+.latency-bars li {
+  display: grid;
+  grid-template-columns: minmax(0, 7.5rem) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+}
+.volume-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.volume-track,
+.latency-track {
+  position: relative;
+  height: 14px;
+  border-radius: var(--radius-sm);
+  background: var(--muted);
+  overflow: hidden;
+}
+.volume-track i,
+.latency-track i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+  background: var(--accent-text);
+}
+.latency-track i[data-look="p95"] {
+  background: color-mix(in srgb, var(--muted-foreground) 60%, var(--muted));
+}
+.volume-value {
+  display: grid;
+  justify-items: end;
+  min-width: 4.5rem;
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.volume-value small {
+  color: var(--muted-foreground);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 400;
+}
 /* One-line summaries ("Services · 8 of 8 OK"): icon, name, detail, chip at the end. */
 .summary-row {
   display: flex;
@@ -1737,6 +1792,18 @@ a.insight-row:hover {
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
+}
+/* Alerts and warnings placed straight on a page sit on the scene, so they get the glass the
+   tiles have to stay legible over it. */
+.dashboard > :is([data-slot="alert"], .warnings) {
+  margin: 0;
+  background: color-mix(in srgb, var(--card) var(--glass-alpha), transparent);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+}
+.dashboard > .warnings {
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
 }
 .ups-chart-grid,
 .network-chart-grid,

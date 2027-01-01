@@ -37,7 +37,7 @@ const pages = [
   {
     path: "/llm",
     owns: (path: string) => /^\/v1\/(llm\/usage|pricing)/.test(path),
-    regions: ["Totals"],
+    regions: [],
   },
   {
     path: "/network",

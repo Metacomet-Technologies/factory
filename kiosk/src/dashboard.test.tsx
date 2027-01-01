@@ -24,6 +24,8 @@ const openLlmDetails = async () => {
   );
   return screen.findByRole("heading", { name: "Local LLM · Usage & spend" });
 };
+/** Opens a collapsed "Show details" section by its title. */
+const showDetails = (title: string) => fireEvent.click(screen.getByText(`Show details: ${title}`));
 
 class MockSource extends EventTarget {
   static latest: MockSource;
@@ -448,7 +450,7 @@ describe("UPS telemetry", () => {
           ups={{ label: ups, current, assessment: upsStatus(ups, current) }}
           network={{ status: null, label: "No data", assessment: null }}
           sync={{
-            meter: "Meter in sync",
+            meter: "Meter sync OK",
             agents: "no agents online",
             assessment: { status: "healthy" },
           }}
@@ -861,7 +863,10 @@ describe("dashboard contract", () => {
     ).toBeInTheDocument();
     expect(await screen.findByLabelText("GPU utilization history")).toBeInTheDocument();
     await openLlmDetails();
-    expect(screen.getByText("+ $1.12 estimated (pre-history)")).toBeInTheDocument();
+    showDetails("pricing and spend avoided");
+    showDetails("model performance");
+    showDetails("recent requests");
+    expect(await screen.findByText("+ $1.12 estimated (pre-history)")).toBeInTheDocument();
     expect(
       screen.getByText("New reference model available: anthropic/claude-sonnet-5.6"),
     ).toBeInTheDocument();
@@ -1051,7 +1056,9 @@ describe("dashboard contract", () => {
       screen.getByText("Pricing provider unavailable. Reference rates are unknown."),
     ).toBeInTheDocument();
     await openLlmDetails();
-    expect(screen.getByText("No model requests in this range.")).toBeInTheDocument();
+    showDetails("pricing and spend avoided");
+    showDetails("model performance");
+    expect(await screen.findByText("No model requests in this range.")).toBeInTheDocument();
     expect(screen.getByText("ChatGPT mid-tier reference: — · rates: —")).toBeInTheDocument();
   });
   it("keeps endpoint errors isolated and exposes section empty states", async () => {
@@ -1063,7 +1070,9 @@ describe("dashboard contract", () => {
     expect(machines.getByRole("link", { name: /^factory-gpu/ })).toBeInTheDocument();
     expect(screen.getByText("No GPU history available.")).toBeInTheDocument();
     await openLlmDetails();
-    expect(screen.getByText("No model requests in this range.")).toBeInTheDocument();
+    showDetails("pricing and spend avoided");
+    showDetails("model performance");
+    expect(await screen.findByText("No model requests in this range.")).toBeInTheDocument();
     expect(screen.getByText("No reference pricing configured.")).toBeInTheDocument();
   });
   it("changes the usage range", async () => {
@@ -1074,16 +1083,18 @@ describe("dashboard contract", () => {
     await waitFor(() => expect(requests).toHaveTextContent(`Last 24 h${day}`));
     expect(within(requests).queryByRole("button")).not.toBeInTheDocument();
     await openLlmDetails();
+    showDetails("pricing and spend avoided");
+    const clicked = fetch.mock.calls.length;
     fireEvent.click(screen.getByRole("button", { name: "7d" }));
     await screen.findByText("$23.87");
-    // The overview keeps saying the last 24 h, whatever range /llm last chose.
-    const before = fetch.mock.calls.filter(([url]) => url === "/v1/llm/usage?range=24h").length;
+    // /llm's insight keeps reading the last 24 h at 7d, and the overview keeps saying the
+    // last 24 h, whatever range /llm last chose.
+    expect(
+      fetch.mock.calls.slice(clicked).filter(([url]) => url === "/v1/llm/usage?range=24h"),
+    ).toHaveLength(1);
     fireEvent.click(screen.getByRole("link", { name: "factory" }));
     const back = await screen.findByRole("region", { name: "Requests" });
     await waitFor(() => expect(back).toHaveTextContent(`Last 24 h${day}`));
-    expect(fetch.mock.calls.filter(([url]) => url === "/v1/llm/usage?range=24h").length).toBe(
-      before + 1,
-    );
   });
   it("reopens the stream after silence and refetches on the next open, not before", async () => {
     vi.useFakeTimers();
