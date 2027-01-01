@@ -1,7 +1,7 @@
 import type { CiAvailability, CiQueuedJob, CiRun, CiSection, CiView } from "../api/types";
 import type { Tone } from "../components/ui/status-chip";
 import { ms } from "./format";
-import { band, LIMITS, passBand, worst, type Assessment } from "./status";
+import { band, LIMITS, passBand, worst, type Assessment, type Status } from "./status";
 
 /** A section's chip: its availability in words and the tone it reads at. */
 export function availabilityChip(availability: CiAvailability | undefined): {
@@ -131,15 +131,15 @@ export function dayStart(now: number, days = 1) {
 }
 
 /**
- * Pass rate over the last 7 days of the snapshot's runs (the latest 10 per repository):
- * success ÷ (success + failure); cancelled and skipped runs are left out. Null under 5
- * finished runs.
+ * Pass rate over the last `days` days (7 by default) of the snapshot's runs (the latest 10 per
+ * repository): success ÷ (success + failure); cancelled and skipped runs are left out. Null
+ * under 5 finished runs.
  */
-export function passRate(runs: CiRun[], now: number) {
+export function passRate(runs: CiRun[], now: number, days = 7) {
   let passed = 0;
   let failed = 0;
   for (const run of runs) {
-    if (run.status !== "completed" || (run.created_ms ?? 0) < now - 7 * DAY_MS) continue;
+    if (run.status !== "completed" || (run.created_ms ?? 0) < now - days * DAY_MS) continue;
     if (run.conclusion === "success") passed += 1;
     else if (FAILED.has(run.conclusion ?? "")) failed += 1;
   }
@@ -149,6 +149,86 @@ export function passRate(runs: CiRun[], now: number) {
     failed,
     percent: finished >= MIN_FINISHED ? Math.round((100 * passed) / finished) : null,
   };
+}
+
+/** GitHub-hosted jobs queued over 24 h: left out of the queue, named in the insight. */
+export function abandonedJobs(view: CiView): CiQueuedJob[] {
+  return (view.queue.items ?? []).filter(
+    (job) =>
+      job.status !== "in_progress" &&
+      job.runner_kind === "github_hosted" &&
+      job.wait_ms > ABANDONED_MS,
+  );
+}
+
+/** Median duration of runs finished in the last `days` days, or null without any. */
+export function medianDuration(runs: CiRun[], now: number, days = 7) {
+  const durations = runs
+    .filter(
+      (run) =>
+        run.status === "completed" &&
+        run.duration_ms != null &&
+        (run.created_ms ?? 0) >= now - days * DAY_MS,
+    )
+    .map((run) => run.duration_ms!)
+    .sort((a, b) => a - b);
+  if (!durations.length) return null;
+  const mid = Math.floor(durations.length / 2);
+  return durations.length % 2 ? durations[mid]! : (durations[mid - 1]! + durations[mid]!) / 2;
+}
+
+/** A run's result in the status vocabulary: Passed, Failed, Cancelled, Skipped or Running. */
+export function runResult(run: Pick<CiRun, "status" | "conclusion">): {
+  word: string;
+  status: Status;
+} {
+  if (run.status !== "completed")
+    return {
+      word: run.status === "queued" || run.status === "waiting" ? "Queued" : "Running",
+      status: "unknown",
+    };
+  if (run.conclusion === "success") return { word: "Passed", status: "healthy" };
+  if (FAILED.has(run.conclusion ?? "")) return { word: "Failed", status: "down" };
+  if (run.conclusion === "cancelled") return { word: "Cancelled", status: "degraded" };
+  if (run.conclusion === "skipped") return { word: "Skipped", status: "off" };
+  return { word: (run.conclusion ?? "Completed").replaceAll("_", " "), status: "unknown" };
+}
+
+/**
+ * The /ci insight sentence: "CI 82% pass over 7 days · 3 runners online · 1 job queued, oldest
+ * 6 min · 1 GitHub-hosted job queued 134 d left out". A part without data is left out.
+ */
+export function ciInsight(view: CiView, now: number): string {
+  const parts: string[] = [];
+  const rate = passRate(view.runs, now);
+  parts.push(
+    rate.percent == null
+      ? "Too few finished runs for a 7-day pass rate"
+      : `CI ${rate.percent}% pass over 7 days`,
+  );
+  const runners = view.runners.items;
+  if (runners.length) {
+    const online = runners.filter((runner) => runner.status === "online").length;
+    parts.push(`${online} of ${runners.length} runners online`);
+  }
+  const stuck = (view.queue.items ?? []).filter((job) => job.stuck).length;
+  const waiting = waitingJobs(view);
+  if (stuck) parts.push(`${stuck} job${stuck === 1 ? "" : "s"} stuck`);
+  parts.push(
+    waiting.length
+      ? `${waiting.length} job${waiting.length === 1 ? "" : "s"} queued, oldest ${ms(
+          Math.max(...waiting.map((job) => job.wait_ms)),
+        )}`
+      : "nothing queued",
+  );
+  const left = abandonedJobs(view);
+  if (left.length)
+    parts.push(
+      `${left.length} GitHub-hosted job${left.length === 1 ? "" : "s"} queued ${ms(
+        Math.max(...left.map((job) => job.wait_ms)),
+      )} left out`,
+    );
+  return parts.join(" · ");
 }
 
 /** Runs started since local midnight. */
@@ -198,17 +278,4 @@ export function ciStatus(view: CiView | null | undefined, now: number): Assessme
   if (rate.percent != null && rate.percent < 90)
     checks.push({ status: passBand(rate.percent), reason: `${rate.percent}% pass over 7 days` });
   return worst(checks);
-}
-
-/** The /ci page header's verdict: stuck jobs first, then access. */
-export function ciBadge(view: CiView | null | undefined): { tone: Tone; label: string } {
-  if (!view) return { tone: "neutral", label: "Unknown" };
-  if (view.availability !== "available") return availabilityChip(view.availability);
-  const items = view.queue.items ?? [];
-  const stuck = items.filter((job) => job.stuck).length;
-  if (stuck) return { tone: "fail", label: `${stuck} stuck` };
-  const waiting = waitingJobs(view).length;
-  if (waiting) return { tone: "warn", label: `${waiting} queued` };
-  const running = items.filter((job) => job.status === "in_progress").length;
-  return { tone: "ok", label: running ? `${running} running` : "Idle" };
 }

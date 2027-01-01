@@ -9,10 +9,17 @@ import { Panel } from "./ui/panel";
 import { Stat, StatGrid } from "./ui/stat";
 import { StatusBadge } from "./ui/status-chip";
 
-/** Passed and failed runs per day as stacked bars, with the counts in words for screen readers. */
-function RunsPerDay({ days }: { days: ReturnType<typeof runsPerDay> }) {
+/** Passed and failed runs per day as stacked bars, with the counts in words for screen readers.
+ * A week labels each day by its weekday; longer windows label every fifth day by its date. */
+export function RunsPerDay({ days }: { days: ReturnType<typeof runsPerDay> }) {
   const top = Math.max(1, ...days.map((day) => day.passed + day.failed));
-  const weekday = (ms: number) => new Date(ms).toLocaleDateString("en-US", { weekday: "narrow" });
+  const week = days.length <= 7;
+  const label = (ms: number, i: number) =>
+    week
+      ? new Date(ms).toLocaleDateString("en-US", { weekday: "narrow" })
+      : (days.length - 1 - i) % 5 === 0
+        ? String(new Date(ms).getDate())
+        : "";
   const passed = days.reduce((sum, day) => sum + day.passed, 0);
   const failed = days.reduce((sum, day) => sum + day.failed, 0);
   return (
@@ -20,20 +27,20 @@ function RunsPerDay({ days }: { days: ReturnType<typeof runsPerDay> }) {
       <div
         className="ci-bars-plot"
         role="img"
-        aria-label={`CI runs per day over 7 days: ${passed} passed, ${failed} failed`}
+        aria-label={`CI runs per day over ${days.length} days: ${passed} passed, ${failed} failed`}
       >
-        {days.map((day) => (
+        {days.map((day, i) => (
           <div
             key={day.day}
             className="ci-bar"
-            title={`${day.passed} passed · ${day.failed} failed`}
+            title={`${new Date(day.day).toLocaleDateString()}: ${day.passed} passed · ${day.failed} failed`}
           >
             <span className="ci-bar-stack">
               <i data-tone="fail" style={{ height: `${(100 * day.failed) / top}%` }} />
               <i data-tone="ok" style={{ height: `${(100 * day.passed) / top}%` }} />
             </span>
             <span className="ci-bar-day" aria-hidden="true">
-              {weekday(day.day)}
+              {label(day.day, i)}
             </span>
           </div>
         ))}

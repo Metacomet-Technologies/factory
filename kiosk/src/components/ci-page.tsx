@@ -1,5 +1,14 @@
 import { lazy, Suspense, useMemo, useState, type ReactNode } from "react";
-import { Cpu, GitBranch, KeyRound, ListOrdered, Route, Server, Timer } from "lucide-react";
+import {
+  Activity,
+  Cpu,
+  GitBranch,
+  KeyRound,
+  ListOrdered,
+  Route,
+  Server,
+  Timer,
+} from "lucide-react";
 import { useApi } from "../api/client";
 import type {
   CiRange,
@@ -11,13 +20,28 @@ import type {
   CiView,
 } from "../api/types";
 import {
+  abandonedJobs,
   availabilityChip,
-  ciBadge,
+  ciInsight,
+  ciStatus,
   kindLabel,
+  medianDuration,
   missingPermissions,
+  passRate,
+  runResult,
   runState,
+  runsPerDay,
   targetLabel,
+  waitingJobs,
 } from "../lib/ci";
+import { usePages } from "../lib/pages";
+import { band, LIMITS, passBand } from "../lib/status";
+import { RunsPerDay } from "./ci";
+import { TrendCard } from "./trend-card";
+import { Drilldown } from "./ui/drilldown";
+import { MetricGrid, MetricTile } from "./ui/metric-tile";
+import { Pager } from "./ui/pager";
+import { Select } from "./ui/select";
 import { bytes, minutes, ms, seen, usd } from "../lib/format";
 import { ResourceState, Warnings } from "./sections";
 import { KeyValue } from "./ui/key-value";
@@ -26,7 +50,7 @@ import { Panel, Tile } from "./ui/panel";
 import { RangeToggle } from "./ui/range-toggle";
 import { Skeleton } from "./ui/skeleton";
 import { Stat, StatGrid } from "./ui/stat";
-import { StatusChip, StatusText } from "./ui/status-chip";
+import { StatusBadge, StatusChip, StatusText } from "./ui/status-chip";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./ui/table";
 
 const CiCharts = lazy(() => import("./ci-charts"));
@@ -455,7 +479,7 @@ function Runs({ view }: { view: CiView }) {
   const blocked = view.repos.filter((repo) => repo.runs.availability !== "available");
   return (
     <Panel
-      title="Recent runs"
+      title="Runs by repository"
       subtitle="The last 10 workflow runs per repository"
       icon={<GitBranch />}
       index={3}
@@ -769,20 +793,151 @@ function Resources({ view, revision }: { view: CiView; revision: number }) {
   );
 }
 
-/** /ci: every CI section in one place. */
+type RunFilter = "All" | "Failed";
+const RUN_FILTERS: readonly RunFilter[] = ["All", "Failed"];
+const ALL_REPOS = "All repositories";
+const DAY_RANGES = ["7d", "30d"] as const;
+
+/**
+ * Every run in the snapshot, newest first, 10 per page: result word and icon, repository and
+ * workflow, branch, duration and when. "Failed" keeps only failures; a repository can be
+ * picked. A table from 640 px, cards on phones. Rows link to the run on GitHub.
+ */
+function RecentRuns({ runs, now }: { runs: CiRun[]; now: number }) {
+  const [filter, setFilter] = useState<RunFilter>("All");
+  const [repo, setRepo] = useState(ALL_REPOS);
+  const repos = useMemo(() => [ALL_REPOS, ...new Set(runs.map((run) => run.repo))], [runs]);
+  const shown = useMemo(
+    () =>
+      runs
+        .filter(
+          (run) =>
+            (filter === "All" || runResult(run).status === "down") &&
+            (repo === ALL_REPOS || run.repo === repo),
+        )
+        .sort((a, b) => (b.created_ms ?? 0) - (a.created_ms ?? 0)),
+    [runs, filter, repo],
+  );
+  const pages = usePages(shown, 10);
+  const failed = runs.filter((run) => runResult(run).status === "down").length;
+  return (
+    <Panel
+      title="Recent runs"
+      subtitle={`Newest first · ${shown.length} of ${runs.length} runs · ${failed} failed`}
+      icon={<GitBranch />}
+      className="ci-runs"
+      action={
+        <div className="ci-run-filters">
+          <RangeToggle
+            value={filter}
+            options={RUN_FILTERS}
+            onChange={setFilter}
+            label="Run filter"
+          />
+          <label htmlFor="ci-repo" className="sr-only">
+            Repository
+          </label>
+          <Select id="ci-repo" value={repo} onValueChange={setRepo} options={repos} />
+        </div>
+      }
+    >
+      {shown.length === 0 ? (
+        <p className="empty">
+          {filter === "Failed" ? "No failed runs in the snapshot." : "No runs in the snapshot yet."}
+        </p>
+      ) : (
+        <ul className="ci-run-list" aria-label="Runs">
+          {pages.rows.map((run) => {
+            const result = runResult(run);
+            return (
+              <li key={run.id} className="ci-run">
+                <StatusBadge
+                  assessment={{ status: result.status }}
+                  now={now}
+                  className="ci-run-result"
+                  label={result.word}
+                />
+                <span className="ci-run-name">
+                  {link(run.url, `${run.repo} · ${run.workflow ?? "?"}`)}
+                  {run.title ? <span className="muted ci-title">{run.title}</span> : null}
+                </span>
+                <span className="ci-run-meta muted">
+                  <span>{run.branch ?? "—"}</span>
+                  <span className="font-mono">
+                    {run.duration_ms == null ? "n/a" : ms(run.duration_ms)}
+                  </span>
+                  <span title={date(run.created_ms)}>{seen(run.created_ms, now)}</span>
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <Pager
+        label="Run pages"
+        page={pages.page}
+        pages={pages.pages}
+        onNewer={pages.newer}
+        onOlder={pages.older}
+      />
+    </Panel>
+  );
+}
+
+/**
+ * /ci, summary first: CI's status and insight, then pass rates, queue, runners and median
+ * duration, then runs per day beside queue depth and the latest runs. Runners and queue,
+ * routing and usage, runner hosts, runs by repository and GitHub access wait behind
+ * "Show details".
+ */
 export default function CiPage({ now, revision }: { now: number; revision: number }) {
   const ci = useApi("/v1/ci", "", revision);
+  const [range, setRange] = useState<CiRange>("24h");
+  const [dayRange, setDayRange] = useState<(typeof DAY_RANGES)[number]>("7d");
+  const history = useApi("/v1/ci/history", `?range=${range}`, revision);
   const view = ci.data;
-  const badge = ciBadge(view);
+  const assessment = view ? ciStatus(view, now) : ci.error ? ciStatus(null, now) : null;
+  const rate = view ? passRate(view.runs, now) : null;
+  const day = view ? passRate(view.runs, now, 1) : null;
+  const waiting = view ? waitingJobs(view) : [];
+  const stuck = view ? (view.queue.items ?? []).filter((job) => job.stuck).length : 0;
+  const oldest = Math.max(0, ...waiting.map((job) => job.wait_ms));
+  const runners = view?.runners.items ?? [];
+  const online = runners.filter((runner) => runner.status === "online").length;
+  const busy = runners.filter((runner) => runner.busy).length;
+  const median = view ? medianDuration(view.runs, now) : null;
+  const left = view ? abandonedJobs(view) : [];
+  const days = useMemo(
+    () => (view ? runsPerDay(view.runs, now, dayRange === "7d" ? 7 : 30) : []),
+    // A new day or snapshot redraws the bars; the one-second clock does not.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [view, dayRange, new Date(now).toDateString()],
+  );
+  const queue = useMemo(
+    () =>
+      history.data?.samples.map((sample) => ({
+        ts_ms: sample.ts_ms,
+        queued: sample.queued,
+        stuck: sample.stuck,
+      })) ?? null,
+    [history.data],
+  );
+  const stale = assessment?.status === "stale";
   return (
     <main id="main" className="dashboard ci-page">
       <PageHeader
         eyebrow="Continuous integration"
         title="CI"
+        status={
+          assessment ? (
+            <StatusBadge assessment={assessment} now={now} subject="CI" brief />
+          ) : undefined
+        }
+        insight={view ? ciInsight(view, now) : undefined}
         aside={
-          <span className="row">
-            <StatusChip tone={badge.tone}>{badge.label}</StatusChip>
-            <span>Collected every 60 s on factory-gpu</span>
+          <span>
+            Collected every 60 s on factory-gpu
+            {view?.observed_at_ms ? ` · updated ${seen(view.observed_at_ms, now)}` : ""}
           </span>
         }
       />
@@ -794,13 +949,158 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
       ) : null}
       {view ? (
         <>
-          <Access view={view} now={now} />
-          <Runners view={view} now={now} />
-          <Queue view={view} now={now} />
-          <Runs view={view} />
-          <Routing view={view} />
-          <Usage view={view} />
-          <Resources view={view} revision={revision} />
+          <MetricGrid columns={5}>
+            <MetricTile
+              label="Pass rate 7 d"
+              value={rate?.percent ?? null}
+              format={(n) => (n == null ? "—" : `${Math.round(n)}%`)}
+              assessment={
+                stale
+                  ? assessment
+                  : rate?.percent == null
+                    ? { status: "unknown", reason: "fewer than 5 finished runs" }
+                    : { status: passBand(rate.percent) }
+              }
+              note={
+                rate && rate.percent != null && !stale
+                  ? `${rate.failed} failed · ${rate.passed} passed`
+                  : undefined
+              }
+              now={now}
+            />
+            <MetricTile
+              label="Pass rate 24 h"
+              value={day?.percent ?? null}
+              format={(n) => (n == null ? "—" : `${Math.round(n)}%`)}
+              assessment={
+                stale
+                  ? assessment
+                  : day?.percent == null
+                    ? { status: "unknown", reason: "fewer than 5 finished runs" }
+                    : { status: passBand(day.percent) }
+              }
+              note={
+                day && day.percent != null && !stale
+                  ? `${day.failed} failed · ${day.passed} passed`
+                  : undefined
+              }
+              now={now}
+            />
+            <MetricTile
+              label="Queue"
+              value={waiting.length}
+              format={(n) =>
+                n == null ? "—" : `${Math.round(n)} ${Math.round(n) === 1 ? "job" : "jobs"}`
+              }
+              assessment={
+                stale
+                  ? assessment
+                  : stuck
+                    ? { status: "down", reason: `${stuck} stuck` }
+                    : { status: band(waiting.length, LIMITS.queue) }
+              }
+              note={
+                stale || stuck
+                  ? undefined
+                  : waiting.length
+                    ? `oldest ${ms(oldest)} · not stuck`
+                    : "nothing waiting"
+              }
+              now={now}
+            />
+            <MetricTile
+              label="Runners"
+              value={runners.length ? `${online} of ${runners.length}` : "—"}
+              note={runners.length ? `online · ${busy} busy` : "none listed"}
+              now={now}
+            />
+            <MetricTile
+              label="Median duration"
+              value={median == null ? "—" : ms(median)}
+              note="finished runs, last 7 days"
+              now={now}
+            />
+          </MetricGrid>
+          <div className="trend-pair">
+            <Panel
+              title="Runs per day"
+              subtitle={`Passed and failed · last ${dayRange === "7d" ? "7" : "30"} days · from the latest 10 runs per repository`}
+              icon={<Activity />}
+              action={
+                <RangeToggle
+                  value={dayRange}
+                  options={DAY_RANGES}
+                  onChange={setDayRange}
+                  label="Runs per day range"
+                />
+              }
+            >
+              <RunsPerDay days={days} />
+            </Panel>
+            <TrendCard
+              title="Queue depth"
+              subtitle={`Jobs waiting, as collected · ${range === "1h" ? "last hour" : range === "24h" ? "last 24 h" : "last 7 days"}${
+                left.length
+                  ? ` · counts ${left.length} GitHub-hosted job${left.length === 1 ? "" : "s"} over 24 h the tiles leave out`
+                  : ""
+              }`}
+              range={range}
+              ranges={RANGES}
+              setRange={setRange}
+              rangeLabel="Queue depth range"
+              loading={history.loading}
+              error={history.error}
+              data={queue}
+              chart={{
+                series: [
+                  { key: "queued", label: "Queued jobs", look: "accent", area: true },
+                  { key: "stuck", label: "Stuck", look: "dashed" },
+                ],
+                domain: [0, "auto"],
+                unit: " jobs",
+                summary: `CI queue depth ${range}`,
+                now,
+              }}
+            />
+          </div>
+          <RecentRuns runs={view.runs} now={now} />
+          <Drilldown
+            id="runners"
+            title="runners and queue"
+            description="Runner table, groups, queued jobs and candidates"
+          >
+            <Runners view={view} now={now} />
+            <Queue view={view} now={now} />
+          </Drilldown>
+          <Drilldown
+            id="routing"
+            title="routing and usage"
+            description="LINUX_RUNNER, MAC_RUNNER, minutes and billing"
+          >
+            <Routing view={view} />
+            <Usage view={view} />
+          </Drilldown>
+          <Drilldown
+            id="hosts"
+            title="runner hosts during jobs"
+            description="factory-gpu and factory-mac load with job windows, containers and disks"
+          >
+            <Resources view={view} revision={revision} />
+          </Drilldown>
+          <Drilldown
+            id="repos"
+            title="runs by repository"
+            description="The last 10 runs per repository with events, runners and commits"
+          >
+            <Runs view={view} />
+          </Drilldown>
+          <Drilldown
+            id="access"
+            title="GitHub access"
+            description="Permissions, rate limit and repositories"
+          >
+            <Access view={view} now={now} />
+          </Drilldown>
         </>
       ) : null}
     </main>

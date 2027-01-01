@@ -36,7 +36,7 @@ const DEVICES = [
   { name: "monitor-27", width: 2560, height: 1440, dpr: 1, touch: false, insets: NONE },
   { name: "kiosk-console", width: 1728, height: 1117, dpr: 1, touch: false, insets: NONE },
 ];
-const PAGES = ["/", "/ups", "/llm", "/network", "/devices/factory-gpu", "/devices/factory-kvm", "/devices/factory-mac"];
+const PAGES = ["/", "/ci", "/ups", "/llm", "/network", "/devices/factory-gpu", "/devices/factory-kvm", "/devices/factory-mac"];
 // Fixed-height boxes that scroll on purpose (styleguide, MET-296).
 const SCROLLERS = [
   "[role=log]",

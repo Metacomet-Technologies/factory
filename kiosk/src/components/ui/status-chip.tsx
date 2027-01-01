@@ -83,6 +83,7 @@ export function StatusBadge({
   subject,
   named = false,
   brief = false,
+  label,
   className,
 }: {
   assessment: Assessment;
@@ -90,10 +91,14 @@ export function StatusBadge({
   subject?: string | undefined;
   named?: boolean | undefined;
   brief?: boolean | undefined;
+  /** A domain word in place of the status word, such as "Passed" for a CI run. */
+  label?: string | undefined;
   className?: string | undefined;
 }) {
-  const full = statusText(assessment, now);
-  const word = STATUS_WORD[assessment.status];
+  const word = label ?? STATUS_WORD[assessment.status];
+  const full = label
+    ? statusText(assessment, now).replace(STATUS_WORD[assessment.status], label)
+    : statusText(assessment, now);
   const shown = brief ? word : full;
   return (
     <StatusChip

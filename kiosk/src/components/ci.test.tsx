@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import App from "../App";
 import { ciFixtures } from "../../mock/ci-fixtures";
@@ -65,7 +65,8 @@ const region = (name: string) => screen.findByRole("region", { name });
 
 describe("/ci", () => {
   it("shows every section with today's GitHub access and what each blocked part needs", async () => {
-    await open("/ci", ciFixtures(false).view);
+    // The URL hash opens every drill-down, as a reload of an opened page would.
+    await open("/ci#runners,routing,hosts,repos,access", ciFixtures(false).view);
     const runners = within(await region("Runners"));
     const ephemeral = runners.getByText("factory-linux runner · ephemeral").closest("tr")!;
     expect(ephemeral).toHaveTextContent("factory-linux-20261231170512-9f3a2c");
@@ -99,7 +100,7 @@ describe("/ci", () => {
     expect(queue.getByRole("link", { name: "Kiosk / devices (matrix)" })).toBeInTheDocument();
     expect(queue.queryByText("Stuck: idle runner")).not.toBeInTheDocument();
 
-    const runs = within(await region("Recent runs"));
+    const runs = within(await region("Runs by repository"));
     expect(runs.getByText("1 of 3 readable")).toBeInTheDocument();
     expect(runs.getByText(/78% success · avg 12\.5 min over 10 runs/)).toBeInTheDocument();
     expect(runs.getAllByText("failure")).toHaveLength(2);
@@ -127,6 +128,33 @@ describe("/ci", () => {
     expect(hosts.getByText("6.4 GB (7, 4.1 GB reclaimable)")).toBeInTheDocument();
   });
 
+  it("leads with the 7-day pass rate and the latest runs; details wait collapsed", async () => {
+    await open("/ci", ciFixtures(false).view);
+    const heading = await screen.findByRole("heading", { level: 2, name: "CI" });
+    const header = heading.closest<HTMLElement>("[data-slot='page-header']")!;
+    // 7 passed and 2 failed in 7 days (the running one does not count): 78%, under 90%.
+    expect(header).toHaveTextContent(
+      "CI 78% pass over 7 days · 2 of 2 runners online · 1 job queued, oldest 4 min",
+    );
+    expect(screen.getByRole("article", { name: "Pass rate 7 d" })).toHaveTextContent(
+      "78%Degraded · 2 failed · 7 passed",
+    );
+    expect(screen.getByRole("article", { name: "Queue" })).toHaveTextContent(
+      "1 jobHealthy · oldest 4 min · not stuck",
+    );
+    // Failed runs are one click away, newest first.
+    const runs = within(screen.getByRole("region", { name: "Recent runs" }));
+    const list = () => within(runs.getByRole("list", { name: "Runs" }));
+    expect(list().getAllByRole("listitem")).toHaveLength(10);
+    fireEvent.click(runs.getByRole("button", { name: "Failed" }));
+    await waitFor(() => expect(list().getAllByRole("listitem")).toHaveLength(2));
+    for (const item of list().getAllByRole("listitem")) expect(item).toHaveTextContent("Failed");
+    // GitHub access, runners and the rest are collapsed until asked for.
+    expect(screen.getByText("Show details: GitHub access")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "GitHub access" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Runners" })).not.toBeInTheDocument();
+  });
+
   it("flags a stuck job in the queue and on the overview tile", async () => {
     const view = ciFixtures(false).view;
     view.queue.items[0] = {
@@ -135,9 +163,10 @@ describe("/ci", () => {
       stuck: true,
       idle_candidates: ["factory-mac"],
     };
-    await open("/ci", view);
+    await open("/ci#runners", view);
     const queue = within(await region("Queue"));
     expect(queue.getByText("Stuck: idle runner")).toBeInTheDocument();
+    expect(screen.getByRole("article", { name: "Queue" })).toHaveTextContent("Down · 1 stuck");
     window.history.replaceState(null, "", "/");
     window.dispatchEvent(new PopStateEvent("popstate"));
     const card = await screen.findByRole("link", { name: "CI runners, queue and runs" });

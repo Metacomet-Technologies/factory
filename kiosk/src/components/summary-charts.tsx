@@ -32,6 +32,7 @@ export default function SeriesChart({
   series,
   guides = [],
   domain = [0, 100],
+  unit,
   summary,
   now,
 }: {
@@ -39,6 +40,8 @@ export default function SeriesChart({
   series: Series[];
   guides?: { y: number; label: string; tone: "warn" | "fail" }[] | undefined;
   domain?: [number | "auto", number | "auto"] | undefined;
+  /** The first series' unit in the text summary; "%" unless its label says °C. */
+  unit?: string | undefined;
   /** "CPU 24 h" becomes "CPU 24 h: average 4%, peak 62%". */
   summary: string;
   now: number;
@@ -68,7 +71,7 @@ export default function SeriesChart({
     ? Math.round(values.reduce((sum, value) => sum + value, 0) / values.length)
     : null;
   const peak = values.length ? Math.round(Math.max(...values)) : null;
-  const unit = main.label.includes("°C") ? " °C" : "%";
+  const suffix = unit ?? (main.label.includes("°C") ? " °C" : "%");
   const start = data[0]?.ts_ms ?? now;
   const span = now - start;
   return (
@@ -82,7 +85,7 @@ export default function SeriesChart({
         aria-label={
           average == null
             ? `${summary}: no readings`
-            : `${summary}: average ${average}${unit}, peak ${peak}${unit}`
+            : `${summary}: average ${average}${suffix}, peak ${peak}${suffix}`
         }
       >
         <ComposedChart

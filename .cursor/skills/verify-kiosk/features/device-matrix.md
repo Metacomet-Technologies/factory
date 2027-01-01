@@ -13,7 +13,7 @@ Every kiosk page fits each of Devon's devices in every listed orientation: no ho
 
 ## How to get to it (user POV)
 
-- Open `/`, `/ups`, `/llm`, `/network`, `/devices/factory-gpu`, `/devices/factory-kvm`, or `/devices/factory-mac` on one of these devices.
+- Open `/`, `/ci`, `/ups`, `/llm`, `/network`, `/devices/factory-gpu`, `/devices/factory-kvm`, or `/devices/factory-mac` on one of these devices.
 - On `/` on an iPhone or iPad, scroll down to the `Network` row and tap it, then go Back and Forward.
 
 | Device | Name in the run | CSS viewport | DPR | Insets |
@@ -33,7 +33,7 @@ Preconditions:
 - `verify.mjs doctor` succeeds for this `VERIFY_ROOT`.
 - Playwright Chromium is installed in `PLAYWRIGHT_BROWSERS_PATH`.
 
-- **Run the matrix.** From the repo root, run `BASE_URL=http://127.0.0.1:4181 node .cursor/skills/verify-kiosk/devices.mjs` (output goes to `$VERIFY_ROOT/evidence/devices`). Each context uses the row's viewport, DPR, touch and `isMobile`, and sets the insets with `Emulation.setSafeAreaInsetsOverride`. Without `viewport-fit=cover` the landscape iPhone width drops to 814 px, as Safari letterboxes it. The run ends with `Device matrix: 102 captures (pages × viewports × themes), 0 problem(s).` and exits 0.
+- **Run the matrix.** From the repo root, run `BASE_URL=http://127.0.0.1:4181 node .cursor/skills/verify-kiosk/devices.mjs` (output goes to `$VERIFY_ROOT/evidence/devices`). Each context uses the row's viewport, DPR, touch and `isMobile`, and sets the insets with `Emulation.setSafeAreaInsetsOverride`. Without `viewport-fit=cover` the landscape iPhone width drops to 814 px, as Safari letterboxes it. The run ends with `Device matrix: 116 captures (pages × viewports × themes), 0 problem(s).` and exits 0.
 - **In CI.** `scripts/check --all devices` runs `verify.mjs launch --preview`, then this matrix against the production build on 4180, in its own CI job. A failure uploads `$VERIFY_ROOT/evidence` as the `kiosk-devices` artifact.
 - **Narrow a run.** `DEVICES=iphone-portrait,iphone-landscape THEMES=dark` limits devices and themes.
 - **Follow a link and go Back/Forward.** For the four iPhone and iPad rows (first theme), the helper loads `/`, scrolls the `Network` row to the middle of the screen and taps it. `/network` must open at `scrollY` 0 with its `.page-title` below the top bar. It scrolls `/network` to 240 px, goes Back (the `Network` row must be on screen again), then Forward (`/network` must be back at 240 px). `JOURNEY_ONLY=1` runs only this journey; `<device>-<theme>-network-journey.png` is the final viewport.

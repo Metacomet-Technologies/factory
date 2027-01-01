@@ -843,9 +843,17 @@ a.insight-row:hover {
 }
 .ci-bars-plot {
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   gap: 6px;
   height: 96px;
+}
+/* On /ci the runs chart is a trend card: as tall as the other charts, thinner bars at 30 d. */
+.ci-page .ci-bars-plot {
+  height: 180px;
+}
+.ci-page .ci-bars-plot:has(> :nth-child(8)) {
+  gap: 2px;
 }
 .ci-bar {
   display: grid;
@@ -1665,6 +1673,60 @@ a.insight-row:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* Recent runs: one line per run from 640 px (result, repository and workflow, then branch,
+   duration and age), a stacked card on phones. No horizontal scroll. */
+.ci-run-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ci-run-filters .select-trigger {
+  min-width: 12rem;
+}
+.ci-run-list {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ci-run {
+  display: grid;
+  grid-template-columns: 7.5rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 12px;
+  min-height: 44px;
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.ci-run:first-child {
+  border-top: 0;
+}
+.ci-run-result {
+  justify-self: start;
+}
+.ci-run-name {
+  display: grid;
+  min-width: 0;
+}
+.ci-run-name .ci-title {
+  max-width: none;
+  font-size: 12px;
+}
+.ci-run-meta {
+  display: grid;
+  grid-template-columns: minmax(6rem, auto) 5.5rem 5.5rem;
+  gap: 12px;
+  font-size: 12px;
+  text-align: right;
+}
+.ci-run-meta > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 12rem;
+}
 .ci-chart-grid {
   display: grid;
   gap: 16px;
@@ -2335,7 +2397,8 @@ a.insight-row:hover {
   .trend-pair {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .series-chart-plot {
+  .series-chart-plot,
+  .ci-page .ci-bars-plot {
     height: 240px;
   }
   .gpu,
@@ -2436,6 +2499,36 @@ a.insight-row:hover {
 @media (max-width: 639px) {
   :root {
     --gutter: 14px;
+  }
+  .ci-run {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 10px 0;
+  }
+  .ci-run-result {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+  }
+  .ci-run-name {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .ci-run-meta {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 10px;
+    text-align: left;
+  }
+  .ci-run-meta > span + span::before {
+    content: "· ";
+  }
+  .ci-run-filters {
+    width: 100%;
+  }
+  .ci-run-filters .select-trigger {
+    flex: 1;
+    min-width: 0;
   }
   .brand-lockup {
     height: 24px;
@@ -2625,6 +2718,13 @@ a.insight-row:hover {
      grow its row then, or every card below shifts under the reader's finger. */
   .tile-link {
     margin-block: -10px;
+  }
+  /* A CI run's link gets the same 44 px hit area without making every row taller. */
+  .ci-run-name > a {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    margin-block: -12px;
   }
   [data-slot="button"],
   [data-slot="tooltip-trigger"],
