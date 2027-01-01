@@ -482,7 +482,7 @@ pub fn validate(value: &Value, sample_at: i64) -> Result<MacOs, (&'static str, S
 /// 0 normal, 1 warning, 2 critical; thermal 0 nominal to 4 sleeping. A bucket keeps the
 /// mean of measurements, the most of levels and counts, `runner_online` false if any
 /// sample was, and `runner_busy` and `restart_required` true if any sample was.
-#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct MacPoint {
     pub ts_ms: i64,
     pub data_free_percent: Option<f64>,
@@ -562,29 +562,53 @@ fn bucket(points: &[MacPoint]) -> MacPoint {
     }
 }
 
-/// One device's macOS readings for the last 24 h, in memory only. Live and backfilled
-/// samples both land here in time order; only charts read it.
+impl crate::series::Series for MacPoint {
+    const KIND: &'static str = "macos";
+    type Point = MacPoint;
+    fn ts_ms(&self) -> i64 {
+        self.ts_ms
+    }
+    fn hour(samples: &[Self], _: Option<&Self>, hour_ms: i64) -> MacPoint {
+        MacPoint {
+            ts_ms: hour_ms,
+            ..bucket(samples)
+        }
+    }
+}
+
+/// One device's macOS readings for the last 24 h, held in memory for the charts and
+/// stored in `history.db` (crate::series), which reloads them after a restart. Live and
+/// backfilled samples both land here in time order; only charts read it.
 #[derive(Debug, Default)]
 pub struct History {
     points: VecDeque<MacPoint>,
 }
 
 impl History {
-    pub fn record(&mut self, host: &HostSnapshot) {
-        let Some(block) = &host.macos else {
-            return;
-        };
+    /// Returns the sample to store, unless it is a duplicate or older than 24 h.
+    pub fn record(&mut self, host: &HostSnapshot) -> Option<MacPoint> {
+        let block = host.macos.as_ref()?;
         let point = MacPoint::of(host.observed_at_ms, block);
+        self.insert(point.clone()).then_some(point)
+    }
+
+    /// A stored sample, reloaded after a restart.
+    pub fn seed(&mut self, point: MacPoint) {
+        self.insert(point);
+    }
+
+    fn insert(&mut self, point: MacPoint) -> bool {
         let newest = self
             .points
             .back()
             .map_or(point.ts_ms, |p| p.ts_ms.max(point.ts_ms));
         if point.ts_ms < newest - HISTORY_MS {
-            return;
+            return false;
         }
-        if let Err(index) = self.points.binary_search_by_key(&point.ts_ms, |p| p.ts_ms) {
-            self.points.insert(index, point);
-        }
+        let Err(index) = self.points.binary_search_by_key(&point.ts_ms, |p| p.ts_ms) else {
+            return false;
+        };
+        self.points.insert(index, point);
         while self
             .points
             .front()
@@ -592,6 +616,7 @@ impl History {
         {
             self.points.pop_front();
         }
+        true
     }
 
     pub fn since_ms(&self) -> Option<i64> {

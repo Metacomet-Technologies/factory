@@ -382,7 +382,22 @@ fn bucket(points: &[&KvmPoint]) -> KvmPoint {
     }
 }
 
-/// The latest snapshot and the last 24 h of samples, in memory only.
+impl crate::series::Series for KvmPoint {
+    const KIND: &'static str = "kvm";
+    type Point = KvmPoint;
+    fn ts_ms(&self) -> i64 {
+        self.ts_ms
+    }
+    fn hour(samples: &[Self], _: Option<&Self>, hour_ms: i64) -> KvmPoint {
+        KvmPoint {
+            ts_ms: hour_ms,
+            ..bucket(&samples.iter().collect::<Vec<_>>())
+        }
+    }
+}
+
+/// The latest snapshot and the last 24 h of samples, held in memory for the charts
+/// and stored in `history.db` (crate::series), which reloads them after a restart.
 #[derive(Default)]
 pub struct Store {
     latest: Option<Read>,
@@ -470,6 +485,35 @@ impl Store {
 
     pub fn since_ms(&self) -> Option<i64> {
         self.points.front().map(|p| p.ts_ms)
+    }
+
+    /// The newest sample, which `apply` just added when it returned true.
+    pub fn newest(&self) -> Option<&KvmPoint> {
+        self.points.back()
+    }
+
+    /// Stored samples, oldest first, into a store that has read no snapshot yet.
+    pub fn seed(&mut self, points: impl IntoIterator<Item = KvmPoint>) {
+        for point in points {
+            if self
+                .points
+                .back()
+                .is_none_or(|last| point.ts_ms > last.ts_ms)
+            {
+                if point.available {
+                    self.last_available_ms = Some(point.ts_ms);
+                }
+                self.points.push_back(point);
+            }
+        }
+        let newest = self.points.back().map_or(0, |p| p.ts_ms);
+        while self
+            .points
+            .front()
+            .is_some_and(|p| p.ts_ms < newest - HISTORY_MS)
+        {
+            self.points.pop_front();
+        }
     }
 
     /// None unless the newest snapshot is a fresh kvmd reading: an unreachable,

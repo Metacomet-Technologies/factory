@@ -27,38 +27,36 @@ pub struct DeviceHistory {
     /// Null before the first sample.
     pub hourly_since_ms: Option<i64>,
     /// factory-gpu host monitoring (pressure, journal error rate, Ollama latency, runner
-    /// state), kept in memory only: at most the last 24 h and empty after a factory-api
-    /// restart. Ranges past 1 h are bucketed to about 360 points. Empty for remote devices.
+    /// state). Stored in history.db, so it survives restarts: 1h and 24h come from the
+    /// last 24 h held in memory (24h bucketed to about 360 points); 7d and 30d are one
+    /// point per stored hour with `ts_ms` at the hour start. Empty for remote devices.
     #[serde(default)]
     pub monitoring: Vec<crate::host::MonitoringPoint>,
-    /// Oldest host monitoring collection still held.
+    /// Oldest host monitoring collection or stored hour: how far back it reaches.
     #[serde(default)]
     pub monitoring_since_ms: Option<i64>,
     /// factory-kvm kvmd samples (temperature, memory, throttling flags), one a minute,
-    /// in memory only like `monitoring`: at most 24 h, empty after a restart. Ranges
-    /// past 1 h are bucketed to about 360 points. Empty for every other device.
+    /// stored and served like `monitoring`. Empty for every other device.
     #[serde(default)]
     pub kvm: Vec<crate::kvm::KvmPoint>,
-    /// Oldest kvmd sample still held.
+    /// Oldest kvmd sample or stored hour.
     #[serde(default)]
     pub kvm_since_ms: Option<i64>,
     /// Console platform health (battery, temperatures, throttling, memory pressure,
-    /// OOM kills, failed units, kiosk, SSD wear), live and backfilled samples, in memory
-    /// only like `monitoring`: at most 24 h, empty after a restart. Ranges past 1 h are
-    /// bucketed to about 360 points. Empty for devices that send no platform block.
+    /// OOM kills, failed units, kiosk, SSD wear), live and backfilled samples, stored
+    /// and served like `monitoring`. Empty for devices that send no platform block.
     #[serde(default)]
     pub platform: Vec<crate::platform::PlatformPoint>,
-    /// Oldest platform sample still held.
+    /// Oldest platform sample or stored hour.
     #[serde(default)]
     pub platform_since_ms: Option<i64>,
     /// factory-mac's macOS health (data volume free space, memory and thermal pressure,
     /// failed launchd jobs, crash reports, updates, Time Machine, runner, DerivedData,
-    /// simulators), live and backfilled samples, in memory only like `platform`: at most
-    /// 24 h, empty after a restart. Ranges past 1 h are bucketed to about 360 points.
+    /// simulators), live and backfilled samples, stored and served like `monitoring`.
     /// Empty for devices that send no macos block.
     #[serde(default)]
     pub macos: Vec<crate::macos::MacPoint>,
-    /// Oldest macOS sample still held.
+    /// Oldest macOS sample or stored hour.
     #[serde(default)]
     pub macos_since_ms: Option<i64>,
 }

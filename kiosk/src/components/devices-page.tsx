@@ -887,9 +887,7 @@ export default function DevicesPage({
         id="cpu"
         title="CPU and memory"
         subtitle={
-          kvm
-            ? `kvmd readings · ${historyWindow} · kept in memory for 24 h`
-            : `Average per bucket · ${historyWindow}`
+          kvm ? `kvmd readings · ${historyWindow}` : `Average per bucket · ${historyWindow}`
         }
         range={range}
         ranges={ranges}
@@ -948,7 +946,7 @@ export default function DevicesPage({
           key="temp-trend"
           id="temperature"
           title="Temperature"
-          subtitle={`CPU temperature · ${historyWindow} · kept in memory for 24 h`}
+          subtitle={`CPU temperature · ${historyWindow}`}
           range={range}
           ranges={ranges}
           setRange={setRange}
@@ -1201,7 +1199,7 @@ export default function DevicesPage({
             key="mac-trend"
             id="disk"
             title="Disk and memory free"
-            subtitle={`Data volume and memory free · ${historyWindow} · kept in memory for 24 h`}
+            subtitle={`Data volume and memory free · ${historyWindow}`}
             range={range}
             ranges={ranges}
             setRange={setRange}
@@ -1280,7 +1278,7 @@ export default function DevicesPage({
             key="platform-trend"
             id="temperature"
             title="Temperature and battery"
-            subtitle={`CPU package, GPU and battery health · ${historyWindow} · kept in memory for 24 h`}
+            subtitle={`CPU package, GPU and battery health · ${historyWindow}`}
             range={range}
             ranges={ranges}
             setRange={setRange}

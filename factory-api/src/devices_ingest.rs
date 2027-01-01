@@ -1400,24 +1400,49 @@ impl Registry {
         }
     }
 
-    /// Chart history for the optional `platform` and `macos` blocks.
-    fn record_platform(&self, host: &HostSnapshot) {
-        if host.platform.is_some() {
-            self.platform
+    /// Chart history for the optional `platform` and `macos` blocks. Returns the
+    /// samples the charts took, for `history.db`.
+    fn record_platform(&self, host: &HostSnapshot, into: &mut SeriesRows) {
+        if host.platform.is_some()
+            && let Some(raw) = self
+                .platform
                 .lock()
                 .expect("platform history lock")
                 .entry(host.device_id.clone())
                 .or_default()
-                .record(host);
+                .record(host)
+        {
+            into.platform.push(raw);
         }
-        if host.macos.is_some() {
-            self.macos
+        if host.macos.is_some()
+            && let Some(point) = self
+                .macos
                 .lock()
                 .expect("macos history lock")
                 .entry(host.device_id.clone())
                 .or_default()
-                .record(host);
+                .record(host)
+        {
+            into.macos.push(point);
         }
+    }
+
+    /// Reloads stored platform and macOS samples (oldest first) after a restart.
+    pub fn seed_platform(&self, device_id: &str, raw: crate::platform::Raw) {
+        self.platform
+            .lock()
+            .expect("platform history lock")
+            .entry(device_id.into())
+            .or_default()
+            .seed(raw);
+    }
+    pub fn seed_macos(&self, device_id: &str, point: crate::macos::MacPoint) {
+        self.macos
+            .lock()
+            .expect("macos history lock")
+            .entry(device_id.into())
+            .or_default()
+            .seed(point);
     }
 
     /// macOS chart points since `since` and the oldest one held.
@@ -1521,7 +1546,32 @@ fn warnings(remote: &Remote, host: &HostSnapshot) -> Vec<String> {
     warnings
 }
 
+/// Platform and macOS samples the charts took, to store in `history.db`.
+#[derive(Default)]
+pub struct SeriesRows {
+    platform: Vec<crate::platform::Raw>,
+    macos: Vec<crate::macos::MacPoint>,
+}
+
 impl crate::AppState {
+    /// Stores chart samples in `history.db`. A failure is a warning: the in-memory
+    /// charts and the rest of ingest carry on.
+    async fn store_series(&self, device_id: &str, rows: SeriesRows) {
+        if rows.platform.is_empty() && rows.macos.is_empty() {
+            return;
+        }
+        let id = device_id.to_string();
+        let result = self
+            .db
+            .write_history(&self.query_scope, move |db| {
+                crate::series::record(db, &id, &rows.platform)?;
+                crate::series::record(db, &id, &rows.macos)
+            })
+            .await;
+        self.warning("device series", result.err().map(|e| e.to_string()))
+            .await;
+    }
+
     pub fn known_device(&self, id: &str) -> bool {
         id == devices::DEVICE_ID || self.remote.tokens.devices().iter().any(|d| d == id)
     }
@@ -1662,7 +1712,9 @@ impl crate::AppState {
         host.health = devices::assess_within(&host, received_at_ms, REMOTE_STALE_MS);
         let synchronized = self.require_clock().is_ok() && sample.clock_synchronized();
         if synchronized {
-            self.remote.record_platform(&host);
+            let mut rows = SeriesRows::default();
+            self.remote.record_platform(&host, &mut rows);
+            self.store_series(&id, rows).await;
         }
         let history_written = if synchronized {
             let stored = crate::devices_history::StoredSample::from_host(&host);
@@ -1735,6 +1787,7 @@ impl crate::AppState {
         let server_clock = self.require_clock().is_ok();
         let mut results = Vec::with_capacity(samples.len());
         let mut rows = Vec::new();
+        let mut series = SeriesRows::default();
         let mut slots = Vec::new();
         for (index, sample) in samples.into_iter().enumerate() {
             let mut result = BatchSampleResult {
@@ -1768,7 +1821,7 @@ impl crate::AppState {
                         result.reason = Some("clock_unsynchronized".into());
                     } else {
                         // Charts only: backfill never reaches current state or alerts.
-                        self.remote.record_platform(&sample.host);
+                        self.remote.record_platform(&sample.host, &mut series);
                         slots.push(index);
                         rows.push(devices_history::StoredSample::from_host(&sample.host));
                     }
@@ -1776,6 +1829,7 @@ impl crate::AppState {
             }
             results.push(result);
         }
+        self.store_series(device_id, series).await;
         if !rows.is_empty() {
             let written = self
                 .db

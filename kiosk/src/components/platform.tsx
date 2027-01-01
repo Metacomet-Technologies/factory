@@ -272,8 +272,8 @@ export function PlatformPanels({
         title="Laptop history"
         subtitle={
           history?.platform_since_ms == null
-            ? "Kept in factory-api memory for 24 h"
-            : `Kept in factory-api memory for 24 h · since ${seen(history.platform_since_ms, now)}`
+            ? "Stored by factory-api: raw 7 days, hourly after"
+            : `Stored by factory-api · since ${seen(history.platform_since_ms, now)}`
         }
         icon={<Activity />}
         index={6}

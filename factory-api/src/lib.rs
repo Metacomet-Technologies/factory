@@ -21,6 +21,7 @@ pub mod platform;
 pub mod pool;
 pub mod retention;
 pub mod rollups;
+pub mod series;
 pub mod types;
 pub mod ups;
 pub mod ups_history;
@@ -100,9 +101,9 @@ pub struct AppState {
     ups_changed: Arc<tokio::sync::Notify>,
     devices_latest: Arc<RwLock<Option<devices::DeviceView>>>,
     devices_guard: Arc<AtomicBool>,
-    /// factory-gpu host monitoring, in memory only (24 h).
+    /// factory-gpu host monitoring: 24 h in memory, stored in history.db.
     host: Arc<std::sync::Mutex<host::Store>>,
-    /// factory-kvm's kvmd snapshot reads, in memory only (24 h).
+    /// factory-kvm's kvmd snapshot reads: 24 h in memory, stored in history.db.
     kvm: Arc<std::sync::Mutex<kvm::Store>>,
     /// The latest CI snapshot; history lives in `ci.db`.
     ci: Arc<std::sync::Mutex<ci::Store>>,
@@ -193,6 +194,46 @@ impl AppState {
             warnings: Default::default(),
             events: broadcast::channel(1024).0,
         })
+    }
+    /// Reloads the last 24 h of stored per-node series into the in-memory charts, so
+    /// a restart keeps them. Call once, after `remote` is installed and before
+    /// `start_collectors`. An unreadable row is skipped; a failed read is a warning.
+    pub async fn load_series(&self) {
+        let since = now_ms() - 24 * 3_600_000;
+        let rows = match self
+            .db
+            .history
+            .read(&self.query_scope, move |db| series::load(db, since))
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.warning("series reload", Some(error.to_string())).await;
+                return;
+            }
+        };
+        let (mut monitoring, mut kvm, mut skipped) = (vec![], vec![], 0);
+        for (device, kind, point) in rows {
+            let parsed = match kind.as_str() {
+                "monitoring" if device == devices::DEVICE_ID => {
+                    serde_json::from_str(&point).map(|s| monitoring.push(s))
+                }
+                "kvm" if device == kvm::DEVICE_ID => {
+                    serde_json::from_str(&point).map(|p| kvm.push(p))
+                }
+                "platform" => {
+                    serde_json::from_str(&point).map(|r| self.remote.seed_platform(&device, r))
+                }
+                "macos" => serde_json::from_str(&point).map(|p| self.remote.seed_macos(&device, p)),
+                _ => Ok(()),
+            };
+            skipped += usize::from(parsed.is_err());
+        }
+        if skipped > 0 {
+            tracing::warn!(skipped, "unreadable stored series samples skipped");
+        }
+        self.host_store().seed(monitoring);
+        self.kvm_store().seed(kvm);
     }
     pub async fn check_clock(&self) -> bool {
         let synchronized =
@@ -869,14 +910,22 @@ impl AppState {
         let Ok(read) = tokio::task::spawn_blocking(move || kvm::read_snapshot(&root)).await else {
             return;
         };
-        let view = {
+        let (view, point) = {
             let mut store = self.kvm_store();
             if !store.apply(read) {
                 return;
             }
-            store.device_view(now_ms())
+            (store.device_view(now_ms()), store.newest().cloned())
         };
         self.emit("devices.sample", &view);
+        let result = self
+            .db
+            .write_history(&self.query_scope, move |db| {
+                series::record(db, kvm::DEVICE_ID, &Vec::from_iter(point))
+            })
+            .await;
+        self.warning("kvm series", result.err().map(|e| e.to_string()))
+            .await;
         if view.kvm.as_ref().is_some_and(|k| k.health.is_some()) {
             let sample = devices_history::StoredSample::from_view(&view);
             let result = self
@@ -944,7 +993,7 @@ impl AppState {
     }
     /// One host monitoring collection; never on a request path.
     pub async fn collect_host(&self) {
-        host::collect(
+        let sample = host::collect(
             &self.devices_root,
             &self.ollama_url,
             &self.client,
@@ -952,6 +1001,14 @@ impl AppState {
             now_ms(),
         )
         .await;
+        let result = self
+            .db
+            .write_history(&self.query_scope, move |db| {
+                series::record(db, devices::DEVICE_ID, &[sample])
+            })
+            .await;
+        self.warning("host series", result.err().map(|e| e.to_string()))
+            .await;
     }
     pub async fn collect_devices(&self, sampler: &mut devices::Sampler) {
         if self.devices_guard.swap(true, Ordering::AcqRel) {
@@ -1287,6 +1344,18 @@ impl AppState {
                                     .warning(
                                         "network retention",
                                         network_retention.err().map(|e| e.to_string()),
+                                    )
+                                    .await;
+                                let series_retention = state
+                                    .db
+                                    .write_history(&state.query_scope, |db| {
+                                        series::retain(db, now_ms())
+                                    })
+                                    .await;
+                                state
+                                    .warning(
+                                        "series retention",
+                                        series_retention.err().map(|e| e.to_string()),
                                     )
                                     .await;
                                 let ci_retention = state

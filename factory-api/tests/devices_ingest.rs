@@ -81,6 +81,7 @@ async fn state(dir: &Path, tokens: &Path) -> AppState {
         tokens,
     )));
     state.db.clock_synchronized.store(true, Ordering::Release);
+    state.load_series().await;
     state
 }
 
@@ -788,11 +789,12 @@ async fn remote_views_go_stale_and_reads_keep_their_budgets() {
         scope.counts().data
     );
 
-    // Reads: list and current from memory, history and its oldest hour in two statements.
+    // Reads: list and current from memory; history, its oldest hour and how far back
+    // the stored per-node series reach in three statements.
     for (path, budget) in [
         ("/v1/devices", 0),
         ("/v1/devices/factory-console", 0),
-        ("/v1/devices/factory-console/history?range=24h", 2),
+        ("/v1/devices/factory-console/history?range=24h", 3),
     ] {
         let scope = factory_db::Scope::default();
         let api = serve_scoped(state.clone(), scope.clone()).await;
@@ -1330,6 +1332,38 @@ async fn platform_charts_live_and_backfilled_samples_and_attributes_dashboard_fe
         history["platform_since_ms"].as_i64(),
         points[0]["ts_ms"].as_i64()
     );
+    api.server.abort();
+    state.db.close().await.unwrap();
+
+    // A restart reloads the same chart from history.db, increases included, and
+    // 7d and 30d read its hourly rollups.
+    let restarted = crate::state(dir.path(), &tokens).await;
+    let api = serve(restarted).await;
+    let (_, reloaded) = api
+        .get("/v1/devices/factory-console/history?range=1h")
+        .await;
+    assert_eq!(reloaded["platform"], history["platform"]);
+    assert_eq!(reloaded["platform_since_ms"], history["platform_since_ms"]);
+    for range in ["7d", "30d"] {
+        let (_, long) = api
+            .get(&format!(
+                "/v1/devices/factory-console/history?range={range}"
+            ))
+            .await;
+        let hours = long["platform"].as_array().unwrap();
+        assert!(!hours.is_empty() && hours.len() <= 2, "{range}: {long}");
+        assert!(
+            hours
+                .iter()
+                .all(|h| h["ts_ms"].as_i64().unwrap() % 3_600_000 == 0)
+        );
+        // Three kills in the window, whichever hour they fall in.
+        let kills: i64 = hours.iter().filter_map(|h| h["oom_kills"].as_i64()).sum();
+        assert_eq!(kills, 3, "{range}");
+        assert!(
+            long["platform_since_ms"].as_i64().unwrap() <= points[0]["ts_ms"].as_i64().unwrap()
+        );
+    }
     api.server.abort();
 }
 

@@ -71,6 +71,25 @@ buckets raw rows. The longer ranges read hourly rollups, so `30d` reaches back a
 far as rollups exist; `hourly_since_ms` is the oldest one. Missing hours are left
 empty.
 
+## Persisted series
+
+The per-node series the charts show beside the host samples live in
+`history.db` next to `requests.db`: factory-gpu host monitoring, PiKVM kvmd,
+factory-console platform and factory-mac macOS. factory-api creates and
+migrates it on open, like `ci.db`, with no offline step. `series_samples` holds
+each sample the in-memory chart takes, as a JSON object, with its
+`(device_id, series, ts_ms)` key as the dedupe record. `series_rollup_hourly`
+holds one point per hour, bucketed the way the 24 h chart buckets raw samples,
+recomputed in the same transaction as each insert (and for the next hour, whose
+first counter increase starts from it). Raw rows stay 7 days and are deleted in
+batches of 1000 only after their hour's rollup is committed; hourly rows stay.
+
+At startup factory-api reloads the last 24 h into memory before any collector
+runs, so `1h` and `24h` resume after a restart. `7d` and `30d` read the hourly
+rollups. Each `*_since_ms` is the oldest stored sample, or the oldest stored hour
+once raw rows of that hour are gone. The nightly backup includes `history.db`
+as `history`.
+
 ## Schema
 
 Migration version 2 on the requests database adds `device_samples` and
@@ -187,9 +206,10 @@ running, so its disabled standby state never reads as failing.
 `devices.sample` SSE frame carries the same object. The history response adds
 `monitoring`, a list of points with the pressure avg10 values, journal errors
 per minute, Ollama latency and the amp-runner state, plus
-`monitoring_since_ms`. The collector keeps 24 hours in memory, so history
-restarts empty with factory-api and `7d` shows at most the last day. Ranges
-longer than 1 hour are bucketed to at most 360 points; a bucket reports
+`monitoring_since_ms`. The collector keeps 24 hours in memory and stores every
+collection in `history.db` ([Persisted series](#persisted-series)), so a restart
+keeps the chart and `7d` and `30d` read hourly rollups. The 24 hour range is
+bucketed to at most 360 points; a bucket reports
 `failing` if any collection in it was failing, else `busy` if any was busy.
 
 Each filesystem of factory-gpu also carries `fill`: the growth in bytes per
@@ -611,7 +631,7 @@ device id.
 | availability (`available`, `unreachable`, `error`, `not_published`, `permission_denied`, `stale`), last reading, detail | `kvm` of the view |
 | CPU %, memory %, memory bytes, CPU °C, throttling flags `now`/`past`, `raw_flags`, `ignore_past` | `kvm.health` |
 | `model`, `base`, `board`, `type`, `video` | `kvm.platform`, kept while unreachable |
-| CPU %, memory %, CPU °C, each flag's `now` | `kvm` points of the history, 24 h in memory, bucketed past 1 h (a flag is true if any sample had it) |
+| CPU %, memory %, CPU °C, each flag's `now` | `kvm` points of the history, 24 h in memory and stored in history.db, bucketed past 1 h, hourly for 7d and 30d (a flag is true if any sample had it) |
 
 Everything kvmd does not report (uptime, load, swap, disk, network,
 filesystems, drives, fans) is `unsupported` with "not reported by kvmd". A
@@ -694,7 +714,7 @@ capability or writable path was added. The SMART helper now also passes NVMe
 
 The API returns these in `/v1/devices/factory-console` (`device.platform`,
 `dashboard_refresh`) and `/v1/devices/factory-console/history`
-(`platform`, 24 h in memory). The kiosk's `/devices/factory-console` shows a
+(`platform`, 24 h in memory and stored in history.db). The kiosk's `/devices/factory-console` shows a
 **Laptop health** panel, a **Kiosk** panel (Live or Not live) and **Laptop
 history** charts (battery health with charge limit and cycles, CPU and GPU
 temperature, memory pressure, throttle events). `/v1/fleet` is unchanged: the
@@ -798,7 +818,7 @@ allowlist change: enrolling its token is enough.
 | Simulators | `~agent/Library/Developer/CoreSimulator/Devices` | CI host panel, chart |
 
 The API returns these in `/v1/devices/factory-mac` (`device.macos`) and
-`/v1/devices/factory-mac/history` (`macos`, 24 h in memory). The kiosk's
+`/v1/devices/factory-mac/history` (`macos`, 24 h in memory and stored in history.db). The kiosk's
 `/devices/factory-mac` shows a **Mac health** panel, a **CI host** panel and
 **Mac history** charts (free space, memory, thermal pressure, launchd jobs,
 crashes and updates, DerivedData and simulators, runner online and busy).

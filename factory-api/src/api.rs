@@ -512,19 +512,51 @@ async fn history_for(state: &AppState, device_id: &str, request: Request<Body>) 
             ))
         })
         .await;
-    let (monitoring, monitoring_since_ms) = if device_id == devices::DEVICE_ID {
+    // Past 24 h the per-node series come from history.db's hourly rollups; up to 24 h
+    // from memory, which a restart reloads from history.db.
+    let long = now - since > 24 * devices_history::HOUR_MS;
+    let id = device_id.to_string();
+    let stored = state
+        .db
+        .history
+        .read(&state.query_scope, move |db| {
+            crate::series::stored(db, &id, long.then_some((since, now)))
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "history.db unreadable; serving in-memory series");
+            Default::default()
+        });
+    let oldest = |kind: &str, held: Option<i64>| {
+        stored
+            .since
+            .iter()
+            .find(|(k, _)| k == kind)
+            .map(|(_, at)| *at)
+            .into_iter()
+            .chain(held)
+            .min()
+    };
+    let (monitoring, held) = if device_id == devices::DEVICE_ID {
         state.host_history(since, now - since)
     } else {
         (vec![], None)
     };
-    let (kvm, kvm_since_ms) = if device_id == crate::kvm::DEVICE_ID {
+    let monitoring_since_ms = oldest("monitoring", held);
+    let monitoring = if long { stored.monitoring } else { monitoring };
+    let (kvm, held) = if device_id == crate::kvm::DEVICE_ID {
         state.kvm_history(since, now - since)
     } else {
         (vec![], None)
     };
-    let (platform, platform_since_ms) =
-        state.remote.platform_history(device_id, since, now - since);
-    let (macos, macos_since_ms) = state.remote.macos_history(device_id, since, now - since);
+    let kvm_since_ms = oldest("kvm", held);
+    let kvm = if long { stored.kvm } else { kvm };
+    let (platform, held) = state.remote.platform_history(device_id, since, now - since);
+    let platform_since_ms = oldest("platform", held);
+    let platform = if long { stored.platform } else { platform };
+    let (macos, held) = state.remote.macos_history(device_id, since, now - since);
+    let macos_since_ms = oldest("macos", held);
+    let macos = if long { stored.macos } else { macos };
     match points {
         Ok((points, hourly_since_ms)) => Json(DeviceHistory {
             device_id: device_id.into(),

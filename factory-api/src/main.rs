@@ -268,6 +268,8 @@ async fn main() -> anyhow::Result<()> {
     }
     state.alerts = std::sync::Arc::new(alerts::Alerting::new(alerts_config));
     state.check_clock().await;
+    // Before any collector adds a sample, so the charts resume where they stopped.
+    state.load_series().await;
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     let tasks = state.start_collectors();
     tracing::info!(listen=%args.listen, "factory-api listening");

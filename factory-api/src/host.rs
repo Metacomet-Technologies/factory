@@ -1,7 +1,8 @@
 //! factory-gpu host monitoring beyond the device sample (docs/devices.md, Host
 //! monitoring). Every 30 s, off every request path, the collector reads pressure stall
 //! information, counts error-priority journal entries, times Ollama's `/api/tags` and
-//! reads systemd unit and runner state. Results live in memory only, at most 24 h.
+//! reads systemd unit and runner state. Results stay in memory for 24 h; each
+//! collection is also stored in history.db (crate::series) for longer charts.
 //! This module also reads the kernel log for the gpu:xid, kernel:oom and
 //! kernel:hardware alerts (docs/alerts.md).
 use crate::devices::Availability;
@@ -165,6 +166,32 @@ pub struct MonitoringPoint {
     pub amp_runner: Option<RunnerStatus>,
 }
 
+/// One stored collection: its point and the span its journal error count covers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitoringSample {
+    #[serde(flatten)]
+    pub point: MonitoringPoint,
+    pub span_ms: i64,
+}
+
+impl crate::series::Series for MonitoringSample {
+    const KIND: &'static str = "monitoring";
+    type Point = MonitoringPoint;
+    fn ts_ms(&self) -> i64 {
+        self.point.ts_ms
+    }
+    fn hour(samples: &[Self], _: Option<&Self>, hour_ms: i64) -> MonitoringPoint {
+        let pairs: Vec<(MonitoringPoint, i64)> = samples
+            .iter()
+            .map(|s| (s.point.clone(), s.span_ms))
+            .collect();
+        MonitoringPoint {
+            ts_ms: hour_ms,
+            ..bucket(&pairs.iter().collect::<Vec<_>>())
+        }
+    }
+}
+
 /// What the alert engine reads for the systemd alerts.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UnitAlertInput {
@@ -246,6 +273,26 @@ impl Store {
     pub fn since_ms(&self) -> Option<i64> {
         self.points.front().map(|(p, _)| p.ts_ms)
     }
+    /// Stored collections, oldest first, into a store that has collected nothing yet.
+    pub fn seed(&mut self, samples: impl IntoIterator<Item = MonitoringSample>) {
+        for sample in samples {
+            if self
+                .points
+                .back()
+                .is_none_or(|(last, _)| sample.point.ts_ms > last.ts_ms)
+            {
+                self.points.push_back((sample.point, sample.span_ms));
+            }
+        }
+        let newest = self.points.back().map_or(0, |(p, _)| p.ts_ms);
+        while self
+            .points
+            .front()
+            .is_some_and(|(p, _)| newest - p.ts_ms > HISTORY_MS)
+        {
+            self.points.pop_front();
+        }
+    }
     /// Points at or after `since`: every collection up to 1 h, else fixed buckets of
     /// `range_ms / 360`.
     pub fn history(&self, since: i64, range_ms: i64) -> Vec<MonitoringPoint> {
@@ -304,7 +351,8 @@ impl Store {
         }
         count - seen.front().map_or(count, |(_, first)| *first)
     }
-    fn record(&mut self, now: i64, read: Collected) {
+    /// Returns the collection to store.
+    fn record(&mut self, now: i64, read: Collected) -> MonitoringSample {
         let span = self
             .last_collect_ms
             .map_or(INTERVAL.as_millis() as i64, |at| now - at);
@@ -428,7 +476,7 @@ impl Store {
                 .find(|r| r.unit == AMP_RUNNER)
                 .map(|r| r.status),
         };
-        self.points.push_back((point, span));
+        self.points.push_back((point.clone(), span));
         while self
             .points
             .front()
@@ -444,6 +492,10 @@ impl Store {
             runners,
             units,
         });
+        MonitoringSample {
+            point,
+            span_ms: span,
+        }
     }
 }
 
@@ -915,14 +967,15 @@ async fn read_units(root: &Path) -> Result<UnitRead, String> {
     Ok((failed, shows, work))
 }
 
-/// One collection. Each part fails on its own; none blocks a request.
+/// One collection. Each part fails on its own; none blocks a request. Returns the
+/// collection to store.
 pub async fn collect(
     root: &Path,
     ollama_url: &str,
     client: &reqwest::Client,
     store: &std::sync::Mutex<Store>,
     now: i64,
-) {
+) -> MonitoringSample {
     let pressure_root = root.to_path_buf();
     let (pressure, journal, ollama, units) = tokio::join!(
         tokio::task::spawn_blocking(move || read_pressure(&pressure_root)),
@@ -949,7 +1002,7 @@ pub async fn collect(
             ollama,
             units,
         },
-    );
+    )
 }
 
 /// One kernel log line.

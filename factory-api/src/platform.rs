@@ -1224,9 +1224,10 @@ pub fn collect(
     platform
 }
 
-/// One block's chart readings. Counters stay cumulative until `History::points`.
-#[derive(Debug, Clone)]
-struct Raw {
+/// One block's chart readings, as held in memory and stored in `history.db`.
+/// Counters stay cumulative until `History::points`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Raw {
     ts_ms: i64,
     boot_id: Option<String>,
     battery_health_percent: Option<f64>,
@@ -1247,7 +1248,7 @@ struct Raw {
 
 /// One sample, or a bucket of them for ranges past 1 h. Event counts are the
 /// increase since the previous sample of the same boot; null across a reboot.
-#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct PlatformPoint {
     pub ts_ms: i64,
     pub battery_health_percent: Option<f64>,
@@ -1338,7 +1339,55 @@ fn bucket(points: &[PlatformPoint]) -> PlatformPoint {
     }
 }
 
-/// One device's platform readings for the last 24 h, in memory only. Live and
+/// Chart points for `raws` (oldest first) at or after `since`; `previous` is the
+/// sample before the first, which a counter's first increase starts from.
+fn chart<'a>(
+    raws: impl IntoIterator<Item = &'a Raw>,
+    mut previous: Option<&'a Raw>,
+    since: i64,
+) -> Vec<PlatformPoint> {
+    let mut points = Vec::new();
+    for raw in raws {
+        if raw.ts_ms >= since {
+            points.push(PlatformPoint {
+                ts_ms: raw.ts_ms,
+                battery_health_percent: raw.battery_health_percent,
+                battery_cycle_count: raw.battery_cycle_count,
+                charge_limit_percent: raw.charge_limit_percent,
+                cpu_package_c: raw.cpu_package_c,
+                gpu_temp_c: raw.gpu_temp_c,
+                memory_some_avg10: raw.memory_some_avg10,
+                memory_full_avg10: raw.memory_full_avg10,
+                core_throttle_events: increase(previous, raw, |r| r.core_throttle),
+                package_throttle_events: increase(previous, raw, |r| r.package_throttle),
+                oom_kills: increase(previous, raw, |r| r.oom_kills),
+                failed_units: raw.failed_units,
+                browser_running: raw.browser_running,
+                screen_on: raw.screen_on,
+                ssd_percentage_used: raw.ssd_percentage_used,
+            });
+        }
+        previous = Some(raw);
+    }
+    points
+}
+
+impl crate::series::Series for Raw {
+    const KIND: &'static str = "platform";
+    type Point = PlatformPoint;
+    fn ts_ms(&self) -> i64 {
+        self.ts_ms
+    }
+    fn hour(samples: &[Self], before: Option<&Self>, hour_ms: i64) -> PlatformPoint {
+        PlatformPoint {
+            ts_ms: hour_ms,
+            ..bucket(&chart(samples, before, i64::MIN))
+        }
+    }
+}
+
+/// One device's platform readings for the last 24 h, held in memory for the charts and
+/// stored in `history.db` (crate::series), which reloads them after a restart. Live and
 /// backfilled samples both land here in time order; only charts read it.
 #[derive(Debug, Default)]
 pub struct History {
@@ -1346,22 +1395,30 @@ pub struct History {
 }
 
 impl History {
-    pub fn record(&mut self, host: &HostSnapshot) {
-        let Some(platform) = &host.platform else {
-            return;
-        };
+    /// Returns the sample to store, unless it is a duplicate or older than 24 h.
+    pub fn record(&mut self, host: &HostSnapshot) -> Option<Raw> {
+        let platform = host.platform.as_ref()?;
         let raw = Raw::of(host, platform);
+        self.insert(raw.clone()).then_some(raw)
+    }
+
+    /// A stored sample, reloaded after a restart.
+    pub fn seed(&mut self, raw: Raw) {
+        self.insert(raw);
+    }
+
+    fn insert(&mut self, raw: Raw) -> bool {
         let newest = self
             .raw
             .back()
             .map_or(raw.ts_ms, |r| r.ts_ms.max(raw.ts_ms));
         if raw.ts_ms < newest - HISTORY_MS {
-            return;
+            return false;
         }
-        match self.raw.binary_search_by_key(&raw.ts_ms, |r| r.ts_ms) {
-            Ok(_) => {}
-            Err(index) => self.raw.insert(index, raw),
-        }
+        let Err(index) = self.raw.binary_search_by_key(&raw.ts_ms, |r| r.ts_ms) else {
+            return false;
+        };
+        self.raw.insert(index, raw);
         while self
             .raw
             .front()
@@ -1369,6 +1426,7 @@ impl History {
         {
             self.raw.pop_front();
         }
+        true
     }
 
     pub fn since_ms(&self) -> Option<i64> {
@@ -1376,30 +1434,7 @@ impl History {
     }
 
     pub fn points(&self, since: i64, range_ms: i64) -> Vec<PlatformPoint> {
-        let mut previous: Option<&Raw> = None;
-        let mut points = Vec::new();
-        for raw in &self.raw {
-            if raw.ts_ms >= since {
-                points.push(PlatformPoint {
-                    ts_ms: raw.ts_ms,
-                    battery_health_percent: raw.battery_health_percent,
-                    battery_cycle_count: raw.battery_cycle_count,
-                    charge_limit_percent: raw.charge_limit_percent,
-                    cpu_package_c: raw.cpu_package_c,
-                    gpu_temp_c: raw.gpu_temp_c,
-                    memory_some_avg10: raw.memory_some_avg10,
-                    memory_full_avg10: raw.memory_full_avg10,
-                    core_throttle_events: increase(previous, raw, |r| r.core_throttle),
-                    package_throttle_events: increase(previous, raw, |r| r.package_throttle),
-                    oom_kills: increase(previous, raw, |r| r.oom_kills),
-                    failed_units: raw.failed_units,
-                    browser_running: raw.browser_running,
-                    screen_on: raw.screen_on,
-                    ssd_percentage_used: raw.ssd_percentage_used,
-                });
-            }
-            previous = Some(raw);
-        }
+        let points = chart(&self.raw, None, since);
         if range_ms <= 3_600_000 {
             return points;
         }

@@ -2381,14 +2381,14 @@
             ]
           },
           "kvm": {
-            "description": "factory-kvm kvmd samples (temperature, memory, throttling flags), one a minute,\nin memory only like `monitoring`: at most 24 h, empty after a restart. Ranges\npast 1 h are bucketed to about 360 points. Empty for every other device.",
+            "description": "factory-kvm kvmd samples (temperature, memory, throttling flags), one a minute,\nstored and served like `monitoring`. Empty for every other device.",
             "items": {
               "$ref": "#/components/schemas/KvmPoint"
             },
             "type": "array"
           },
           "kvm_since_ms": {
-            "description": "Oldest kvmd sample still held.",
+            "description": "Oldest kvmd sample or stored hour.",
             "format": "int64",
             "type": [
               "integer",
@@ -2396,14 +2396,14 @@
             ]
           },
           "macos": {
-            "description": "factory-mac's macOS health (data volume free space, memory and thermal pressure,\nfailed launchd jobs, crash reports, updates, Time Machine, runner, DerivedData,\nsimulators), live and backfilled samples, in memory only like `platform`: at most\n24 h, empty after a restart. Ranges past 1 h are bucketed to about 360 points.\nEmpty for devices that send no macos block.",
+            "description": "factory-mac's macOS health (data volume free space, memory and thermal pressure,\nfailed launchd jobs, crash reports, updates, Time Machine, runner, DerivedData,\nsimulators), live and backfilled samples, stored and served like `monitoring`.\nEmpty for devices that send no macos block.",
             "items": {
               "$ref": "#/components/schemas/MacPoint"
             },
             "type": "array"
           },
           "macos_since_ms": {
-            "description": "Oldest macOS sample still held.",
+            "description": "Oldest macOS sample or stored hour.",
             "format": "int64",
             "type": [
               "integer",
@@ -2411,14 +2411,14 @@
             ]
           },
           "monitoring": {
-            "description": "factory-gpu host monitoring (pressure, journal error rate, Ollama latency, runner\nstate), kept in memory only: at most the last 24 h and empty after a factory-api\nrestart. Ranges past 1 h are bucketed to about 360 points. Empty for remote devices.",
+            "description": "factory-gpu host monitoring (pressure, journal error rate, Ollama latency, runner\nstate). Stored in history.db, so it survives restarts: 1h and 24h come from the\nlast 24 h held in memory (24h bucketed to about 360 points); 7d and 30d are one\npoint per stored hour with `ts_ms` at the hour start. Empty for remote devices.",
             "items": {
               "$ref": "#/components/schemas/MonitoringPoint"
             },
             "type": "array"
           },
           "monitoring_since_ms": {
-            "description": "Oldest host monitoring collection still held.",
+            "description": "Oldest host monitoring collection or stored hour: how far back it reaches.",
             "format": "int64",
             "type": [
               "integer",
@@ -2426,14 +2426,14 @@
             ]
           },
           "platform": {
-            "description": "Console platform health (battery, temperatures, throttling, memory pressure,\nOOM kills, failed units, kiosk, SSD wear), live and backfilled samples, in memory\nonly like `monitoring`: at most 24 h, empty after a restart. Ranges past 1 h are\nbucketed to about 360 points. Empty for devices that send no platform block.",
+            "description": "Console platform health (battery, temperatures, throttling, memory pressure,\nOOM kills, failed units, kiosk, SSD wear), live and backfilled samples, stored\nand served like `monitoring`. Empty for devices that send no platform block.",
             "items": {
               "$ref": "#/components/schemas/PlatformPoint"
             },
             "type": "array"
           },
           "platform_since_ms": {
-            "description": "Oldest platform sample still held.",
+            "description": "Oldest platform sample or stored hour.",
             "format": "int64",
             "type": [
               "integer",

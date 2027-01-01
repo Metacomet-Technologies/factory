@@ -179,8 +179,8 @@ export function HostMonitoringPanels({
         title="Pressure & services history"
         subtitle={
           history?.monitoring_since_ms == null
-            ? "Kept in factory-api memory for 24 h"
-            : `Kept in factory-api memory for 24 h · since ${seen(history.monitoring_since_ms, now)}`
+            ? "Stored by factory-api: raw 7 days, hourly after"
+            : `Stored by factory-api · since ${seen(history.monitoring_since_ms, now)}`
         }
         icon={<Activity />}
         index={5}
