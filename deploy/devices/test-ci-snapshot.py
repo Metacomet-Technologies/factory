@@ -44,6 +44,8 @@ class GitHub:
         self.limit_runners = False
         # Extra runs for the factory repository, their jobs and jobs-list totals by run id.
         self.extra_runs, self.extra_jobs, self.totals = [], {}, {}
+        # Runs deleted on GitHub (their jobs 404) and jobs answered by GET actions/jobs/{id}.
+        self.deleted, self.job_status = set(), {}
         server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
         self.server = server
         self.url = f"http://127.0.0.1:{server.server_address[1]}"
@@ -190,10 +192,15 @@ class GitHub:
                 if status:
                     runs = [r for r in runs if r["status"] == status]
                 return 200, {}, {"total_count": len(runs), "workflow_runs": runs}
-            if rest.startswith("actions/runs/") and rest.endswith("/jobs"):
-                if not readable:
+            if rest.startswith("actions/jobs/"):
+                job_id = int(rest.split("/")[2])
+                if not readable or job_id not in self.job_status:
                     return 404, {}, missing
+                return 200, {}, {"id": job_id, "status": self.job_status[job_id]}
+            if rest.startswith("actions/runs/") and rest.endswith("/jobs"):
                 run_id = int(rest.split("/")[2])
+                if not readable or run_id in self.deleted:
+                    return 404, {}, missing
                 jobs = self.jobs(run_id)
                 return 200, {}, {"total_count": self.totals.get(run_id, len(jobs)), "jobs": jobs[:100]}
             if rest == "actions/variables":
@@ -479,6 +486,38 @@ class CollectorTest(unittest.TestCase):
         self.assertIsNone(durations[82])  # no job ran
         stats = {r["name"]: r for r in snapshot["repos"]}["factory"]["stats"]
         self.assertEqual(stats["avg_duration_ms"], (3 * 4 * MIN + 2 * MIN) // 4)
+
+    def test_deleted_runs_and_day_old_queued_jobs_leave_the_queue(self):
+        def ghost(run_id, created):
+            run = {**self.github.runs()[0], "id": run_id, "name": "pages build and deployment",
+                   "created_at": iso(created), "run_started_at": iso(created), "updated_at": iso(created)}
+            job = {"id": run_id * 10 + 1, "run_id": run_id, "name": "build", "status": "queued",
+                   "conclusion": None, "labels": ["ubuntu-latest"], "runner_name": None,
+                   "runner_group_name": None, "created_at": iso(created), "started_at": None,
+                   "completed_at": None, "html_url": f"https://github.com/x/job/{run_id * 10 + 1}"}
+            return run, [job]
+        (fresh, fresh_jobs), (old, old_jobs) = ghost(201, NOW - 20 * MIN), ghost(202, NOW - 136 * 24 * 60 * MIN)
+        self.github.extra_runs = [fresh, old]
+        self.github.extra_jobs = {201: fresh_jobs, 202: old_jobs}
+        self.github.granted = True
+        queued = lambda snapshot: sorted(item["id"] for item in snapshot["queue"]["items"])
+        asked = lambda part: sum(1 for _, path, _ in self.github.requests if part in path)
+        # A job queued 136 days is checked once directly, never listed; GitHub no longer has it.
+        snapshot = self.poll()
+        self.assertEqual(queued(snapshot), [1001, 2011])
+        self.assertEqual(asked("/actions/jobs/2021"), 1)
+        # GitHub deletes run 201 while its status list still names it: its jobs 404, so the
+        # cached "queued" list is dropped instead of reused, and the run is not asked again.
+        self.github.deleted.add(201)
+        snapshot = self.poll(NOW + MIN)
+        self.assertEqual(queued(snapshot), [1001])
+        self.assertFalse({2011, 2021} & {job["id"] for job in snapshot["jobs"]})
+        self.assertFalse({201, 202} & {run["id"] for run in snapshot["runs"]})
+        before = asked("/actions/runs/201/jobs"), asked("/actions/runs/202/jobs")
+        snapshot = self.poll(NOW + 2 * MIN)
+        self.assertEqual(queued(snapshot), [1001])
+        self.assertEqual((asked("/actions/runs/201/jobs"), asked("/actions/runs/202/jobs")), before)
+        self.assertEqual(asked("/actions/jobs/2021"), 1)
 
     def test_stored_readings_are_recomputed(self):
         self.add_late_updated_runs()

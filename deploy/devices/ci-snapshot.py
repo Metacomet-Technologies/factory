@@ -59,6 +59,12 @@ LOW_REMAINING = 300
 RECENT_RUNS = 10
 RUN_PAGE = 20
 STUCK_MS = 15 * 60_000
+# GitHub fails a job that waits 24 h for a runner, so one queued longer is a leftover: it is
+# checked once directly and never shown, timed or alerted on.
+MAX_QUEUED_MS = 24 * 3_600_000
+# Deleted runs and checked leftovers are remembered this long, so a list that still names
+# them costs no request.
+GONE_KEEP_MS = 7 * 24 * 3_600_000
 BLOCKED_RETRY_S = 600
 CAP = 4 * 1_048_576
 # factory-gpu's Linux slots are factory-linux-runner@1..N, discovered every poll.
@@ -661,6 +667,28 @@ def recompute_durations(snapshot):
             row["stats"]["avg_duration_ms"] = average_duration([r for r in runs if r.get("repo") == row.get("name")])
 
 
+def leftover(client, cache, job, checked):
+    """Checks a job queued over 24 h once, directly: a 404 or completed job is evicted."""
+    key = str(job["id"])
+    if key in checked or client.low():
+        return
+    try:
+        # Unconditional: a 304 would hand back the cached body this check doubts.
+        body = client.get(f"/repos/{ORG}/{job['repo']}/actions/jobs/{job['id']}", conditional=False)
+        result = body.get("status") if isinstance(body, dict) else None
+    except Blocked as error:
+        result = "gone" if error.status == 404 else f"HTTP {error.status}"
+    except (Limited, OutOfBudget):
+        return
+    checked[key] = {"at_ms": now_ms(), "run_id": job["run_id"], "result": result}
+    run = str(job["run_id"])
+    if result == "gone":
+        cache.setdefault("gone_runs", {})[run] = now_ms()
+    if result in ("gone", "completed"):
+        # The next poll lists the run's jobs afresh, or skips the run.
+        cache.setdefault("jobs", {}).pop(run, None)
+
+
 def job_entry(repo, run, job):
     return {
         "id": job.get("id"),
@@ -793,6 +821,10 @@ def collect(client: Client, cache: dict, credentials: Path) -> dict:
     # Per repository: runs and their jobs, Actions settings, variables and repo-level runners.
     all_runs, all_jobs, repo_rows = [], [], []
     job_cache = cache.setdefault("jobs", {})
+    # Runs GitHub answered 404 for: deleted, though a list may still name them for a while.
+    gone = cache.setdefault("gone_runs", {})
+    for key in [k for k, at in gone.items() if at < now_ms() - GONE_KEEP_MS]:
+        del gone[key]
     live_runs = set()
     for name in sorted(repos):
         repo = repos[name]
@@ -827,6 +859,8 @@ def collect(client: Client, cache: dict, credentials: Path) -> dict:
             if not isinstance(run["id"], int):
                 continue
             key = str(run["id"])
+            if key in gone:
+                continue
             stamp = [raw.get("updated_at"), raw.get("run_attempt"), raw.get("status")]
             cached = job_cache.get(key)
             # Entries cached before totals were kept are refetched once when they may be partial.
@@ -836,13 +870,23 @@ def collect(client: Client, cache: dict, credentials: Path) -> dict:
             if current is None and client.low():
                 current = cached
             elif current is None:
+                path = f"{base}/actions/runs/{run['id']}/jobs?per_page=100&filter=latest"
                 try:
-                    body = client.get(f"{base}/actions/runs/{run['id']}/jobs?per_page=100&filter=latest")
+                    body = client.get(path)
                     jobs = [j for j in (body.get("jobs") or []) if isinstance(j, dict)]
                     total = body.get("total_count")
                     current = job_cache[key] = {"stamp": stamp, "jobs": jobs, "at_ms": now_ms(),
                                                 "total": total if isinstance(total, int) else None}
-                except (Blocked, Limited, OutOfBudget) as error:
+                except Blocked as error:
+                    if error.status == 404:
+                        # The run is gone: its last cached jobs must not live on in the queue.
+                        gone[key] = now_ms()
+                        job_cache.pop(key, None)
+                        client.etags.pop(path, None)
+                        continue
+                    run["jobs_detail"] = refused(error, NEEDS["jobs"])["detail"]
+                    current = cached
+                except (Limited, OutOfBudget) as error:
                     run["jobs_detail"] = refused(error, NEEDS["jobs"])["detail"]
                     current = cached
             jobs = current["jobs"] if current else None
@@ -869,15 +913,23 @@ def collect(client: Client, cache: dict, credentials: Path) -> dict:
         for raw in repo_runners.get("runners") or []:
             runners.append(runner_entry(raw, "repo", name))
         repo_rows.append(row)
-    # Forget job lists of runs that left every list.
+    # Forget job lists of runs that left every list, and their ETag bodies with them.
     for key in [k for k in job_cache if k not in live_runs]:
         del job_cache[key]
+        for path in [p for p in client.etags if f"/actions/runs/{key}/jobs" in p]:
+            del client.etags[path]
 
-    # Busy runners: the in-progress job each one runs, matched by runner_name.
-    for job in all_jobs:
+    # A job list cached while the budget was low can predate its run's end: once the run is
+    # completed, none of its jobs is queued or running.
+    run_status = {r["id"]: r["status"] for r in all_runs}
+    active = [j for j in all_jobs if run_status.get(j["run_id"]) != "completed"]
+
+    # Busy runners: the in-progress job each one runs, matched by runner_name. GitHub's runner
+    # list is read every poll, so a runner it calls idle runs nothing.
+    for job in active:
         if job["status"] == "in_progress" and job["runner_name"]:
             for runner in runners:
-                if runner["name"] == job["runner_name"]:
+                if runner["name"] == job["runner_name"] and runner["busy"]:
                     run = next((r for r in all_runs if r["id"] == job["run_id"]), {})
                     runner["current_job"] = {"repo": job["repo"], "workflow": job["workflow"], "job": job["name"],
                                              "run_id": job["run_id"], "url": job["url"] or run.get("url"),
@@ -887,8 +939,14 @@ def collect(client: Client, cache: dict, credentials: Path) -> dict:
     at = now_ms()
     queue = []
     path_of = {r["id"]: r["path"] for r in all_runs}
-    for job in all_jobs:
+    leftovers = cache.setdefault("old_queued", {})
+    for key in [k for k, v in leftovers.items() if v["at_ms"] < at - GONE_KEEP_MS]:
+        del leftovers[key]
+    for job in active:
         if job["status"] not in ("queued", "in_progress", "waiting", "pending", "requested"):
+            continue
+        if job["status"] != "in_progress" and at - (job["created_ms"] or at) > MAX_QUEUED_MS:
+            leftover(client, cache, job, leftovers)
             continue
         repo = repos.get(job["repo"], {})
         public = not repo.get("private", True)

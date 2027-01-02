@@ -101,6 +101,16 @@ samples, never run durations. A reading republished during a rate-limit backoff
 is recomputed from its own jobs. A cached job list that may be partial
 (exactly 100 jobs, saved before totals were kept) is fetched again once.
 
+The queue holds only jobs GitHub still has. A run whose job list answers 404 is
+deleted: its cached jobs are dropped rather than reused, and it is skipped for
+7 days even while a status list still names it. Jobs of completed runs are
+never queued or running, whatever an older cached list says, and a runner
+GitHub calls idle runs nothing. GitHub fails a job that waits 24 h for a runner,
+so a job queued longer is a leftover (xgenesports job 95948968714 showed as
+queued for 136 days): it is checked once with an unconditional
+`GET actions/jobs/{id}`, evicted when that is 404 or completed, and never listed,
+timed or alerted on.
+
 ## Request budget
 
 Run lists use `If-None-Match`, so unchanged lists cost no rate limit. Jobs are
