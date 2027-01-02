@@ -322,7 +322,49 @@ const driveGpu = () =>
       page.getByRole("region", { name: "GPU", exact: true }).getByText("Utilization").first().waitFor(),
   });
 
-const journeys = { theme: () => driveTheme(), usage: driveUsage, gpu: driveGpu };
+// /ci's Runs per day: 7 bars (today and the 6 before), every bar on one baseline whether or
+// not it has a label, the same at 30 d, and a day's total on hover.
+async function driveCiRuns() {
+  const dir = `${evidenceDir}/ci-runs`;
+  mkdirSync(dir, { recursive: true });
+  const { browser, page, requests } = await openPage("/ci");
+  try {
+    const panel = page.getByRole("region", { name: "Runs per day", exact: true });
+    await panel.scrollIntoViewIfNeeded();
+    const lines = [`url: ${page.url()}`];
+    for (const [range, count] of [["7d", 7], ["30d", 30]]) {
+      if (range === "30d") {
+        await panel.getByRole("group", { name: "Runs per day range" }).getByRole("button", { name: "30d" }).click();
+        const deadline = Date.now() + 10_000;
+        while (!requests.some((r) => r.startsWith("GET /v1/ci/daily?range=30d"))) {
+          if (Date.now() > deadline) throw new Error("browser never asked for 30 days of runs");
+          await delay(200);
+        }
+      }
+      const plot = panel.getByRole("group", { name: new RegExp(`^CI runs per day over ${count} days`) });
+      await plot.waitFor();
+      await delay(600);
+      const { bottoms, labels } = await plot.evaluate((element) => ({
+        bottoms: [...element.querySelectorAll(".ci-bar-stack")].map((s) => s.getBoundingClientRect().bottom),
+        labels: [...element.querySelectorAll(".ci-bar-day")].map((l) => l.textContent),
+      }));
+      if (bottoms.length !== count) throw new Error(`${range}: ${bottoms.length} bars, expected ${count}`);
+      const spread = Math.max(...bottoms) - Math.min(...bottoms);
+      if (spread > 0.5) throw new Error(`${range}: bar baselines differ by ${spread.toFixed(1)} px (${bottoms.join(", ")})`);
+      await plot.getByRole("img").last().hover();
+      const readout = await panel.locator(".ci-bars-readout").textContent();
+      if (!/: \d+ runs \(/.test(readout ?? "")) throw new Error(`${range}: hover readout says ${readout}`);
+      await page.screenshot({ path: `${dir}/${range}.png` });
+      lines.push(`${range}: ${count} bars, baseline spread ${spread.toFixed(2)} px, labels ${JSON.stringify(labels)}, hover "${readout}"`);
+    }
+    writeFileSync(`${dir}/bars.txt`, lines.join("\n") + "\n");
+    console.log(`proved ci-runs 7 and 30 days on one baseline; evidence ${dir}`);
+  } finally {
+    await browser.close();
+  }
+}
+
+const journeys = { theme: () => driveTheme(), usage: driveUsage, gpu: driveGpu, "ci-runs": driveCiRuns };
 
 try {
   if (command === "launch") await launch();

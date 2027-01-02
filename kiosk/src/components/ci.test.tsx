@@ -191,9 +191,11 @@ describe("/ci", () => {
     expect(await region("Runner slots in use")).toHaveTextContent("out of 4 Linux and 2 Mac");
     const jobs = await region("Where jobs ran");
     await waitFor(() =>
-      expect(within(jobs).getByRole("img")).toHaveAccessibleName(
-        /^CI jobs per hour, last 24 h: \d+ our machines, \d+ github-hosted$/,
-      ),
+      expect(
+        within(jobs).getByRole("group", {
+          name: /^CI jobs per hour, last 24 h: \d+ our machines · \d+ github-hosted$/,
+        }),
+      ).toBeInTheDocument(),
     );
     expect(screen.getByRole("article", { name: "Pass rate 7 d" })).toHaveTextContent(
       "82%Degraded · 9 failed · 41 passed",
@@ -216,6 +218,40 @@ describe("/ci", () => {
     expect(screen.getByText("Show details: GitHub access")).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "GitHub access" })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Runners" })).not.toBeInTheDocument();
+  });
+
+  it("charts runs for today and the 6 days before, on one baseline, with each day's total", async () => {
+    await open("/ci", ciFixtures(false, "24h").view);
+    const panel = within(await region("Runs per day"));
+    // /v1/ci/daily?range=7d covers 168 h, so it has 8 calendar days; the chart shows 7.
+    const plot = await panel.findByRole("group", { name: /^CI runs per day over 7 days: / });
+    const bars = within(plot).getAllByRole("img");
+    expect(bars).toHaveLength(7);
+    const weekday = (offset: number) => {
+      const day = new Date();
+      day.setDate(day.getDate() - offset);
+      return day.toLocaleDateString("en-US", { weekday: "short" });
+    };
+    expect(bars.map((bar) => bar.querySelector(".ci-bar-day")?.textContent)).toEqual(
+      [6, 5, 4, 3, 2, 1, 0].map(weekday),
+    );
+    // Today: 8 passed, 2 failed, 1 cancelled. The first bar is 6 days ago, not the partial 8th.
+    fireEvent.focus(bars[6]!);
+    expect(
+      panel.getByText(/: 11 runs \(8 passed · 2 failed · 1 skipped\/cancelled\)$/),
+    ).toBeInTheDocument();
+    expect(bars[0]).toHaveAccessibleName(
+      /: 7 runs \(5 passed · 1 failed · 1 skipped\/cancelled\)$/,
+    );
+    expect(panel.getByText("Skipped/cancelled")).toBeInTheDocument();
+    // 30 days: whole dates every fifth day, and every bar keeps its (maybe empty) label row.
+    fireEvent.click(panel.getByRole("button", { name: "30d" }));
+    const month = await panel.findByRole("group", { name: /^CI runs per day over 30 days: / });
+    const days = within(month).getAllByRole("img");
+    expect(days).toHaveLength(30);
+    const labels = days.map((bar) => bar.querySelector(".ci-bar-day")?.textContent);
+    expect(labels.filter(Boolean)).toHaveLength(6);
+    for (const label of labels.filter(Boolean)) expect(label).toMatch(/^[A-Z][a-z]{2} \d{1,2}$/);
   });
 
   it("says when the fallback moved Linux jobs to GitHub and which repos it moved", async () => {

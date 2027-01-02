@@ -852,12 +852,15 @@ function Capacity({
   );
   const bars = useMemo(
     () =>
-      (data?.periods ?? []).map((period) => ({
-        at: period.start_ms,
-        ours: period.jobs_self_hosted,
-        github: period.jobs_github_hosted,
-      })),
-    [data],
+      // The window also reaches into part of one more hour or day: show whole ones only.
+      (data?.periods ?? [])
+        .slice(range === "7d" ? -7 : range === "30d" ? -30 : -24)
+        .map((period) => ({
+          at: period.start_ms,
+          ours: period.jobs_self_hosted,
+          github: period.jobs_github_hosted,
+        })),
+    [data, range],
   );
   const hourly = range === "24h";
   const per = hourly ? "hour" : "day";
@@ -947,6 +950,8 @@ function Capacity({
               segments={[...JOB_SEGMENTS]}
               hourly={hourly}
               summary={`CI jobs per ${per}, ${rangeWindow(range)}`}
+              unit="jobs"
+              readout
             />
           )}
         </Panel>
@@ -1206,7 +1211,7 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
             beside={
               <Panel
                 title="Runs per day"
-                subtitle={`Passed and failed · last ${dayRange === "7d" ? "7" : "30"} days${
+                subtitle={`Passed, failed, skipped or cancelled · last ${dayRange === "7d" ? "7" : "30"} days${
                   shown.data?.history_since_ms != null &&
                   shown.data.history_since_ms > shown.data.since_ms
                     ? ` · history since ${new Date(shown.data.history_since_ms).toLocaleDateString()}`
@@ -1225,7 +1230,7 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
                 {shown.loading || shown.error ? (
                   <ResourceState resource={shown} />
                 ) : (
-                  <RunsPerDay days={days} />
+                  <RunsPerDay days={days} readout />
                 )}
               </Panel>
             }

@@ -40,7 +40,7 @@ Doctor fails unless the recorded pid is alive, both ports are owned by that proc
 Use Playwright from `kiosk/node_modules` and its default browser cache (`~/.cache/ms-playwright`, or `PLAYWRIGHT_BROWSERS_PATH` when set). Open a new browser context so `localStorage` key `factory-theme` starts empty. Prefer accessible names over coordinates.
 
 ```sh
-node .cursor/skills/verify-kiosk/verify.mjs drive theme   # or usage, gpu
+node .cursor/skills/verify-kiosk/verify.mjs drive theme   # or usage, gpu, ci-runs
 node .cursor/skills/verify-kiosk/verify.mjs drive all     # every journey, about 20 s
 ```
 
@@ -56,7 +56,7 @@ Any layout or CSS change must also pass the device matrix in [features/device-ma
 
 Write proof under `$VERIFY_ROOT/evidence/<feature>/`. A theme proof is `theme/after.png` and `theme/after.aria.txt`. The text file records the button label and theme before and after the click, plus the stored preference. A screenshot alone is not proof.
 
-Exercise the on-screen control. Capture the action's result (label, theme attribute, stored preference), not only the final pixels. Theme has no server side effect. Usage and GPU range changes must show the matching `range` query on `/v1/llm/usage` or `/v1/gpu`. Do not mark a journey passed because its control rendered.
+Exercise the on-screen control. Capture the action's result (label, theme attribute, stored preference), not only the final pixels. Theme has no server side effect. Usage, GPU and CI runs range changes must show the matching `range` query on `/v1/llm/usage`, `/v1/gpu` or `/v1/ci/daily`. Do not mark a journey passed because its control rendered.
 
 ## Cleanup
 
@@ -68,4 +68,4 @@ Cleanup sends `SIGTERM` to the recorded process group and deletes `$VERIFY_ROOT/
 
 ## Helpers
 
-`verify.mjs` is the harness. Invoke it with `node` as shown above. `launch` and `cleanup` are the only commands that start or stop the app. `doctor` is read-only. `drive <journey>` runs one journey; `drive all` runs all three.
+`verify.mjs` is the harness. Invoke it with `node` as shown above. `launch` and `cleanup` are the only commands that start or stop the app. `doctor` is read-only. `drive <journey>` runs one journey; `drive all` runs all four.

@@ -846,7 +846,9 @@ export function ciDailyFixture(range: "24h" | "7d" | "30d" = "7d", now = Date.no
   const success = [5, 7, 4, 8, 6, 3, 8];
   const failure = [1, 2, 0, 3, 1, 0, 2];
   const cancelled = [1, 0, 0, 1, 0, 0, 1];
-  const count = range === "24h" ? 1 : range === "7d" ? 7 : 30;
+  // Like the API: the window reaches back 24, 168 or 720 hours from now, so it touches one
+  // calendar day more than its length (the first one partly).
+  const count = range === "24h" ? 2 : range === "7d" ? 8 : 31;
   const midnight = new Date(now);
   midnight.setHours(0, 0, 0, 0);
   const days = Array.from({ length: count }, (_, i) => {
@@ -867,8 +869,9 @@ export function ciDailyFixture(range: "24h" | "7d" | "30d" = "7d", now = Date.no
       pass_rate: (100 * counts.success) / (counts.success + counts.failure || 1),
     };
   });
+  // Totals count runs since since_ms: the first, partial day's fixture runs fall before it.
   const sum = (key: "runs" | "success" | "failure" | "cancelled" | "skipped" | "unfinished") =>
-    days.reduce((total, day) => total + day[key], 0);
+    days.slice(1).reduce((total, day) => total + day[key], 0);
   const totals = {
     runs: sum("runs"),
     success: sum("success"),

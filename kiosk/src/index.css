@@ -999,10 +999,40 @@ a.insight-row:hover {
 .ci-bars i[data-tone="fail"] {
   background: var(--fail);
 }
+/* Every bar reserves the label row, labelled or not, so all stacks end on one baseline. A
+   date wider than its bar stays centred over it. */
 .ci-bar-day {
+  display: flex;
+  justify-content: center;
+  height: 14px;
   color: var(--muted-foreground);
   font-size: 10px;
-  text-align: center;
+  line-height: 14px;
+  white-space: nowrap;
+}
+/* Today's date would spill past the plot's right edge: it ends there instead. */
+.ci-bar-day[data-edge] {
+  justify-content: flex-end;
+}
+.ci-bar[tabindex] {
+  border-radius: 3px;
+  outline: none;
+}
+.ci-bar[tabindex]:focus-visible {
+  box-shadow: 0 0 0 2px var(--accent-text);
+}
+.ci-bar[data-active] .ci-bar-stack {
+  border-bottom-color: var(--accent-text);
+}
+.ci-bar[data-active] .ci-bar-day {
+  color: var(--foreground);
+}
+.ci-bars-readout {
+  margin: 2px 0 0;
+  min-height: 1.4em;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 .ci-bars .chart-caption {
   display: flex;
@@ -2033,6 +2063,10 @@ a.insight-row:hover {
 }
 .ci-bars i[data-tone="muted"] {
   background: var(--muted-foreground);
+}
+/* Skipped and cancelled runs: counted, quieter than either result. */
+.ci-bars i[data-tone="quiet"] {
+  background: color-mix(in srgb, var(--muted-foreground) 40%, transparent);
 }
 .ci-chart-grid {
   display: grid;

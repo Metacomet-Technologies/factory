@@ -1,4 +1,5 @@
 import { ArrowUpRight, Workflow } from "lucide-react";
+import { useState } from "react";
 import type { Resource } from "../api/client";
 import type { CiDaily, CiView } from "../api/types";
 import type { CiSlot } from "../api/types";
@@ -17,27 +18,42 @@ import { Panel } from "./ui/panel";
 import { Stat, StatGrid } from "./ui/stat";
 import { StatusBadge, StatusText } from "./ui/status-chip";
 
-type Segment = { key: string; label: string; tone: "ok" | "fail" | "accent" | "muted" };
+type Segment = {
+  key: string;
+  label: string;
+  tone: "ok" | "fail" | "accent" | "muted" | "quiet";
+};
+
+const dayWord = (ms: number) =>
+  new Date(ms).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
 
 /**
  * Stacked bars, one per hour or day, with the totals in words for screen readers. A week
- * labels each day by its weekday, 24 hours every sixth hour, longer windows every fifth day.
+ * labels each day by its weekday, 24 hours every sixth hour, longer windows every fifth day
+ * by its date ("Dec 27"). Every bar keeps the label row, labelled or not, so all of them
+ * share one baseline. With `readout`, a line under the bars gives the hovered or focused
+ * bar's total and parts, else the window's.
  */
 export function StackedBars({
   bars,
   segments,
   hourly = false,
   summary,
+  unit,
+  readout = false,
 }: {
   bars: ({ at: number } & Record<string, number>)[];
   segments: Segment[];
   hourly?: boolean | undefined;
   summary: string;
+  /** "runs" or "jobs": what the totals count. */
+  unit: string;
+  readout?: boolean | undefined;
 }) {
-  const top = Math.max(
-    1,
-    ...bars.map((bar) => segments.reduce((sum, s) => sum + (bar[s.key] ?? 0), 0)),
-  );
+  const [active, setActive] = useState<number | null>(null);
+  const total = (bar: Record<string, number>) =>
+    segments.reduce((sum, s) => sum + (bar[s.key] ?? 0), 0);
+  const top = Math.max(1, ...bars.map(total));
   const week = !hourly && bars.length <= 7;
   const label = (ms: number, i: number) =>
     hourly
@@ -45,23 +61,50 @@ export function StackedBars({
         ? new Date(ms).toLocaleTimeString("en-US", { hour: "numeric" })
         : ""
       : week
-        ? new Date(ms).toLocaleDateString("en-US", { weekday: "narrow" })
+        ? new Date(ms).toLocaleDateString("en-US", { weekday: "short" })
         : (bars.length - 1 - i) % 5 === 0
-          ? String(new Date(ms).getDate())
+          ? new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric" })
           : "";
-  const totals = segments.map(
-    (s) => `${bars.reduce((sum, bar) => sum + (bar[s.key] ?? 0), 0)} ${s.label.toLowerCase()}`,
+  const when = (ms: number) =>
+    hourly
+      ? new Date(ms).toLocaleString("en-US", {
+          weekday: "short",
+          hour: "numeric",
+          minute: "2-digit",
+        })
+      : dayWord(ms);
+  const parts = (bar: Record<string, number>) =>
+    segments.map((s) => `${bar[s.key] ?? 0} ${s.label.toLowerCase()}`).join(" · ");
+  const describe = (bar: { at: number } & Record<string, number>) =>
+    `${when(bar.at)}: ${total(bar)} ${unit} (${parts(bar)})`;
+  const sums = Object.fromEntries(
+    segments.map((s) => [s.key, bars.reduce((sum, bar) => sum + (bar[s.key] ?? 0), 0)]),
   );
+  const shown = active != null ? bars[active] : undefined;
   return (
     <figure className="ci-bars">
-      <div className="ci-bars-plot" role="img" aria-label={`${summary}: ${totals.join(", ")}`}>
+      <div
+        className="ci-bars-plot"
+        role={readout ? "group" : "img"}
+        aria-label={`${summary}: ${parts(sums)}`}
+      >
         {bars.map((bar, i) => (
           <div
             key={bar.at}
             className="ci-bar"
-            title={`${hourly ? new Date(bar.at).toLocaleString() : new Date(bar.at).toLocaleDateString()}: ${segments
-              .map((s) => `${bar[s.key] ?? 0} ${s.label.toLowerCase()}`)
-              .join(" · ")}`}
+            title={describe(bar)}
+            data-active={active === i || undefined}
+            {...(readout
+              ? {
+                  tabIndex: 0,
+                  role: "img",
+                  "aria-label": describe(bar),
+                  onMouseEnter: () => setActive(i),
+                  onMouseLeave: () => setActive(null),
+                  onFocus: () => setActive(i),
+                  onBlur: () => setActive(null),
+                }
+              : {})}
           >
             <span className="ci-bar-stack">
               {[...segments].reverse().map((s) => (
@@ -72,12 +115,23 @@ export function StackedBars({
                 />
               ))}
             </span>
-            <span className="ci-bar-day" aria-hidden="true">
+            <span
+              className="ci-bar-day"
+              data-edge={(!week && i === bars.length - 1) || undefined}
+              aria-hidden="true"
+            >
               {label(bar.at, i)}
             </span>
           </div>
         ))}
       </div>
+      {readout ? (
+        <p className="ci-bars-readout">
+          {shown
+            ? describe(shown)
+            : `${total(sums)} ${unit} in ${bars.length} ${hourly ? "hours" : "days"} · hover or tap a bar for its total`}
+        </p>
+      ) : null}
       <figcaption className="chart-caption">
         {segments.map((s) => (
           <span key={s.key}>
@@ -92,15 +146,29 @@ export function StackedBars({
 const RUN_SEGMENTS: Segment[] = [
   { key: "passed", label: "Passed", tone: "ok" },
   { key: "failed", label: "Failed", tone: "fail" },
+  { key: "other", label: "Skipped/cancelled", tone: "quiet" },
 ];
 
-/** Passed and failed runs per day as stacked bars. */
-export function RunsPerDay({ days }: { days: ReturnType<typeof runsPerDay> }) {
+/** Passed, failed and skipped or cancelled runs per day as stacked bars. */
+export function RunsPerDay({
+  days,
+  readout = false,
+}: {
+  days: ReturnType<typeof runsPerDay>;
+  readout?: boolean;
+}) {
   return (
     <StackedBars
-      bars={days.map((day) => ({ at: day.day, passed: day.passed, failed: day.failed }))}
+      bars={days.map((day) => ({
+        at: day.day,
+        passed: day.passed,
+        failed: day.failed,
+        other: day.other,
+      }))}
       segments={RUN_SEGMENTS}
       summary={`CI runs per day over ${days.length} days`}
+      unit="runs"
+      readout={readout}
     />
   );
 }

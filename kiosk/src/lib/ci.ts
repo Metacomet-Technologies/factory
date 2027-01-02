@@ -242,12 +242,16 @@ export function runsToday(daily: CiDaily | null | undefined, now: number) {
   return today && today.day_start_ms >= dayStart(now) ? today.runs + today.unfinished : 0;
 }
 
-/** Passed and failed runs per local day, oldest first, from the daily summary. */
+/**
+ * Runs per local day, oldest first: today and the 6 (or 29) days before it. The summary's
+ * 168 h (720 h) window also reaches into part of one more day, which the chart leaves out.
+ */
 export const runsPerDay = (daily: CiDaily | null | undefined) =>
-  (daily?.days ?? []).map((day) => ({
+  (daily?.days ?? []).slice(daily?.range === "30d" ? -30 : -7).map((day) => ({
     day: day.day_start_ms,
     passed: day.success,
     failed: day.failure,
+    other: day.cancelled + day.skipped,
   }));
 
 /** Linux slots short, or no Mac mini online, this long is Degraded (the Slack alerts' 15 min). */
