@@ -84,12 +84,42 @@ def escape(value):
 
 PIKVM_URL = "https://factory-kvm.bearded-pompano.ts.net"
 FALLBACK_URL = "https://factory-ci-fallback.metacomet.workers.dev/status"
+KEY = "watchdog:factory-gpu"
+NODE = "factory-gpu"
 TITLE = "GPU server is unreachable"
-IMPACT = ("CI Linux jobs and local LLM requests will fail until it's back, and factory-api "
-          "can't send alerts meanwhile; the fallback moves CI to GitHub after ~10 min.")
+IMPACT = ("CI Linux jobs, local LLM requests and factory-api alerts fail until it's back; "
+          "the fallback moves CI to GitHub after ~10 min.")
 NEXT = "Usually a power or network blip. Check the PiKVM if it's not back in 10 min."
-BUTTONS = [("Open PiKVM", PIKVM_URL), ("CI fallback status", FALLBACK_URL),
-           ("Open GPU server", DASHBOARD_URL + "/devices/factory-gpu")]
+RECOVERED = "The GPU server answers health checks again, and factory-api alerts resume."
+# The dashboard runs on factory-gpu, so the buttons open what still works without it.
+BUTTONS = [("Open PiKVM", "open_pikvm", PIKVM_URL),
+           ("Fallback status", "open_status", FALLBACK_URL)]
+# Status: (emoji, word, color), docs/alerts.md "Status and colors".
+STATUS = {"down": (":red_circle:", "Down", "#D94E35"),
+          "degraded": (":warning:", "Degraded", "#9D7812"),
+          "healthy": (":white_check_mark:", "Healthy", "#418D3B"),
+          "info": (":information_source:", "Info", "#728894")}
+FALLBACK_TARGET, FALLBACK_MAX, FIELD_MAX = 120, 150, 120
+
+
+def shorten(text, limit):
+    """One line of at most `limit` characters, cut at a word with "..."; before escaping."""
+    text = " ".join(str(text).split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit - 3]
+    space = cut.rfind(" ")
+    if space > len(cut) // 2:
+        cut = cut[:space]
+    return cut.rstrip(",;:. ") + "..."
+
+
+def elapsed(ms):
+    minutes = max(ms, 0) // 60000
+    hours, rest = divmod(minutes, 60)
+    if not hours:
+        return f"{rest} min" if rest else "under 1 min"
+    return f"{hours} h {rest} min" if rest else f"{hours} h"
 
 
 def slack_date(ms):
@@ -98,34 +128,92 @@ def slack_date(ms):
     return f"<!date^{seconds}^{{date_short_pretty}} {{time}}|{utc}>"
 
 
-def message(title, impact, fields, now_ms, severity, suffix="", next_step=None, buttons=BUTTONS):
-    """The shared Slack contract (docs/alerts.md): the title, impact and next step first,
-    then at most 6 fields (an int value is a time in ms, shown as a Slack date), at most
-    3 link buttons and the context line."""
-    colors = {"critical": "#ff6a4f", "warning": "#ffd447",
-              "resolved": "#7ee081", "neutral": "#3154d5"}
-    emojis = {"critical": ":rotating_light:", "warning": ":warning:",
-              "resolved": ":white_check_mark:", "neutral": ":information_source:"}
-    lead = f"*{escape(title)}*\n{escape(impact)}"
-    if next_step:
-        lead += f"\n*Next:* {escape(next_step)}"
-    blocks = [{"type": "section", "text": {"type": "mrkdwn", "verbatim": True, "text": lead}}]
-    if fields:
-        blocks.append({"type": "section", "fields": [
-            {"type": "mrkdwn", "verbatim": True, "text": f"*{escape(label)}*\n"
-             + (slack_date(value) if isinstance(value, int) else escape(value))}
-            for label, value in fields[:6]]})
-    if buttons:
-        blocks.append({"type": "actions", "elements": [
-            {"type": "button", "action_id": f"open_{index}",
-             "text": {"type": "plain_text", "text": label, "emoji": True}, "url": url}
-            for index, (label, url) in enumerate(buttons[:3])]})
-    context = f"factory-gpu · watchdog · {slack_date(now_ms)}{escape(suffix)}"
-    blocks.append({"type": "context", "elements": [
-        {"type": "mrkdwn", "verbatim": True, "text": context}]})
-    return {"text": f"{emojis[severity]} {escape(title)}. {escape(impact)}",
-            "attachments": [{"color": colors[severity], "blocks": blocks}],
+def fallback(status, subject, detail):
+    """One plain notification line led by the status: the detail or its first clause
+    within 120 characters, then within 150, else the detail shortened within 150."""
+    emoji, word, _ = STATUS[status]
+    plain = lambda text: str(text).replace("`", "").replace("*", "")  # noqa: E731
+    lead = f"{emoji} {word}: "
+    text = lead + shorten(plain(subject), FALLBACK_MAX - len(lead) - 1).rstrip(".") + "."
+    detail = shorten(plain(detail), FALLBACK_MAX)
+    clause = detail.split("; ", 1)[0] + "." if "; " in detail else ""
+    room = FALLBACK_MAX - len(text) - 1
+    fits = [c for limit in (FALLBACK_TARGET, FALLBACK_MAX) for c in (detail, clause)
+            if c and len(text) + 1 + len(c) <= limit]
+    if fits:
+        text += " " + fits[0]
+    elif detail and room >= 40:
+        text += " " + shorten(detail, room)
+    return escape(text)
+
+
+def section(text):
+    return {"type": "section", "text": {"type": "mrkdwn", "verbatim": True, "text": text}}
+
+
+def fields_block(fields, heading=None):
+    """At most 6 fields; an int value is a time in ms, shown as a Slack date."""
+    block = {"type": "section", "fields": [
+        {"type": "mrkdwn", "verbatim": True, "text": f"*{escape(label)}*\n"
+         + (slack_date(value) if isinstance(value, int) else escape(shorten(value, FIELD_MAX)))}
+        for label, value in fields[:6]]}
+    if heading:
+        block["text"] = {"type": "mrkdwn", "verbatim": True, "text": heading}
+    return [block] if fields else []
+
+
+def actions_block(buttons):
+    return [{"type": "actions", "elements": [
+        {"type": "button", "action_id": action_id,
+         "text": {"type": "plain_text", "text": label, "emoji": True}, "url": url}
+        for label, action_id, url in buttons[:3]]}] if buttons else []
+
+
+def context(key, *times):
+    text = f"`{escape(key)}` · {NODE}" + "".join(
+        f" · {label} {slack_date(ms)}" for label, ms in times)
+    return {"type": "context", "elements": [{"type": "mrkdwn", "verbatim": True, "text": text}]}
+
+
+def envelope(status, text, blocks):
+    return {"text": text, "attachments": [{"color": STATUS[status][2], "blocks": blocks}],
             "unfurl_links": False, "unfurl_media": False}
+
+
+def title_block(status, title):
+    emoji, word, _ = STATUS[status]
+    return section(f"{emoji} *{word} · {escape(title)}*")
+
+
+def opening(title, impact, next_step, fields, opened_ms, status, key=KEY, buttons=BUTTONS):
+    """The shared Slack contract (docs/alerts.md): title, impact, next step, at most 6
+    fields, at most 3 link buttons and the context line, in one colored attachment."""
+    blocks = [title_block(status, title), section(escape(impact)),
+              section(f"*Next:* {escape(next_step or 'Check the dashboard for updates.')}")]
+    blocks += fields_block(fields) + actions_block(buttons)
+    blocks.append(context(key, ("Opened", opened_ms)))
+    return envelope(status, fallback(status, title, impact), blocks)
+
+
+def resolved(title, fields, opened_ms, resolved_ms, duration, recovered, key=KEY,
+             buttons=BUTTONS):
+    """The parent edited in place: Healthy, the outcome, and the opening fields."""
+    blocks = [title_block("healthy", f"Resolved: {title}"),
+              section(escape(f"Back to normal after {duration}. {recovered}")
+                      + "\n*Next:* Nothing to do.")]
+    blocks += fields_block(fields, "*Details when the alert opened*") + actions_block(buttons)
+    blocks.append(context(key, ("Opened", opened_ms), ("Resolved", resolved_ms)))
+    return envelope("healthy", fallback("healthy", f"Back to normal after {duration}", recovered),
+                    blocks)
+
+
+def recovery(facts, resolved_ms, duration, recovered, key=KEY):
+    """The threaded reply: the duration, what works again and recovery-only facts."""
+    title = f"Back to normal after {duration}"
+    blocks = [title_block("healthy", title), section(escape(recovered))]
+    blocks += fields_block(facts)
+    blocks.append(context(key, ("Resolved", resolved_ms)))
+    return envelope("healthy", fallback("healthy", title, recovered), blocks)
 
 
 def slack(env, token, method, body):
@@ -171,10 +259,6 @@ def save_state(path, state):
         temporary = out.name
     os.chmod(temporary, 0o600)
     os.replace(temporary, path)
-
-
-def minutes(ms):
-    return f"{max(ms, 0) // 60000} min"
 
 
 def retry_ready(item, now_ms):
@@ -226,14 +310,11 @@ def run(env=None, now_ms=None, clock=clock_synchronized):
             if not opened.get("ts"):
                 log("Alert cleared; it was never posted, so no recovery is posted")
             else:
-                duration = minutes(now_ms - opened["opened_at_ms"])
-                started = opened.get("since_ms", opened["opened_at_ms"])
-                reply = message(f"Back to normal after {duration}", f"Cleared: {TITLE}.",
-                                [("Started", started), ("Detail", detail)], now_ms, "resolved")
+                duration = elapsed(now_ms - opened["opened_at_ms"])
+                reply = recovery([("Health check", detail)], now_ms, duration, RECOVERED)
                 reply.update(channel=opened["channel"], thread_ts=opened["ts"])
-                update = message(f"Resolved: {TITLE}", f"Back to normal after {duration}.",
-                                 opened["fields"], opened["opened_at_ms"], "resolved",
-                                 f" · resolved after {duration}")
+                update = resolved(TITLE, opened["fields"], opened["opened_at_ms"], now_ms,
+                                  duration, RECOVERED)
                 update.update(channel=opened["channel"], ts=opened["ts"])
                 state.setdefault("replies", []).append({"body": reply})
                 state.setdefault("updates", []).append({"body": update})
@@ -256,8 +337,8 @@ def run(env=None, now_ms=None, clock=clock_synchronized):
             if token is None:
                 log("No Slack token; alert not posted")
             else:
-                body = message(TITLE, IMPACT, opened["fields"], opened["opened_at_ms"],
-                               "critical", next_step=NEXT)
+                body = opening(TITLE, IMPACT, NEXT, opened["fields"], opened["opened_at_ms"],
+                               "down")
                 body["channel"] = opened["channel"]
                 save_state(path, state)
                 try:
@@ -282,18 +363,17 @@ def test_alert(env=None):
         return 1
     now_ms = int(time.time() * 1000)
     title = "factory-watchdog alert test"
-    impact = "A test from factory-console; nothing is wrong."
     fields = [("Sent from", "factory-console")]
-    body = message(title, impact, fields, now_ms, "neutral")
+    done = "The test finished; nothing was wrong."
+    body = opening(title, "A test from factory-console; nothing is wrong.", "Nothing to do.",
+                   fields, now_ms, "info", key="test")
     body["channel"] = setting(env, "FACTORY_ALERTS_CHANNEL")
     result = slack(env, token, "chat.postMessage", body)
     channel = result.get("channel", body["channel"])
-    reply = message("Back to normal after 0 min", f"Cleared: {title}.",
-                    [("Detail", "Test completed")], now_ms, "resolved")
+    reply = recovery([], now_ms, elapsed(0), done, key="test")
     reply.update(channel=channel, thread_ts=result["ts"])
     slack(env, token, "chat.postMessage", reply)
-    update = message(f"Resolved: {title}", "Back to normal after 0 min.", fields, now_ms,
-                     "resolved", " · resolved after 0 min")
+    update = resolved(title, fields, now_ms, now_ms, elapsed(0), done, key="test")
     update.update(channel=channel, ts=result["ts"])
     slack(env, token, "chat.update", update)
     log(f"Posted test alert ts={result['ts']} with a threaded reply and parent update")

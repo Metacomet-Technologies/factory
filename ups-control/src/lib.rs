@@ -127,6 +127,35 @@ fn slack_escape(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// One line of at most `max` characters, cut at a word with "..."; call it before
+/// escaping so an entity is never cut.
+fn shorten(text: &str, max: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() <= max {
+        return text;
+    }
+    let cut: String = text.chars().take(max.saturating_sub(3)).collect();
+    let cut = match cut.rfind(' ') {
+        Some(space) if space > cut.len() / 2 => &cut[..space],
+        _ => &cut,
+    };
+    format!("{}...", cut.trim_end_matches([',', ';', ':', '.', ' ']))
+}
+
+/// The notification line (docs/alerts.md, "Notification fallback"): status first, then
+/// the title and the impact when it fits 120 characters, else within 150.
+fn fallback(emoji: &str, word: &str, title: &str, impact: &str) -> String {
+    let mut text = format!("{emoji} {word}: {}.", shorten(title, 100));
+    let length = text.chars().count() + 1;
+    let impact = shorten(impact, 150);
+    if length + impact.chars().count() <= 150 {
+        text = format!("{text} {impact}");
+    } else if 150 - length >= 40 {
+        text = format!("{text} {}", shorten(&impact, 150 - length));
+    }
+    slack_escape(&text)
+}
+
 /// What an action does, in words: "a quick battery test", "a power cycle".
 fn action_words(action: Option<&str>) -> String {
     match action {
@@ -786,14 +815,14 @@ impl Control {
             Ok(query.query_map([cutoff], |row| Ok((store::read_row(row)?, row.get::<_, String>(14)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
         }).await?;
         for (row, timestamp) in rows {
-            let (emoji, color) = if matches!(row.event.as_str(), "guard-deny" | "refuse")
-                || row.result == "outcome unknown (dispatching)"
-            {
-                ("🚨", "#ff6a4f")
-            } else if row.executed {
-                ("✅", "#7ee081")
+            // Status (docs/ups.md, "UPS control Slack severity"): one-shot notices are
+            // Degraded, Unknown or Info; Healthy is only for an alert that recovered.
+            let (emoji, word, color) = if matches!(row.event.as_str(), "guard-deny" | "refuse") {
+                (":warning:", "Degraded", "#9D7812")
+            } else if row.result == "outcome unknown (dispatching)" {
+                (":grey_question:", "Unknown", "#728894")
             } else {
-                ("ℹ️", "#3154d5")
+                (":information_source:", "Info", "#728894")
             };
             let (title, impact, next) = notice_copy(&row);
             let fields: Vec<_> = [
@@ -805,30 +834,29 @@ impl Control {
             ]
             .into_iter()
             .filter_map(|(label, value)| {
-                value.map(|value| json!({"type":"mrkdwn","verbatim":true,"text":format!("*{label}*\n{}", slack_escape(value))}))
+                value.map(|value| json!({"type":"mrkdwn","verbatim":true,"text":format!("*{label}*\n{}", slack_escape(&shorten(value, 120)))}))
             })
             .collect();
             let context = format!(
-                "{} · audit #{} · <!date^{}^{{date_short_pretty}} {{time}}|{} UTC>",
-                slack_escape(&self.config.hostname),
+                "`audit #{}` · {} · Opened <!date^{}^{{date_short_pretty}} {{time}}|{} UTC>",
                 row.id,
+                slack_escape(&self.config.hostname),
                 row.ts_ms / 1000,
                 slack_escape(&timestamp),
             );
-            let (title, impact, next) = (
-                slack_escape(&title),
-                slack_escape(&impact),
-                slack_escape(next),
-            );
+            let text = fallback(emoji, word, &title, &impact);
+            let section = |text: String| json!({"type":"section","text":{"type":"mrkdwn","verbatim":true,"text":text}});
             let payload = json!({
                 "channel":"C0C9N9HCRG8",
-                "text":format!("{emoji} {title}. {impact}"),
+                "text":text,
                 "unfurl_links":false,
                 "unfurl_media":false,
                 "attachments":[{"color":color,"blocks":[
-                    {"type":"section","text":{"type":"mrkdwn","verbatim":true,"text":format!("*{title}*\n{impact}\n*Next:* {next}")}},
+                    section(format!("{emoji} *{word} · {}*", slack_escape(&title))),
+                    section(slack_escape(&impact)),
+                    section(format!("*Next:* {}", slack_escape(next))),
                     {"type":"section","fields":fields},
-                    {"type":"actions","elements":[{"type":"button","action_id":"open_0","text":{"type":"plain_text","text":"Open UPS page","emoji":true},"url":"https://factory-gpu.bearded-pompano.ts.net/ups"}]},
+                    {"type":"actions","elements":[{"type":"button","action_id":"open_dashboard","text":{"type":"plain_text","text":"Open dashboard","emoji":true},"url":"https://factory-gpu.bearded-pompano.ts.net/ups"}]},
                     {"type":"context","elements":[{"type":"mrkdwn","verbatim":true,"text":context}]}
                 ]}]
             });

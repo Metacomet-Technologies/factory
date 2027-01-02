@@ -17,92 +17,156 @@ Factory problems post to Slack `#factory-alerts` (`C0C9N9HCRG8`) as the
 ## Slack message contract
 
 Factory-api alerts, the console watchdog and UPS control audit notices share one
-layout. Devon's rule applies to every message: the plain-English meaning and what
-to do come first, technical detail one step deeper. The catalog lives in
-`factory-api/src/alert_messages.rs`; the watchdog and `ups-control` render the same
-layout themselves.
+layout, Design Studio's Factory Alerts design. Devon's rule applies to every
+message: the plain-English meaning and what to do come first, technical detail one
+step deeper. The catalog lives in `factory-api/src/alert_messages.rs`; the watchdog
+and `ups-control` render the same layout themselves. The Slack app's name and icon
+are in [docs/brand/slack](brand/slack/README.md).
 
-Each payload has exactly one colored attachment, disables `unfurl_links` and
-`unfurl_media`, and sets `verbatim: true` on every text object. Its blocks, in order:
+### Status and colors
 
-1. **Lead section.** The bold **title** says what is wrong and what is affected in
-   plain words ("GPU server is unreachable", not `node:factory-gpu`). Under it, one
-   **impact** sentence ("CI Linux jobs and local LLM requests will fail until it's
-   back…"), then `*Next:*` and one short **next step**. A next step never tells anyone
-   to reboot factory-gpu, change ACLs or purge backups; where a reboot would help it
-   says that it is Devon's call.
-2. **Fields.** At most 6 facts, each a bold label and one value. Openings start with
+Every message shows a color, an emoji and a status word together, using the
+dashboard's words. Critical alerts are **Down**, warnings **Degraded** and confirmed
+recoveries **Healthy**. Alerts about missing or old readings say so instead, so stale
+data is never shown as a live fault or as Healthy: `ups:comms_lost` is **Unknown**;
+`deploy:stale`, `meter:sync`, `network:speedtest_failing` and every `…:telemetry`
+key are **Stale**. Info alerts, the unclean-shutdown notice, test messages and UPS
+audit notices are **Info** ([UPS audit statuses](ups.md#ups-control-slack-severity)).
+
+| Status | Title prefix | Attachment color |
+| --- | --- | --- |
+| Down | `:red_circle: *Down · …*` | `#D94E35` |
+| Degraded | `:warning: *Degraded · …*` | `#9D7812` |
+| Healthy (after recovery) | `:white_check_mark: *Healthy · …*` | `#418D3B` |
+| Stale reading | `:clock3: *Stale · …*` | `#728894` |
+| No reading | `:grey_question: *Unknown · …*` | `#728894` |
+| One-shot information | `:information_source: *Info · …*` | `#728894` |
+
+One attachment color shows for every viewer, so these are Slack-only blends of the
+dashboard's light and dark status colors that reach at least 3:1 on both white
+(`#FFFFFF`) and dark Slack (`#1A1D21`). The dashboard palette is unchanged. The app
+icon's blue `#3154D5` is brand only and never a status color.
+
+### Opening
+
+Each payload has the top-level `text`, exactly one attachment with `color` and
+`blocks`, and `unfurl_links: false` and `unfurl_media: false`. There are no
+top-level blocks and no legacy attachment text, fields, pretext or `fallback`.
+Every `mrkdwn` object sets `verbatim: true`. An opening's blocks, in order:
+
+1. **Title section.** The emoji, then the bold status word and what is wrong in plain
+   words: `:red_circle: *Down · GPU server is offline*`, not `node:factory-gpu`.
+   A Down alert that takes out the whole factory (`network:lan_down`,
+   `network:wan_down`) uses a `header` block instead, with the same text in plain
+   text and no asterisks, when it is at most 60 characters.
+2. **Impact section.** One sentence: what is affected ("CI Linux jobs and local LLM
+   requests will fail until it's back…").
+3. **Next section.** `*Next:*` and one action, or "Check the dashboard for updates."
+   when there is none. A next step never tells anyone to reboot factory-gpu, change
+   ACLs or purge backups; where a reboot would help it says that it is Devon's call.
+4. **Fields section.** At most 6 facts, each `*Label*\nvalue`. Openings start with
    `Since`, a Slack date for when the condition began (the opening time minus the
    key's debounce, such as 5 min for a node), then the facts parsed from the summary:
    current value, threshold, the failing job or commit. A parent that covers grouped
-   alerts adds `Also affected`.
-3. **Link buttons.** One `actions` block with at most 3 `url` buttons, most specific
-   first. Buttons only open links: there is no interactivity, so the bot keeps its
-   single `chat:write` scope.
-4. **Context.** Small print: `node · alert key or audit ID · Slack date`, plus
-   `resolved after <duration>` on a resolved parent.
+   alerts adds `Also affected`. Omitted when there are no facts.
+5. **Actions.** At most 3 link [buttons](#buttons). Omitted when there are none.
+6. **Context.** `` `alert key` · affected node · Opened <date> ``.
 
-The top-level `text` (notifications and screen readers) is the emoji, the title and
-the impact sentence, with no URL. The unclean-shutdown fallback stays the exact
-transition text [below](#unclean-shutdown-notice-met-217).
+Optional blocks are left out rather than sent empty. Dynamic values are shortened to
+one line at a word boundary with "..." before escaping (titles at 80 characters,
+field values at 120), so an escaped entity, link or date is never cut.
 
-| Style | Attachment color | Emoji |
-| --- | --- | --- |
-| Critical | `#ff6a4f` | `:rotating_light:` / 🚨 |
-| Warning | `#ffd447` | `:warning:` / ⚠️ |
-| Resolved | `#7ee081` | `:white_check_mark:` / ✅ |
-| Neutral (info, tests, UPS audit) | `#3154d5` | `:information_source:` / ℹ️ |
+### Notification fallback
 
-Neutral uses the logo's brand blue, which the kiosk style guide keeps for the brand
-and never for a status, so it cannot be mistaken for critical, warning or resolved.
+The top-level `text` is one line: emoji, status word, subject and the impact, such as
+`:red_circle: Down: GPU server is offline. CI Linux jobs and local LLM requests will
+fail until it's back.` It takes the whole impact sentence, or its first clause, when
+the line stays within 120 characters, then within 150, and otherwise the sentence
+shortened to fit 150. It has no markup, URL, alert key or mention. The unclean-shutdown
+notice uses `:information_source: Info:` and the exact transition
+[below](#unclean-shutdown-notice-met-217). Updating a parent replaces its `text` too.
+
+Slack hides the top-level `text` when blocks are present, but the blocks here sit
+in an attachment. Devon's approved test message confirms whether the fallback also
+shows above the attachment; if it does, the design moves the same line into the
+attachment's `fallback` field.
 
 Dynamic text escapes `&`, `<` and `>` as `&amp;`, `&lt;` and `&gt;`. Only our own
 Slack dates use `<…>`: `<!date^<seconds>^{date_short_pretty} {time}|<YYYY-MM-DD HH:MM:SS UTC>>`,
-in Unix **seconds**. Slack localizes the time; the fallback names UTC.
+in Unix **seconds**. Slack shows the viewer's local time; the fallback names UTC.
+Nothing uses `@here`, `@channel` or `@everyone`.
 
 ### Buttons
 
-Dashboard links use `https://factory-gpu.bearded-pompano.ts.net`.
+Buttons only open links: there is no interactivity, so the bot keeps its single
+`chat:write` scope. Each label is fixed and used once per message, which keeps each
+`action_id` unique. They show in this order, at most 3:
+
+| Label | `action_id` | Opens |
+| --- | --- | --- |
+| Open dashboard | `open_dashboard` | the most specific dashboard page on `https://factory-gpu.bearded-pompano.ts.net` |
+| GitHub run | `open_github_run` | the stuck job, or the failing commit's checks |
+| GitHub commit, GitHub Actions, GitHub runners | `open_github_commit`, `open_github_actions`, `open_github_runners` | the commit, the repository's or main's Actions runs, the organization's runners |
+| Fallback status | `open_status` | `https://factory-ci-fallback.metacomet.workers.dev/status` |
+| Open PiKVM | `open_pikvm` | `https://factory-kvm.bearded-pompano.ts.net` |
+| Tailscale machines | `open_tailscale_machines` | the Tailscale admin machine list |
+
+There is no factory status page, so there is no status page button.
 
 | Alert | Buttons |
 | --- | --- |
-| `node:<name>` | the machine's device page; factory-gpu adds the PiKVM and the CI fallback status, factory-mac the CI page; otherwise Tailscale machines |
-| Watchdog | PiKVM (`https://factory-kvm.bearded-pompano.ts.net`), CI fallback status, `/devices/factory-gpu` |
-| `service:` | `/llm` for meter and Ollama, then the machine's device page |
+| `node:factory-gpu`, watchdog | PiKVM, fallback status (factory-api's alert adds Tailscale machines). The dashboard runs on factory-gpu, so there is no dashboard button. |
+| Other `node:<name>` | the machine's device page, Tailscale machines |
+| `service:` | `/llm` for meter and Ollama, otherwise the machine's device page |
 | `gpu:`, `kernel:`, `systemd:`, factory-gpu `devices:` | `/devices/factory-gpu`; `gpu:unavailable` and `gpu:xid` add the PiKVM |
-| Remote `devices:<id>:` | that device page; factory-kvm adds the PiKVM, factory-mac the CI page |
-| `ci:stuck_queue` | the stuck job on GitHub, that repository's Actions page, `/ci` |
-| `ci:fallback_active`, `ci:fallback_check` | `https://factory-ci-fallback.metacomet.workers.dev/status`, `/ci`, GitHub runners |
-| `ci:linux_slots`, `ci:mac_offline` | `/ci`, GitHub runners, then the fallback status or the Mac mini page |
-| `deploy:failed`, `deploy:main_red` | the commit and its checks (`/commit/<sha>/checks`), main's Actions runs |
-| `deploy:stale` | main's Actions runs, `/devices/factory-gpu` |
-| `ups:`, UPS audit | `/ups` |
+| Remote `devices:<id>:` | that device page; factory-kvm adds the PiKVM |
+| `ci:stuck_queue` | `/ci`, the stuck job, that repository's Actions page |
+| `ci:fallback_active`, `ci:fallback_check` | `/ci`, fallback status, GitHub runners |
+| `ci:linux_slots` | `/ci`, GitHub runners, fallback status |
+| `ci:mac_offline` | `/ci`, GitHub runners |
+| `deploy:failed`, `deploy:main_red` | `/devices/factory-gpu`, the commit's checks, the commit |
+| `deploy:stale` | `/devices/factory-gpu`, main's Actions runs |
+| `ups:`, UPS audit, unclean shutdown | `/ups` |
 | `network:` | `/network` |
 | `meter:sync`, `pricing:`, `retention:` | `/llm` |
 | Everything else | `/devices/factory-gpu`, or `/` when nothing is more specific |
 
 Job and commit links come from the signal when the alert opens and are saved with
-it (`links` in `alerts.json`), because summaries do not carry them.
+it (`links` in `alerts.json`), because summaries do not carry them. Links saved by
+an older binary keep working under the new labels.
 
 ### Recovery
 
-When a non-info alert clears, a threaded reply (`chat.postMessage` with `thread_ts`)
-says `Back to normal after <duration>`, then `Cleared: <title>.` and recovery facts:
-`Started`, UPS lowest charge and runtime, and any grouped alerts. The parent is
-updated (`chat.update` with `ts`) to the resolved style: `Resolved: <title>`,
-`Back to normal after <duration>.` in place of the impact, no next step, and the
-opening fields and buttons. Info alerts have no reply: a satellite's notice is
-updated to resolved, and pricing to `Confirmed: <title>`. UPS control audit notices
-are one-shot ([severity](ups.md#ups-control-slack-severity)).
+An alert resolves only after fresh data confirms recovery; missing data keeps it
+open ([state rules](#state-and-configuration)). When a non-info alert clears:
+
+1. A **threaded reply** (`chat.postMessage` with the parent's `ts` as `thread_ts`,
+   never broadcast) in Healthy green: `:white_check_mark: *Healthy · Back to normal
+   after 12 min*`, one sentence saying what works again, optional recovery-only
+   fields (the UPS's lowest charge and runtime), and the context
+   `` `key` · node · Resolved <date> ``. No buttons.
+2. The **parent is edited in place** (`chat.update` with `ts`, replacing `text` and
+   the whole attachment) to Healthy: `:white_check_mark: *Healthy · Resolved: <title>*`,
+   then `Back to normal after 12 min. <what works again>` and `*Next:* Nothing to do.`,
+   then the original fields under the section text `*Details when the alert opened*`
+   so old readings are not mistaken for current ones, the same buttons, and the
+   context `` `key` · node · Opened <date> · Resolved <date> ``.
+
+Durations read "under 1 min", "12 min", "1 h" or "1 h 5 min", never "0 min", and
+run from when the alert opened to the confirmed recovery (from the start of a UPS
+outage). Info alerts have no reply: a satellite's notice is edited to Healthy, and a
+pricing notice to `:information_source: *Info · Confirmed: <model>*`. UPS control
+audit notices and the unclean-shutdown notice are one-shot and never edited.
 
 The reply and the update are separate persisted deliveries; a failed update does not
-replay an accepted reply. The [state rules](#state-and-configuration) describe retries.
+replay an accepted reply. A parent is never deleted or replaced, and the same open key
+never posts again. After it resolves, a new occurrence gets a new parent.
 
 ### Grouped alerts
 
 When a parent alert is open, its children are not posted on their own. The parent
-lists their titles as `Also affected` when it opens, and its recovery reply and
-resolved update list every child it covered. A child already posted is left alone;
+lists their titles as `Also affected` when it opens, and its resolved update keeps
+them under the opening details. A child already posted is left alone;
 one still open when its parent clears is posted then. Both stay in `GET /v1/alerts`
 and on the dashboard the whole time.
 
@@ -128,19 +192,22 @@ There is no daily digest or other recurring post.
 - Kept as decided before: GPU alerts are only Xid, `nvidia-smi` failing or the GPU
   missing, sustained hardware slowdown and temperature; FileVault off on factory-mac
   is intentional and never read; black-mac being offline is never an alert; a
-  satellite being off is one neutral notice with no recovery reply; CI failures
+  satellite being off is one Info notice with no recovery reply; CI failures
   and offline runners outside the `ci:` keys are display only.
 
 ### Previews
 
 [Block Kit Builder](https://app.slack.com/block-kit-builder) previews of four
-representative openings (sign in to Slack to open them). They are generated from the
-golden payloads and the watchdog:
+representative openings and the UPS alert's resolved parent and recovery reply (sign
+in to Slack to open them). They are generated from the golden payloads and the
+watchdog, with the top-level `text` left out because the builder rejects it:
 
-- [GPU server unreachable (watchdog)](https://app.slack.com/block-kit-builder/#%7B%22attachments%22%3A%5B%7B%22color%22%3A%22%23ff6a4f%22%2C%22blocks%22%3A%5B%7B%22type%22%3A%22section%22%2C%22text%22%3A%7B%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%2C%22text%22%3A%22%2AGPU%20server%20is%20unreachable%2A%5CnCI%20Linux%20jobs%20and%20local%20LLM%20requests%20will%20fail%20until%20it%27s%20back%2C%20and%20factory-api%20can%27t%20send%20alerts%20meanwhile%3B%20the%20fallback%20moves%20CI%20to%20GitHub%20after%20~10%20min.%5Cn%2ANext%3A%2A%20Usually%20a%20power%20or%20network%20blip.%20Check%20the%20PiKVM%20if%20it%27s%20not%20back%20in%2010%20min.%22%7D%7D%2C%7B%22type%22%3A%22section%22%2C%22fields%22%3A%5B%7B%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%2C%22text%22%3A%22%2ASince%2A%5Cn%3C%21date%5E1791899760%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2013%3A56%3A00%20UTC%3E%22%7D%2C%7B%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%2C%22text%22%3A%22%2AFailed%20checks%2A%5Cn5%22%7D%2C%7B%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%2C%22text%22%3A%22%2AChecked%20from%2A%5Cnfactory-console%22%7D%2C%7B%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%2C%22text%22%3A%22%2ADetail%2A%5Cntimed%20out%22%7D%5D%7D%2C%7B%22type%22%3A%22actions%22%2C%22elements%22%3A%5B%7B%22type%22%3A%22button%22%2C%22action_id%22%3A%22open_0%22%2C%22text%22%3A%7B%22type%22%3A%22plain_text%22%2C%22text%22%3A%22Open%20PiKVM%22%2C%22emoji%22%3Atrue%7D%2C%22url%22%3A%22https%3A%2F%2Ffactory-kvm.bearded-pompano.ts.net%22%7D%2C%7B%22type%22%3A%22button%22%2C%22action_id%22%3A%22open_1%22%2C%22text%22%3A%7B%22type%22%3A%22plain_text%22%2C%22text%22%3A%22CI%20fallback%20status%22%2C%22emoji%22%3Atrue%7D%2C%22url%22%3A%22https%3A%2F%2Ffactory-ci-fallback.metacomet.workers.dev%2Fstatus%22%7D%2C%7B%22type%22%3A%22button%22%2C%22action_id%22%3A%22open_2%22%2C%22text%22%3A%7B%22type%22%3A%22plain_text%22%2C%22text%22%3A%22Open%20GPU%20server%22%2C%22emoji%22%3Atrue%7D%2C%22url%22%3A%22https%3A%2F%2Ffactory-gpu.bearded-pompano.ts.net%2Fdevices%2Ffactory-gpu%22%7D%5D%7D%2C%7B%22type%22%3A%22context%22%2C%22elements%22%3A%5B%7B%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%2C%22text%22%3A%22factory-gpu%20%C2%B7%20watchdog%20%C2%B7%20%3C%21date%5E1791900000%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2014%3A00%3A00%20UTC%3E%22%7D%5D%7D%5D%7D%5D%7D)
-- [CI fallback active](https://app.slack.com/block-kit-builder/#%7B%22attachments%22%3A%5B%7B%22blocks%22%3A%5B%7B%22text%22%3A%7B%22text%22%3A%22%2ACI%20moved%20to%20GitHub-hosted%20runners%2A%5CnNo%20factory%20Linux%20runner%20was%20online%2C%20so%20Linux%20jobs%20run%20on%20GitHub%20%28slower%2C%20billed%20minutes%29%20until%20the%20GPU%20server%27s%20runners%20return.%5Cn%2ANext%3A%2A%20Bring%20the%20runners%20on%20the%20GPU%20server%20back%3B%20CI%20switches%20back%20by%20itself.%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%22type%22%3A%22section%22%7D%2C%7B%22fields%22%3A%5B%7B%22text%22%3A%22%2ASince%2A%5Cn%3C%21date%5E1791900000%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2014%3A00%3A00%20UTC%3E%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ARepositories%20moved%2A%5Cn3%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%5D%2C%22type%22%3A%22section%22%7D%2C%7B%22elements%22%3A%5B%7B%22action_id%22%3A%22open_0%22%2C%22text%22%3A%7B%22emoji%22%3Atrue%2C%22text%22%3A%22Fallback%20status%22%2C%22type%22%3A%22plain_text%22%7D%2C%22type%22%3A%22button%22%2C%22url%22%3A%22https%3A%2F%2Ffactory-ci-fallback.metacomet.workers.dev%2Fstatus%22%7D%2C%7B%22action_id%22%3A%22open_1%22%2C%22text%22%3A%7B%22emoji%22%3Atrue%2C%22text%22%3A%22Open%20CI%20page%22%2C%22type%22%3A%22plain_text%22%7D%2C%22type%22%3A%22button%22%2C%22url%22%3A%22https%3A%2F%2Ffactory-gpu.bearded-pompano.ts.net%2Fci%22%7D%2C%7B%22action_id%22%3A%22open_2%22%2C%22text%22%3A%7B%22emoji%22%3Atrue%2C%22text%22%3A%22GitHub%20runners%22%2C%22type%22%3A%22plain_text%22%7D%2C%22type%22%3A%22button%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Forganizations%2FMetacomet-Technologies%2Fsettings%2Factions%2Frunners%22%7D%5D%2C%22type%22%3A%22actions%22%7D%2C%7B%22elements%22%3A%5B%7B%22text%22%3A%22factory-gpu%20%C2%B7%20ci%3Afallback_active%20%C2%B7%20%3C%21date%5E1791900000%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2014%3A00%3A00%20UTC%3E%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%5D%2C%22type%22%3A%22context%22%7D%5D%2C%22color%22%3A%22%23ffd447%22%7D%5D%7D)
-- [Deploy failed](https://app.slack.com/block-kit-builder/#%7B%22attachments%22%3A%5B%7B%22blocks%22%3A%5B%7B%22text%22%3A%7B%22text%22%3A%22%2ADeploy%20failed%20and%20was%20rolled%20back%2A%5CnThe%20GPU%20server%20keeps%20running%20the%20previous%20build%3B%20it%20retries%20with%20the%20next%20commit%20on%20main.%5Cn%2ANext%3A%2A%20Read%20the%20failing%20probe%20below%20and%20push%20a%20fix%20to%20main.%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%22type%22%3A%22section%22%7D%2C%7B%22fields%22%3A%5B%7B%22text%22%3A%22%2ASince%2A%5Cn%3C%21date%5E1791900000%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2014%3A00%3A00%20UTC%3E%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ACommit%2A%5Cndef5678%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ARolled%20back%2A%5Cnfactory-api%2C%20kiosk%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ADetail%2A%5Cnhealth%20check%20failed%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%5D%2C%22type%22%3A%22section%22%7D%2C%7B%22elements%22%3A%5B%7B%22action_id%22%3A%22open_0%22%2C%22text%22%3A%7B%22emoji%22%3Atrue%2C%22text%22%3A%22Open%20commit%22%2C%22type%22%3A%22plain_text%22%7D%2C%22type%22%3A%22button%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FMetacomet-Technologies%2Ffactory%2Fcommit%2Fdef5678ffffffffffffffffffffffffffffffffff%22%7D%2C%7B%22action_id%22%3A%22open_1%22%2C%22text%22%3A%7B%22emoji%22%3Atrue%2C%22text%22%3A%22Open%20CI%20run%22%2C%22type%22%3A%22plain_text%22%7D%2C%22type%22%3A%22button%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FMetacomet-Technologies%2Ffactory%2Fcommit%2Fdef5678ffffffffffffffffffffffffffffffffff%2Fchecks%22%7D%2C%7B%22action_id%22%3A%22open_2%22%2C%22text%22%3A%7B%22emoji%22%3Atrue%2C%22text%22%3A%22GitHub%20Actions%22%2C%22type%22%3A%22plain_text%22%7D%2C%22type%22%3A%22button%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FMetacomet-Technologies%2Ffactory%2Factions%3Fquery%3Dbranch%253Amain%22%7D%5D%2C%22type%22%3A%22actions%22%7D%2C%7B%22elements%22%3A%5B%7B%22text%22%3A%22factory-gpu%20%C2%B7%20deploy%3Afailed%20%C2%B7%20%3C%21date%5E1791900000%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2014%3A00%3A00%20UTC%3E%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%5D%2C%22type%22%3A%22context%22%7D%5D%2C%22color%22%3A%22%23ffd447%22%7D%5D%7D)
-- [UPS on battery](https://app.slack.com/block-kit-builder/#%7B%22attachments%22%3A%5B%7B%22blocks%22%3A%5B%7B%22text%22%3A%7B%22text%22%3A%22%2APower%20is%20out%3A%20UPS%20is%20on%20battery%2A%5CnThe%20factory%20runs%20on%20battery%20and%20shuts%20down%20cleanly%20when%20the%20charge%20or%20runtime%20reaches%20its%20limit.%5Cn%2ANext%3A%2A%20Nothing%20to%20do%20if%20power%20returns%20soon.%20If%20only%20the%20factory%20lost%20power%2C%20check%20the%20breaker.%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%22type%22%3A%22section%22%7D%2C%7B%22fields%22%3A%5B%7B%22text%22%3A%22%2ASince%2A%5Cn%3C%21date%5E1791899970%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2013%3A59%3A30%20UTC%3E%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ACharge%2A%5Cn48%25%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ARuntime%2A%5Cn600%20s%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ALoad%2A%5Cn144%20W%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2AInput%2A%5Cn121%20V%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2AShuts%20down%20at%2A%5Cn10%25%20or%20120%20s%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%5D%2C%22type%22%3A%22section%22%7D%2C%7B%22elements%22%3A%5B%7B%22action_id%22%3A%22open_0%22%2C%22text%22%3A%7B%22emoji%22%3Atrue%2C%22text%22%3A%22Open%20UPS%20page%22%2C%22type%22%3A%22plain_text%22%7D%2C%22type%22%3A%22button%22%2C%22url%22%3A%22https%3A%2F%2Ffactory-gpu.bearded-pompano.ts.net%2Fups%22%7D%5D%2C%22type%22%3A%22actions%22%7D%2C%7B%22elements%22%3A%5B%7B%22text%22%3A%22factory-gpu%20%C2%B7%20ups%3Aon_battery%20%C2%B7%20%3C%21date%5E1791900000%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2014%3A00%3A00%20UTC%3E%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%5D%2C%22type%22%3A%22context%22%7D%5D%2C%22color%22%3A%22%23ffd447%22%7D%5D%7D)
+- [GPU server unreachable (watchdog)](https://app.slack.com/block-kit-builder/#%7B%22attachments%22%3A%5B%7B%22color%22%3A%22%23D94E35%22%2C%22blocks%22%3A%5B%7B%22type%22%3A%22section%22%2C%22text%22%3A%7B%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%2C%22text%22%3A%22%3Ared_circle%3A%20%2ADown%20%C2%B7%20GPU%20server%20is%20unreachable%2A%22%7D%7D%2C%7B%22type%22%3A%22section%22%2C%22text%22%3A%7B%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%2C%22text%22%3A%22CI%20Linux%20jobs%2C%20local%20LLM%20requests%20and%20factory-api%20alerts%20fail%20until%20it%27s%20back%3B%20the%20fallback%20moves%20CI%20to%20GitHub%20after%20~10%20min.%22%7D%7D%2C%7B%22type%22%3A%22section%22%2C%22text%22%3A%7B%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%2C%22text%22%3A%22%2ANext%3A%2A%20Usually%20a%20power%20or%20network%20blip.%20Check%20the%20PiKVM%20if%20it%27s%20not%20back%20in%2010%20min.%22%7D%7D%2C%7B%22type%22%3A%22section%22%2C%22fields%22%3A%5B%7B%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%2C%22text%22%3A%22%2ASince%2A%5Cn%3C%21date%5E1791899760%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2013%3A56%3A00%20UTC%3E%22%7D%2C%7B%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%2C%22text%22%3A%22%2AFailed%20checks%2A%5Cn5%22%7D%2C%7B%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%2C%22text%22%3A%22%2AChecked%20from%2A%5Cnfactory-console%22%7D%2C%7B%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%2C%22text%22%3A%22%2ADetail%2A%5Cntimed%20out%22%7D%5D%7D%2C%7B%22type%22%3A%22actions%22%2C%22elements%22%3A%5B%7B%22type%22%3A%22button%22%2C%22action_id%22%3A%22open_pikvm%22%2C%22text%22%3A%7B%22type%22%3A%22plain_text%22%2C%22text%22%3A%22Open%20PiKVM%22%2C%22emoji%22%3Atrue%7D%2C%22url%22%3A%22https%3A%2F%2Ffactory-kvm.bearded-pompano.ts.net%22%7D%2C%7B%22type%22%3A%22button%22%2C%22action_id%22%3A%22open_status%22%2C%22text%22%3A%7B%22type%22%3A%22plain_text%22%2C%22text%22%3A%22Fallback%20status%22%2C%22emoji%22%3Atrue%7D%2C%22url%22%3A%22https%3A%2F%2Ffactory-ci-fallback.metacomet.workers.dev%2Fstatus%22%7D%5D%7D%2C%7B%22type%22%3A%22context%22%2C%22elements%22%3A%5B%7B%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%2C%22text%22%3A%22%60watchdog%3Afactory-gpu%60%20%C2%B7%20factory-gpu%20%C2%B7%20Opened%20%3C%21date%5E1791900000%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2014%3A00%3A00%20UTC%3E%22%7D%5D%7D%5D%7D%5D%7D)
+- [CI fallback active](https://app.slack.com/block-kit-builder/#%7B%22attachments%22%3A%5B%7B%22blocks%22%3A%5B%7B%22text%22%3A%7B%22text%22%3A%22%3Awarning%3A%20%2ADegraded%20%C2%B7%20CI%20moved%20to%20GitHub-hosted%20runners%2A%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%22type%22%3A%22section%22%7D%2C%7B%22text%22%3A%7B%22text%22%3A%22No%20factory%20Linux%20runner%20was%20online%2C%20so%20Linux%20jobs%20run%20on%20GitHub%20%28slower%2C%20billed%20minutes%29%20until%20the%20GPU%20server%27s%20runners%20return.%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%22type%22%3A%22section%22%7D%2C%7B%22text%22%3A%7B%22text%22%3A%22%2ANext%3A%2A%20Bring%20the%20runners%20on%20the%20GPU%20server%20back%3B%20CI%20switches%20back%20by%20itself.%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%22type%22%3A%22section%22%7D%2C%7B%22fields%22%3A%5B%7B%22text%22%3A%22%2ASince%2A%5Cn%3C%21date%5E1791900000%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2014%3A00%3A00%20UTC%3E%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ARepositories%20moved%2A%5Cn3%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%5D%2C%22type%22%3A%22section%22%7D%2C%7B%22elements%22%3A%5B%7B%22action_id%22%3A%22open_dashboard%22%2C%22text%22%3A%7B%22emoji%22%3Atrue%2C%22text%22%3A%22Open%20dashboard%22%2C%22type%22%3A%22plain_text%22%7D%2C%22type%22%3A%22button%22%2C%22url%22%3A%22https%3A%2F%2Ffactory-gpu.bearded-pompano.ts.net%2Fci%22%7D%2C%7B%22action_id%22%3A%22open_status%22%2C%22text%22%3A%7B%22emoji%22%3Atrue%2C%22text%22%3A%22Fallback%20status%22%2C%22type%22%3A%22plain_text%22%7D%2C%22type%22%3A%22button%22%2C%22url%22%3A%22https%3A%2F%2Ffactory-ci-fallback.metacomet.workers.dev%2Fstatus%22%7D%2C%7B%22action_id%22%3A%22open_github_runners%22%2C%22text%22%3A%7B%22emoji%22%3Atrue%2C%22text%22%3A%22GitHub%20runners%22%2C%22type%22%3A%22plain_text%22%7D%2C%22type%22%3A%22button%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Forganizations%2FMetacomet-Technologies%2Fsettings%2Factions%2Frunners%22%7D%5D%2C%22type%22%3A%22actions%22%7D%2C%7B%22elements%22%3A%5B%7B%22text%22%3A%22%60ci%3Afallback_active%60%20%C2%B7%20factory-gpu%20%C2%B7%20Opened%20%3C%21date%5E1791900000%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2014%3A00%3A00%20UTC%3E%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%5D%2C%22type%22%3A%22context%22%7D%5D%2C%22color%22%3A%22%239D7812%22%7D%5D%7D)
+- [Deploy failed](https://app.slack.com/block-kit-builder/#%7B%22attachments%22%3A%5B%7B%22blocks%22%3A%5B%7B%22text%22%3A%7B%22text%22%3A%22%3Awarning%3A%20%2ADegraded%20%C2%B7%20Deploy%20failed%20and%20was%20rolled%20back%2A%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%22type%22%3A%22section%22%7D%2C%7B%22text%22%3A%7B%22text%22%3A%22The%20GPU%20server%20keeps%20running%20the%20previous%20build%3B%20it%20retries%20with%20the%20next%20commit%20on%20main.%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%22type%22%3A%22section%22%7D%2C%7B%22text%22%3A%7B%22text%22%3A%22%2ANext%3A%2A%20Read%20the%20failing%20probe%20below%20and%20push%20a%20fix%20to%20main.%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%22type%22%3A%22section%22%7D%2C%7B%22fields%22%3A%5B%7B%22text%22%3A%22%2ASince%2A%5Cn%3C%21date%5E1791900000%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2014%3A00%3A00%20UTC%3E%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ACommit%2A%5Cndef5678%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ARolled%20back%2A%5Cnfactory-api%2C%20kiosk%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ADetail%2A%5Cnhealth%20check%20failed%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%5D%2C%22type%22%3A%22section%22%7D%2C%7B%22elements%22%3A%5B%7B%22action_id%22%3A%22open_dashboard%22%2C%22text%22%3A%7B%22emoji%22%3Atrue%2C%22text%22%3A%22Open%20dashboard%22%2C%22type%22%3A%22plain_text%22%7D%2C%22type%22%3A%22button%22%2C%22url%22%3A%22https%3A%2F%2Ffactory-gpu.bearded-pompano.ts.net%2Fdevices%2Ffactory-gpu%22%7D%2C%7B%22action_id%22%3A%22open_github_run%22%2C%22text%22%3A%7B%22emoji%22%3Atrue%2C%22text%22%3A%22GitHub%20run%22%2C%22type%22%3A%22plain_text%22%7D%2C%22type%22%3A%22button%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FMetacomet-Technologies%2Ffactory%2Fcommit%2Fdef5678ffffffffffffffffffffffffffffffffff%2Fchecks%22%7D%2C%7B%22action_id%22%3A%22open_github_commit%22%2C%22text%22%3A%7B%22emoji%22%3Atrue%2C%22text%22%3A%22GitHub%20commit%22%2C%22type%22%3A%22plain_text%22%7D%2C%22type%22%3A%22button%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FMetacomet-Technologies%2Ffactory%2Fcommit%2Fdef5678ffffffffffffffffffffffffffffffffff%22%7D%5D%2C%22type%22%3A%22actions%22%7D%2C%7B%22elements%22%3A%5B%7B%22text%22%3A%22%60deploy%3Afailed%60%20%C2%B7%20factory-gpu%20%C2%B7%20Opened%20%3C%21date%5E1791900000%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2014%3A00%3A00%20UTC%3E%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%5D%2C%22type%22%3A%22context%22%7D%5D%2C%22color%22%3A%22%239D7812%22%7D%5D%7D)
+- [UPS on battery](https://app.slack.com/block-kit-builder/#%7B%22attachments%22%3A%5B%7B%22blocks%22%3A%5B%7B%22text%22%3A%7B%22text%22%3A%22%3Awarning%3A%20%2ADegraded%20%C2%B7%20Power%20is%20out%3A%20UPS%20is%20on%20battery%2A%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%22type%22%3A%22section%22%7D%2C%7B%22text%22%3A%7B%22text%22%3A%22The%20factory%20runs%20on%20battery%20and%20shuts%20down%20cleanly%20when%20the%20charge%20or%20runtime%20reaches%20its%20limit.%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%22type%22%3A%22section%22%7D%2C%7B%22text%22%3A%7B%22text%22%3A%22%2ANext%3A%2A%20Nothing%20to%20do%20if%20power%20returns%20soon.%20If%20only%20the%20factory%20lost%20power%2C%20check%20the%20breaker.%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%22type%22%3A%22section%22%7D%2C%7B%22fields%22%3A%5B%7B%22text%22%3A%22%2ASince%2A%5Cn%3C%21date%5E1791899970%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2013%3A59%3A30%20UTC%3E%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ACharge%2A%5Cn48%25%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ARuntime%2A%5CnAbout%2010%20min%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ALoad%2A%5Cn144%20W%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2AInput%2A%5Cn121%20V%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2AShuts%20down%20at%2A%5Cn10%25%20or%20120%20s%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%5D%2C%22type%22%3A%22section%22%7D%2C%7B%22elements%22%3A%5B%7B%22action_id%22%3A%22open_dashboard%22%2C%22text%22%3A%7B%22emoji%22%3Atrue%2C%22text%22%3A%22Open%20dashboard%22%2C%22type%22%3A%22plain_text%22%7D%2C%22type%22%3A%22button%22%2C%22url%22%3A%22https%3A%2F%2Ffactory-gpu.bearded-pompano.ts.net%2Fups%22%7D%5D%2C%22type%22%3A%22actions%22%7D%2C%7B%22elements%22%3A%5B%7B%22text%22%3A%22%60ups%3Aon_battery%60%20%C2%B7%20factory-gpu%20%C2%B7%20Opened%20%3C%21date%5E1791900000%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2014%3A00%3A00%20UTC%3E%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%5D%2C%22type%22%3A%22context%22%7D%5D%2C%22color%22%3A%22%239D7812%22%7D%5D%7D)
+- [UPS on battery, resolved parent](https://app.slack.com/block-kit-builder/#%7B%22attachments%22%3A%5B%7B%22blocks%22%3A%5B%7B%22text%22%3A%7B%22text%22%3A%22%3Awhite_check_mark%3A%20%2AHealthy%20%C2%B7%20Resolved%3A%20Power%20is%20out%3A%20UPS%20is%20on%20battery%2A%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%22type%22%3A%22section%22%7D%2C%7B%22text%22%3A%7B%22text%22%3A%22Back%20to%20normal%20after%2012%20min.%20The%20UPS%20is%20back%20on%20utility%20power%20and%20charging.%5Cn%2ANext%3A%2A%20Nothing%20to%20do.%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%22type%22%3A%22section%22%7D%2C%7B%22fields%22%3A%5B%7B%22text%22%3A%22%2ASince%2A%5Cn%3C%21date%5E1791899970%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2013%3A59%3A30%20UTC%3E%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ACharge%2A%5Cn48%25%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ARuntime%2A%5CnAbout%2010%20min%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ALoad%2A%5Cn144%20W%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2AInput%2A%5Cn121%20V%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2AShuts%20down%20at%2A%5Cn10%25%20or%20120%20s%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%5D%2C%22text%22%3A%7B%22text%22%3A%22%2ADetails%20when%20the%20alert%20opened%2A%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%22type%22%3A%22section%22%7D%2C%7B%22elements%22%3A%5B%7B%22action_id%22%3A%22open_dashboard%22%2C%22text%22%3A%7B%22emoji%22%3Atrue%2C%22text%22%3A%22Open%20dashboard%22%2C%22type%22%3A%22plain_text%22%7D%2C%22type%22%3A%22button%22%2C%22url%22%3A%22https%3A%2F%2Ffactory-gpu.bearded-pompano.ts.net%2Fups%22%7D%5D%2C%22type%22%3A%22actions%22%7D%2C%7B%22elements%22%3A%5B%7B%22text%22%3A%22%60ups%3Aon_battery%60%20%C2%B7%20factory-gpu%20%C2%B7%20Opened%20%3C%21date%5E1791900000%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2014%3A00%3A00%20UTC%3E%20%C2%B7%20Resolved%20%3C%21date%5E1791900720%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2014%3A12%3A00%20UTC%3E%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%5D%2C%22type%22%3A%22context%22%7D%5D%2C%22color%22%3A%22%23418D3B%22%7D%5D%7D)
+- [UPS on battery, recovery reply](https://app.slack.com/block-kit-builder/#%7B%22attachments%22%3A%5B%7B%22blocks%22%3A%5B%7B%22text%22%3A%7B%22text%22%3A%22%3Awhite_check_mark%3A%20%2AHealthy%20%C2%B7%20Back%20to%20normal%20after%2012%20min%2A%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%22type%22%3A%22section%22%7D%2C%7B%22text%22%3A%7B%22text%22%3A%22The%20UPS%20is%20back%20on%20utility%20power%20and%20charging.%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%22type%22%3A%22section%22%7D%2C%7B%22fields%22%3A%5B%7B%22text%22%3A%22%2ALowest%20charge%2A%5Cn32%25%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%2C%7B%22text%22%3A%22%2ALowest%20runtime%2A%5CnAbout%207%20min%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%5D%2C%22type%22%3A%22section%22%7D%2C%7B%22elements%22%3A%5B%7B%22text%22%3A%22%60ups%3Aon_battery%60%20%C2%B7%20factory-gpu%20%C2%B7%20Resolved%20%3C%21date%5E1791900720%5E%7Bdate_short_pretty%7D%20%7Btime%7D%7C2026-10-13%2014%3A12%3A00%20UTC%3E%22%2C%22type%22%3A%22mrkdwn%22%2C%22verbatim%22%3Atrue%7D%5D%2C%22type%22%3A%22context%22%7D%5D%2C%22color%22%3A%22%23418D3B%22%7D%5D%7D)
 
 Rendered Slack appearance is confirmed only in `#factory-alerts` itself; payload
 tests prove the JSON, not the layout Slack draws.
@@ -363,9 +430,9 @@ posting. A later increase queues one top-level message in `#factory-alerts`:
 factory-gpu: unclean shutdown recorded on <drive> (N → M)
 ```
 
-That exact string remains the top-level fallback `text`. The attachment uses
-the warning layout and links to `/devices/factory-gpu`. This one-shot notice
-has no parent update and no thread reply.
+The top-level fallback `text` is that exact string after `:information_source: Info: `.
+The attachment uses the Info layout and links to `/ups`, where the power event
+would show. This one-shot notice has no parent update and no thread reply.
 
 `<drive>` is the existing stable drive ID, preferring WWN or serial over the
 kernel name. Baselines and queued notices share `alerts.json`, so a normal

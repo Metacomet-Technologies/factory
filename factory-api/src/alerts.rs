@@ -5,7 +5,7 @@
 //! lives in a small JSON file (never SQLite) so restarts do not repost. A source
 //! that cannot be read holds its open alerts until readable again. UPS alone
 //! alerts on communication loss after 60 s. Never log the Slack token.
-use crate::alert_messages::{self as messages, Message, Style};
+use crate::alert_messages::{self as messages, Message, Status};
 use crate::network::Layer;
 use crate::network_diagnosis::LinkState;
 use crate::network_history::{
@@ -572,13 +572,11 @@ impl UpsOutage {
 fn opening(config: &Config, open: &Open, children: &[String]) -> serde_json::Value {
     let mut message = messages::describe(&open.key, &open.summary);
     decorate(&mut message, open, children);
-    message.payload(
+    message.opening(
         &config.channel,
-        messages::node_of(&open.key),
         &open.key,
         open.opened_at_ms,
-        Style::of(open.severity),
-        None,
+        Status::of(&open.key, open.severity),
     )
 }
 fn decorate(message: &mut Message, open: &Open, children: &[String]) {
@@ -591,18 +589,11 @@ fn decorate(message: &mut Message, open: &Open, children: &[String]) {
     }
     message.lead_buttons(&open.links);
 }
-/// The one-shot unclean shutdown notice; its fallback text stays the exact transition.
+/// The one-shot unclean shutdown notice; its fallback text is Info plus the exact
+/// transition.
 fn notice(config: &Config, key: &str, text: &str, at: i64) -> serde_json::Value {
-    let message = messages::describe(key, text);
-    let mut payload = message.payload(
-        &config.channel,
-        "factory-gpu",
-        key,
-        at,
-        Style::Warning,
-        None,
-    );
-    payload["text"] = text.into();
+    let mut payload = messages::describe(key, text).opening(&config.channel, key, at, Status::Info);
+    payload["text"] = messages::fallback(Status::Info, text, "").into();
     payload
 }
 /// The threaded recovery reply (none for info alerts, which only update the parent) and
@@ -615,45 +606,22 @@ fn resolution(
     facts: &[(&str, String)],
     ts: &str,
 ) -> (Option<serde_json::Value>, serde_json::Value) {
-    let node = messages::node_of(&open.key);
     let info = open.severity == AlertSeverity::Info;
     let confirmed = info && open.key.starts_with("pricing:");
     let mut parent = messages::describe(&open.key, &open.summary);
     decorate(&mut parent, open, &open.children);
     let reply = (!info).then(|| {
-        let mut reply = Message::recovery(&parent, elapsed);
-        reply.date_field(
-            "Started",
-            open.opened_at_ms - messages::debounce_ms(&open.key),
-        );
-        for (label, value) in facts {
-            reply.field(label, value);
-        }
-        if !open.children.is_empty() {
-            reply.field("Also affected", open.children.join(", "));
-        }
-        let mut payload = reply.payload(
-            &config.channel,
-            node,
-            &open.key,
-            cleared_at,
-            Style::Resolved,
-            None,
-        );
+        let mut payload = Message::recovery(&config.channel, &open.key, cleared_at, elapsed, facts);
         payload["thread_ts"] = ts.into();
         payload
     });
-    let mut update = parent.resolved(elapsed, confirmed).payload(
+    let mut update = parent.resolved(
         &config.channel,
-        node,
         &open.key,
         open.opened_at_ms,
-        if confirmed {
-            Style::Neutral
-        } else {
-            Style::Resolved
-        },
-        Some(&format!("resolved after {elapsed}")),
+        cleared_at,
+        elapsed,
+        confirmed,
     );
     update["ts"] = ts.into();
     (reply, update)
@@ -670,7 +638,7 @@ fn opening_links(key: &str, signals: &Signals) -> Vec<(String, String)> {
             .map(|job| {
                 vec![
                     (
-                        "Open stuck job".to_string(),
+                        "GitHub run".to_string(),
                         format!(
                             "{}/{}/actions/runs/{}/job/{}",
                             messages::ORG_URL,
@@ -680,7 +648,7 @@ fn opening_links(key: &str, signals: &Signals) -> Vec<(String, String)> {
                         ),
                     ),
                     (
-                        "Repository Actions".to_string(),
+                        "GitHub Actions".to_string(),
                         format!("{}/{}/actions", messages::ORG_URL, job.repo),
                     ),
                 ]
@@ -692,11 +660,11 @@ fn opening_links(key: &str, signals: &Signals) -> Vec<(String, String)> {
             .map(|status| {
                 vec![
                     (
-                        "Open CI run".to_string(),
+                        "GitHub run".to_string(),
                         format!("{repo}/commit/{}/checks", status.main_sha),
                     ),
                     (
-                        "Open commit".to_string(),
+                        "GitHub commit".to_string(),
                         format!("{repo}/commit/{}", status.main_sha),
                     ),
                 ]
@@ -709,11 +677,11 @@ fn opening_links(key: &str, signals: &Signals) -> Vec<(String, String)> {
             .map(|failure| {
                 vec![
                     (
-                        "Open commit".to_string(),
+                        "GitHub commit".to_string(),
                         format!("{repo}/commit/{}", failure.sha),
                     ),
                     (
-                        "Open CI run".to_string(),
+                        "GitHub run".to_string(),
                         format!("{repo}/commit/{}/checks", failure.sha),
                     ),
                 ]
@@ -885,15 +853,12 @@ impl Engine {
                     resolution(&self.config, &open, cleared_at, elapsed, &facts, ts);
                 self.queue(&item.key, ts, update, true, item.next_post_ms);
                 reply.unwrap_or_else(|| {
-                    let mut message = messages::describe(&item.key, summary);
-                    message.title = format!("Back to normal after {elapsed}");
-                    let mut payload = message.payload(
+                    let mut payload = Message::recovery(
                         &self.config.channel,
-                        messages::node_of(&item.key),
                         &item.key,
                         cleared_at,
-                        Style::Resolved,
-                        None,
+                        elapsed,
+                        &facts,
                     );
                     payload["thread_ts"] = ts.clone().into();
                     payload
@@ -2750,14 +2715,21 @@ impl Engine {
     fn clear(&mut self, open: Open, now: i64) {
         tracing::info!(key = %open.key, summary = %open.summary, "alert cleared");
         if let Some(ts) = &open.slack_ts {
-            let elapsed = open.ups.as_ref().map_or_else(
-                || duration(now - open.opened_at_ms),
-                |outage| format!("{} s", (now - outage.started_ms).max(0) / 1000),
+            let elapsed = messages::elapsed(
+                now - open
+                    .ups
+                    .as_ref()
+                    .map_or(open.opened_at_ms, |outage| outage.started_ms),
             );
             let mut facts = vec![];
             if let Some(outage) = &open.ups {
                 facts.push(("Lowest charge", reading(outage.min_charge, "%")));
-                facts.push(("Lowest runtime", reading(outage.min_runtime, " s")));
+                facts.push((
+                    "Lowest runtime",
+                    outage
+                        .min_runtime
+                        .map_or_else(|| "unknown".into(), messages::runtime),
+                ));
                 if outage.restarted {
                     facts.push((
                         "Outage ended by",
@@ -3219,33 +3191,13 @@ pub async fn send_test(config: &Config) -> Result<String> {
         "A test from factory-gpu; nothing is wrong.",
     );
     message.field("Sent from", "factory-gpu");
-    let payload = message.payload(
-        &config.channel,
-        "factory-gpu",
-        "test",
-        now,
-        Style::Neutral,
-        None,
-    );
+    let payload = message.opening(&config.channel, "test", now, Status::Info);
     let ts = send(&client, config, token, false, &payload).await?;
-    let mut reply = Message::recovery(&message, "0 min").payload(
-        &config.channel,
-        "factory-gpu",
-        "test",
-        now,
-        Style::Resolved,
-        None,
-    );
+    let elapsed = messages::elapsed(0);
+    let mut reply = Message::recovery(&config.channel, "test", now, &elapsed, &[]);
     reply["thread_ts"] = ts.clone().into();
     send(&client, config, token, false, &reply).await?;
-    let mut update = message.resolved("0 min", false).payload(
-        &config.channel,
-        "factory-gpu",
-        "test",
-        now,
-        Style::Resolved,
-        Some("resolved after 0 min"),
-    );
+    let mut update = message.resolved(&config.channel, "test", now, now, &elapsed, false);
     update["ts"] = ts.clone().into();
     send(&client, config, token, true, &update).await?;
     Ok(ts)
@@ -3520,8 +3472,8 @@ mod tests {
     const T0: i64 = 1_791_900_000_000;
     const MIN: i64 = 60_000;
 
-    /// The parts of a posted payload a lifecycle test checks: color, fallback text, lead
-    /// section, fields as "Label: value", buttons as "Label url" and the context line.
+    /// The parts of a posted payload a lifecycle test checks: color, fallback text, title,
+    /// body sections, fields as "Label: value", buttons as "Label url" and the context line.
     /// The golden file (`slack_payloads_match_the_golden_file`) checks the full layout.
     fn shape(post: &Value) -> Value {
         let blocks = post["attachments"][0]["blocks"].as_array().unwrap();
@@ -3558,27 +3510,36 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default();
+        // The sections between the title and the fields: impact and next step, or the
+        // outcome, as one string per block.
+        let body: Vec<&Value> = blocks[1..]
+            .iter()
+            .take_while(|b| b["type"] == "section" && b.get("fields").is_none())
+            .map(|b| &b["text"]["text"])
+            .collect();
         json!({
             "color": post["attachments"][0]["color"],
             "text": post["text"],
-            "lead": blocks[0]["text"]["text"],
+            "title": blocks[0]["text"]["text"],
+            "body": body,
             "fields": fields,
             "buttons": buttons,
             "context": find("context").unwrap()["elements"][0]["text"],
         })
     }
-    const UPS_PAGE: &str = "Open UPS page https://factory-gpu.bearded-pompano.ts.net/ups";
+    const UPS_PAGE: &str = "Open dashboard https://factory-gpu.bearded-pompano.ts.net/ups";
     fn unclean_notice(seconds: &str, utc: &str) -> Value {
         json!({
-            "color": "#ffd447",
-            "text": "factory-gpu: unclean shutdown recorded on wwn-a (129 → 130)",
-            "lead": "*GPU server shut down uncleanly*\nPower was cut or it crashed; disks and databases are checked on the next boot.\n*Next:* Look for a UPS or power event around this time; repeated ones point at the PSU.",
-            "fields": ["Drive: wwn-a", "Unclean shutdowns: 129 → 130"],
-            "buttons": [
-                "Open GPU server https://factory-gpu.bearded-pompano.ts.net/devices/factory-gpu",
-                UPS_PAGE
+            "color": "#728894",
+            "text": ":information_source: Info: factory-gpu: unclean shutdown recorded on wwn-a (129 → 130).",
+            "title": ":information_source: *Info · GPU server shut down uncleanly*",
+            "body": [
+                "Power was cut or it crashed; disks and databases are checked on the next boot.",
+                "*Next:* Look for a UPS or power event around this time; repeated ones point at the PSU."
             ],
-            "context": format!("factory-gpu · devices:unsafe_shutdowns:wwn-a:130 · <!date^{seconds}^{{date_short_pretty}} {{time}}|{utc} UTC>"),
+            "fields": ["Drive: wwn-a", "Unclean shutdowns: 129 → 130"],
+            "buttons": [UPS_PAGE],
+            "context": format!("`devices:unsafe_shutdowns:wwn-a:130` · factory-gpu · Opened <!date^{seconds}^{{date_short_pretty}} {{time}}|{utc} UTC>"),
         })
     }
 
@@ -3632,7 +3593,7 @@ mod tests {
         let opening_fields = json!([
             "Since: <!date^1791900021^{date_short_pretty} {time}|2026-10-13 14:00:21 UTC>",
             "Charge: 48%",
-            "Runtime: 600 s",
+            "Runtime: About 10 min",
             "Load: 144 W",
             "Input: 121 V",
             "Shuts down at: 10% or 120 s"
@@ -3640,12 +3601,16 @@ mod tests {
         assert_eq!(
             shape(&slack.posts.lock().unwrap()[0]),
             json!({
-                "color": "#ffd447",
-                "text": ":warning: Power is out: UPS is on battery. The factory runs on battery and shuts down cleanly when the charge or runtime reaches its limit.",
-                "lead": "*Power is out: UPS is on battery*\nThe factory runs on battery and shuts down cleanly when the charge or runtime reaches its limit.\n*Next:* Nothing to do if power returns soon. If only the factory lost power, check the breaker.",
+                "color": "#9D7812",
+                "text": ":warning: Degraded: Power is out: UPS is on battery. The factory runs on battery and shuts down cleanly when the charge or runtime reaches its limit.",
+                "title": ":warning: *Degraded · Power is out: UPS is on battery*",
+                "body": [
+                    "The factory runs on battery and shuts down cleanly when the charge or runtime reaches its limit.",
+                    "*Next:* Nothing to do if power returns soon. If only the factory lost power, check the breaker."
+                ],
                 "fields": opening_fields,
                 "buttons": [UPS_PAGE],
-                "context": "factory-gpu · ups:on_battery · <!date^1791900051^{date_short_pretty} {time}|2026-10-13 14:00:51 UTC>"
+                "context": "`ups:on_battery` · factory-gpu · Opened <!date^1791900051^{date_short_pretty} {time}|2026-10-13 14:00:51 UTC>"
             })
         );
         engine
@@ -3682,29 +3647,30 @@ mod tests {
         assert_eq!(
             shape(&posts[1]),
             json!({
-                "color": "#7ee081",
-                "text": ":white_check_mark: Back to normal after 91 s. Cleared: Power is out: UPS is on battery.",
-                "lead": "*Back to normal after 91 s*\nCleared: Power is out: UPS is on battery.",
+                "color": "#418D3B",
+                "text": ":white_check_mark: Healthy: Back to normal after 1 min. The UPS is back on utility power and charging.",
+                "title": ":white_check_mark: *Healthy · Back to normal after 1 min*",
+                "body": ["The UPS is back on utility power and charging."],
                 "fields": [
-                    "Started: <!date^1791900021^{date_short_pretty} {time}|2026-10-13 14:00:21 UTC>",
                     "Lowest charge: 32%",
-                    "Lowest runtime: 390 s",
+                    "Lowest runtime: About 7 min",
                     "Outage ended by: the factory shutting down during the outage (UPS history end_reason=restart)"
                 ],
-                "buttons": [UPS_PAGE],
-                "context": "factory-gpu · ups:on_battery · <!date^1791900111^{date_short_pretty} {time}|2026-10-13 14:01:51 UTC>"
+                "buttons": [],
+                "context": "`ups:on_battery` · factory-gpu · Resolved <!date^1791900111^{date_short_pretty} {time}|2026-10-13 14:01:51 UTC>"
             })
         );
         assert_eq!(posts[2]["ts"], posts_ts(1));
         assert_eq!(
             shape(&posts[2]),
             json!({
-                "color": "#7ee081",
-                "text": ":white_check_mark: Resolved: Power is out: UPS is on battery. Back to normal after 91 s.",
-                "lead": "*Resolved: Power is out: UPS is on battery*\nBack to normal after 91 s.",
+                "color": "#418D3B",
+                "text": ":white_check_mark: Healthy: Back to normal after 1 min. The UPS is back on utility power and charging.",
+                "title": ":white_check_mark: *Healthy · Resolved: Power is out: UPS is on battery*",
+                "body": ["Back to normal after 1 min. The UPS is back on utility power and charging.\n*Next:* Nothing to do."],
                 "fields": opening_fields,
                 "buttons": [UPS_PAGE],
-                "context": "factory-gpu · ups:on_battery · <!date^1791900051^{date_short_pretty} {time}|2026-10-13 14:00:51 UTC> · resolved after 91 s"
+                "context": "`ups:on_battery` · factory-gpu · Opened <!date^1791900051^{date_short_pretty} {time}|2026-10-13 14:00:51 UTC> · Resolved <!date^1791900111^{date_short_pretty} {time}|2026-10-13 14:01:51 UTC>"
             })
         );
         let reloaded = Engine::load(config(&url, Some(path), true));
@@ -3845,7 +3811,7 @@ mod tests {
             posts[1]["text"]
                 .as_str()
                 .unwrap()
-                .starts_with(":white_check_mark: Back to normal after")
+                .starts_with(":white_check_mark: Healthy: Back to normal after")
         );
         assert!(engine.view().active.is_empty());
         for result in [
@@ -3861,7 +3827,7 @@ mod tests {
             at += 1000;
         }
         assert_eq!(
-            texts_containing(&slack, ":warning: UPS self-test failed"),
+            texts_containing(&slack, ":warning: Degraded: UPS self-test failed"),
             4
         );
         assert_eq!(engine.view().active.len(), 1);
@@ -3897,21 +3863,25 @@ mod tests {
         let posts = slack.posts.lock().unwrap().clone();
         assert_eq!(posts.len(), 1, "{posts:?}");
         let buttons = json!([
-            "Open console https://factory-gpu.bearded-pompano.ts.net/devices/factory-console",
+            "Open dashboard https://factory-gpu.bearded-pompano.ts.net/devices/factory-console",
             "Tailscale machines https://login.tailscale.com/admin/machines"
         ]);
         assert_eq!(
             shape(&posts[0]),
             json!({
-                "color": "#ff6a4f",
-                "text": ":rotating_light: Console is offline. The wall dashboard is dark and nothing watches the GPU server from outside, so a GPU server outage would go unreported.",
-                "lead": "*Console is offline*\nThe wall dashboard is dark and nothing watches the GPU server from outside, so a GPU server outage would go unreported.\n*Next:* Check it's plugged in and awake; the rest of the factory keeps running.",
+                "color": "#D94E35",
+                "text": ":red_circle: Down: Console is offline. The wall dashboard is dark and nothing watches the GPU server from outside, so a GPU server outage would go...",
+                "title": ":red_circle: *Down · Console is offline*",
+                "body": [
+                    "The wall dashboard is dark and nothing watches the GPU server from outside, so a GPU server outage would go unreported.",
+                    "*Next:* Check it's plugged in and awake; the rest of the factory keeps running."
+                ],
                 "fields": [
                     "Since: <!date^1791900000^{date_short_pretty} {time}|2026-10-13 14:00:00 UTC>",
                     "Offline for: more than 5 min"
                 ],
                 "buttons": buttons,
-                "context": "factory-console · node:factory-console · <!date^1791900300^{date_short_pretty} {time}|2026-10-13 14:05:00 UTC>"
+                "context": "`node:factory-console` · factory-console · Opened <!date^1791900300^{date_short_pretty} {time}|2026-10-13 14:05:00 UTC>"
             })
         );
         let view = engine.view();
@@ -3932,18 +3902,19 @@ mod tests {
         assert_eq!(
             shape(&posts[1]),
             json!({
-                "color": "#7ee081",
-                "text": ":white_check_mark: Back to normal after 22 min. Cleared: Console is offline.",
-                "lead": "*Back to normal after 22 min*\nCleared: Console is offline.",
-                "fields": ["Started: <!date^1791900000^{date_short_pretty} {time}|2026-10-13 14:00:00 UTC>"],
-                "buttons": buttons,
-                "context": "factory-console · node:factory-console · <!date^1791901620^{date_short_pretty} {time}|2026-10-13 14:27:00 UTC>"
+                "color": "#418D3B",
+                "text": ":white_check_mark: Healthy: Back to normal after 22 min. The console is online and watching the GPU server again.",
+                "title": ":white_check_mark: *Healthy · Back to normal after 22 min*",
+                "body": ["The console is online and watching the GPU server again."],
+                "fields": [],
+                "buttons": [],
+                "context": "`node:factory-console` · factory-console · Resolved <!date^1791901620^{date_short_pretty} {time}|2026-10-13 14:27:00 UTC>"
             })
         );
         assert_eq!(posts[2]["ts"], posts_ts(1));
         assert_eq!(
-            posts[2]["text"],
-            ":white_check_mark: Resolved: Console is offline. Back to normal after 22 min."
+            shape(&posts[2])["title"],
+            ":white_check_mark: *Healthy · Resolved: Console is offline*"
         );
         let view = engine.view();
         assert!(view.active.is_empty());
@@ -4106,7 +4077,7 @@ mod tests {
         assert_eq!(posts.len(), 2);
         assert_eq!(
             posts[1]["text"],
-            "factory-gpu: unclean shutdown recorded on wwn-b (4 → 7)"
+            ":information_source: Info: factory-gpu: unclean shutdown recorded on wwn-b (4 → 7)."
         );
         assert!(engine.view().active.is_empty());
     }
@@ -4221,14 +4192,14 @@ mod tests {
             posts[2]["text"]
                 .as_str()
                 .unwrap()
-                .contains("clock isn't synced")
+                .contains("clock is synced again")
         );
         assert_eq!(posts[3]["thread_ts"], posts_ts(2));
         assert!(
             posts[3]["text"]
                 .as_str()
                 .unwrap()
-                .contains("Old API request data")
+                .contains("Old request data is being pruned again")
         );
     }
 
@@ -4259,8 +4230,8 @@ mod tests {
         assert_eq!(posts[4]["ts"], posts_ts(1));
         assert_eq!(posts[5]["ts"], posts_ts(2));
         assert_eq!(
-            texts_containing(&slack, ":white_check_mark: Back to normal after"),
-            2
+            texts_containing(&slack, ":white_check_mark: Healthy: Back to normal after"),
+            4
         );
         assert_eq!(restarted.view().recent.len(), 2);
     }
@@ -4284,19 +4255,20 @@ mod tests {
         assert_eq!(
             shape(&posts[0]),
             json!({
-                "color": "#ffd447",
-                "text": ":warning: Ollama is down on the GPU server. Local LLM requests fail until it's back.",
-                "lead": "*Ollama is down on the GPU server*\nLocal LLM requests fail until it's back.\n*Next:* It usually recovers by itself. If not in 10 min, run `factory-ctl status` and check its logs.",
+                "color": "#9D7812",
+                "text": ":warning: Degraded: Ollama is down on the GPU server. Local LLM requests fail until it's back.",
+                "title": ":warning: *Degraded · Ollama is down on the GPU server*",
+                "body": [
+                    "Local LLM requests fail until it's back.",
+                    "*Next:* It usually recovers by itself. If not in 10 min, run `factory-ctl status` and check its logs."
+                ],
                 "fields": [
                     "Since: <!date^1791900150^{date_short_pretty} {time}|2026-10-13 14:02:30 UTC>",
                     "Failed checks: 3",
                     "Error: HTTP 503 Service Unavailable"
                 ],
-                "buttons": [
-                    "Open LLM page https://factory-gpu.bearded-pompano.ts.net/llm",
-                    "Open GPU server https://factory-gpu.bearded-pompano.ts.net/devices/factory-gpu"
-                ],
-                "context": "factory-gpu · service:factory-gpu/ollama-http · <!date^1791900150^{date_short_pretty} {time}|2026-10-13 14:02:30 UTC>"
+                "buttons": ["Open dashboard https://factory-gpu.bearded-pompano.ts.net/llm"],
+                "context": "`service:factory-gpu/ollama-http` · factory-gpu · Opened <!date^1791900150^{date_short_pretty} {time}|2026-10-13 14:02:30 UTC>"
             })
         );
         // Services on an offline node defer to the node alert.
@@ -4489,27 +4461,31 @@ mod tests {
             assert!(engine.view().active.is_empty(), "{key}");
             let posts = slack.posts.lock().unwrap().clone();
             assert_eq!(posts.len(), 3, "{key}");
-            let icon = if severity == "critical" {
-                ":rotating_light:"
-            } else {
-                ":warning:"
+            // Missing or old readings say so; everything else follows its severity.
+            let status = match key {
+                "network:speedtest_failing" | "meter:sync" | "deploy:stale" => ":clock3: Stale",
+                "ups:comms_lost" => ":grey_question: Unknown",
+                _ if severity == "critical" => ":red_circle: Down",
+                _ => ":warning: Degraded",
             };
             let text = |post: &Value| post["text"].as_str().unwrap().to_string();
             assert!(
-                text(&posts[0]).starts_with(&format!("{icon} {title}. ")),
+                text(&posts[0]).starts_with(&format!("{status}: {title}. ")),
                 "{key}: {}",
                 text(&posts[0])
             );
             assert_eq!(posts[1]["thread_ts"], posts_ts(1), "{key}");
-            assert_eq!(
-                text(&posts[1]),
-                format!(":white_check_mark: Back to normal after 1 min. Cleared: {title}."),
-                "{key}"
+            assert!(
+                text(&posts[1])
+                    .starts_with(":white_check_mark: Healthy: Back to normal after 1 min. "),
+                "{key}: {}",
+                text(&posts[1])
             );
             assert_eq!(posts[2]["ts"], posts_ts(1), "{key}");
+            assert_eq!(text(&posts[2]), text(&posts[1]), "{key}");
             assert_eq!(
-                text(&posts[2]),
-                format!(":white_check_mark: Resolved: {title}. Back to normal after 1 min."),
+                shape(&posts[2])["title"],
+                format!(":white_check_mark: *Healthy · Resolved: {title}*"),
                 "{key}"
             );
             // The resolved parent keeps the opening facts.
@@ -4559,12 +4535,14 @@ mod tests {
         let update = posts[0].clone();
         assert_eq!(update["ts"], "original-ts");
         assert_eq!(
-            shape(&update)["lead"],
-            "*Resolved: Console is offline*\nBack to normal after 1 min."
+            shape(&update)["body"],
+            json!([
+                "Back to normal after 1 min. The console is online and watching the GPU server again.\n*Next:* Nothing to do."
+            ])
         );
         assert_eq!(
             shape(&update)["context"],
-            "factory-console · node:factory-console · <!date^1791900000^{date_short_pretty} {time}|2026-10-13 14:00:00 UTC> · resolved after 1 min"
+            "`node:factory-console` · factory-console · Opened <!date^1791900000^{date_short_pretty} {time}|2026-10-13 14:00:00 UTC> · Resolved <!date^1791900060^{date_short_pretty} {time}|2026-10-13 14:01:00 UTC>"
         );
         drop(engine);
         let mut engine = Engine::load(cfg);
@@ -4577,12 +4555,12 @@ mod tests {
         assert_eq!(posts[0], update);
         assert_eq!(posts[1]["thread_ts"], "original-ts");
         assert_eq!(
-            shape(&posts[1])["lead"],
-            "*Back to normal after 1 min*\nCleared: Console is offline."
+            shape(&posts[1])["title"],
+            ":white_check_mark: *Healthy · Back to normal after 1 min*"
         );
         assert_eq!(
             shape(&posts[1])["context"],
-            "factory-console · node:factory-console · <!date^1791900060^{date_short_pretty} {time}|2026-10-13 14:01:00 UTC>"
+            "`node:factory-console` · factory-console · Resolved <!date^1791900060^{date_short_pretty} {time}|2026-10-13 14:01:00 UTC>"
         );
         assert_eq!(engine.view().recent.len(), 1);
     }
@@ -4593,22 +4571,23 @@ mod tests {
         let ts = send_test(&config(&url, None, true)).await.unwrap();
         let posts = slack.posts.lock().unwrap();
         assert_eq!(posts.len(), 3);
-        assert_eq!(posts[0]["attachments"][0]["color"], "#3154d5");
+        assert_eq!(posts[0]["attachments"][0]["color"], "#728894");
         assert_eq!(posts[1]["thread_ts"], ts);
         assert_eq!(posts[2]["ts"], ts);
-        assert_eq!(posts[1]["attachments"][0]["color"], "#7ee081");
-        assert_eq!(posts[2]["attachments"][0]["color"], "#7ee081");
+        assert_eq!(posts[1]["attachments"][0]["color"], "#418D3B");
+        assert_eq!(posts[2]["attachments"][0]["color"], "#418D3B");
         assert_eq!(
             posts[0]["text"],
-            ":information_source: factory-api alert test. A test from factory-gpu; nothing is wrong."
+            ":information_source: Info: factory-api alert test. A test from factory-gpu; nothing is wrong."
+        );
+        // Never "0 min".
+        assert_eq!(
+            shape(&posts[1])["title"],
+            ":white_check_mark: *Healthy · Back to normal after under 1 min*"
         );
         assert_eq!(
-            posts[1]["text"],
-            ":white_check_mark: Back to normal after 0 min. Cleared: factory-api alert test."
-        );
-        assert_eq!(
-            posts[2]["text"],
-            ":white_check_mark: Resolved: factory-api alert test. Back to normal after 0 min."
+            shape(&posts[2])["title"],
+            ":white_check_mark: *Healthy · Resolved: factory-api alert test*"
         );
         for post in posts.iter() {
             assert_eq!(post["unfurl_links"], false);
@@ -4692,30 +4671,34 @@ mod tests {
         engine.tick(T0 + 30_000, &signals).await;
         let posts = slack.posts.lock().unwrap().clone();
         assert_eq!(posts.len(), 1);
-        let llm = "Open LLM page https://factory-gpu.bearded-pompano.ts.net/llm";
+        let llm = "Open dashboard https://factory-gpu.bearded-pompano.ts.net/llm";
         assert_eq!(
             shape(&posts[0]),
             json!({
-                "color": "#3154d5",
-                "text": ":information_source: New Claude Sonnet pricing model needs confirming. Claude Sonnet costs use the old reference model until you confirm the new one.",
-                "lead": "*New Claude Sonnet pricing model needs confirming*\nClaude Sonnet costs use the old reference model until you confirm the new one.\n*Next:* Confirm it on the LLM page.",
+                "color": "#728894",
+                "text": ":information_source: Info: New Claude Sonnet pricing model needs confirming. Claude Sonnet costs use the old reference model until you confirm the...",
+                "title": ":information_source: *Info · New Claude Sonnet pricing model needs confirming*",
+                "body": [
+                    "Claude Sonnet costs use the old reference model until you confirm the new one.",
+                    "*Next:* Confirm it on the LLM page."
+                ],
                 "fields": [
                     "Since: <!date^1791900000^{date_short_pretty} {time}|2026-10-13 14:00:00 UTC>",
                     "Family: Claude Sonnet",
                     "Pending model: anthropic/claude-sonnet-5"
                 ],
                 "buttons": [llm],
-                "context": "factory-gpu · pricing:Claude Sonnet:anthropic/claude-sonnet-5 · <!date^1791900000^{date_short_pretty} {time}|2026-10-13 14:00:00 UTC>"
+                "context": "`pricing:Claude Sonnet:anthropic/claude-sonnet-5` · factory-gpu · Opened <!date^1791900000^{date_short_pretty} {time}|2026-10-13 14:00:00 UTC>"
             })
         );
         engine.tick(T0 + 60_000, &pending(vec![])).await;
         let posts = slack.posts.lock().unwrap().clone();
         assert_eq!(posts.len(), 2);
         assert_eq!(posts[1]["ts"], posts_ts(1));
-        assert_eq!(posts[1]["attachments"][0]["color"], "#3154d5");
+        assert_eq!(posts[1]["attachments"][0]["color"], "#728894");
         assert_eq!(
             posts[1]["text"],
-            ":information_source: Confirmed: New Claude Sonnet pricing model needs confirming. Confirmed; nothing else to do."
+            ":information_source: Info: Confirmed: New Claude Sonnet pricing model."
         );
         assert_eq!(engine.view().recent[0].severity, AlertSeverity::Info);
     }
@@ -5416,12 +5399,9 @@ mod tests {
         assert_eq!(
             shape(failed)["buttons"],
             json!([
-                format!("Open commit {}/commit/{bad}", messages::REPO_URL),
-                format!("Open CI run {}/commit/{bad}/checks", messages::REPO_URL),
-                format!(
-                    "GitHub Actions {}/actions?query=branch%3Amain",
-                    messages::REPO_URL
-                ),
+                "Open dashboard https://factory-gpu.bearded-pompano.ts.net/devices/factory-gpu",
+                format!("GitHub run {}/commit/{bad}/checks", messages::REPO_URL),
+                format!("GitHub commit {}/commit/{bad}", messages::REPO_URL),
             ])
         );
         let posts = slack.posts.lock().unwrap().len();
@@ -8357,7 +8337,7 @@ mod tests {
             let facts: Vec<(&str, String)> = if key == "ups:on_battery" {
                 vec![
                     ("Lowest charge", "32%".into()),
-                    ("Lowest runtime", "390 s".into()),
+                    ("Lowest runtime", messages::runtime(390)),
                 ]
             } else {
                 vec![]
@@ -8435,33 +8415,63 @@ mod tests {
             );
             let attachments = post["attachments"].as_array().unwrap();
             assert_eq!(attachments.len(), 1, "{case}");
+            // Each status pairs one color, emoji and word (docs/alerts.md).
             let color = attachments[0]["color"].as_str().unwrap();
-            let icon = match color {
-                "#ff6a4f" => ":rotating_light:",
-                "#ffd447" => ":warning:",
-                "#7ee081" => ":white_check_mark:",
-                "#3154d5" => ":information_source:",
+            let statuses: &[(&str, &str)] = match color {
+                "#D94E35" => &[(":red_circle:", "Down")],
+                "#9D7812" => &[(":warning:", "Degraded")],
+                "#418D3B" => &[(":white_check_mark:", "Healthy")],
+                "#728894" => &[
+                    (":clock3:", "Stale"),
+                    (":grey_question:", "Unknown"),
+                    (":information_source:", "Info"),
+                ],
                 _ => panic!("{case}: unknown color {color}"),
             };
-            let title = post["attachments"][0]["blocks"][0]["text"]["text"]
-                .as_str()
-                .unwrap()
-                .lines()
-                .next()
-                .unwrap()
-                .trim_matches('*')
-                .to_string();
-            if !case.ends_with("notice") {
-                // The fallback is the icon, the title and the impact sentence.
-                assert!(
-                    text.starts_with(&format!("{icon} {title}. ")),
-                    "{case}: {text}"
-                );
-            }
             let blocks = attachments[0]["blocks"].as_array().unwrap();
             let kinds: Vec<_> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
-            assert_eq!(kinds.first(), Some(&"section"), "{case}");
+            let first = blocks[0]["text"]["text"].as_str().unwrap();
+            let (emoji, word) = statuses
+                .iter()
+                .find(|(emoji, word)| {
+                    first.starts_with(&format!("{emoji} *{word} · "))
+                        || first.starts_with(&format!("{emoji} {word} · "))
+                })
+                .unwrap_or_else(|| panic!("{case}: title {first} does not match {color}"));
+            // The fallback is one plain line led by the same status.
+            assert!(
+                text.starts_with(&format!("{emoji} {word}: ")),
+                "{case}: {text}"
+            );
+            assert!(
+                text.chars().count() <= messages::FALLBACK_MAX,
+                "{case}: {text}"
+            );
+            assert!(!text.contains(['\n', '*', '`']), "{case}: {text}");
+            let all = post.to_string();
+            assert!(!all.contains(" 0 min"), "{case}: says 0 min");
             assert_eq!(kinds.last(), Some(&"context"), "{case}");
+            if kinds[0] == "header" {
+                assert!(
+                    case.starts_with("network:") && case.ends_with("open"),
+                    "{case}"
+                );
+                assert!(first.chars().count() <= 150, "{case}");
+            } else {
+                assert_eq!(kinds[0], "section", "{case}");
+            }
+            // Openings: title, impact, next step; resolved parents: title, outcome.
+            let next = blocks
+                .iter()
+                .filter_map(|b| b["text"]["text"].as_str())
+                .any(|t| t.starts_with("*Next:* ") || t.contains("\n*Next:* Nothing to do."));
+            let reply = post.get("thread_ts").is_some();
+            assert_eq!(next, !reply, "{case}");
+            if reply {
+                assert!(!kinds.contains(&"actions"), "{case}: reply has buttons");
+            } else {
+                assert!(kinds.contains(&"actions"), "{case}: no link button");
+            }
             for block in blocks {
                 for object in block["fields"]
                     .as_array()
@@ -8496,9 +8506,18 @@ mod tests {
                         );
                         assert!(button.get("value").is_none(), "{case}");
                     }
+                    let mut ids: Vec<_> = buttons
+                        .iter()
+                        .map(|b| b["action_id"].as_str().unwrap())
+                        .collect();
+                    ids.sort();
+                    ids.dedup();
+                    assert_eq!(ids.len(), buttons.len(), "{case}: duplicate action_id");
+                }
+                for object in block["fields"].as_array().into_iter().flatten() {
+                    assert!(object["text"].as_str().unwrap().contains("*\n"), "{case}");
                 }
             }
-            assert!(kinds.contains(&"actions"), "{case}: no link button");
         }
     }
 
@@ -8509,31 +8528,56 @@ mod tests {
             let (_, post) = payloads.iter().find(|(c, _)| c.starts_with(case)).unwrap();
             shape(post)["buttons"].clone()
         };
-        // factory-gpu offline has four candidates: the Tailscale page is dropped.
+        // The dashboard runs on factory-gpu, so its outage links only what still works.
         assert_eq!(
             buttons("node:factory-gpu |"),
             json!([
-                "Open GPU server https://factory-gpu.bearded-pompano.ts.net/devices/factory-gpu",
                 "Open PiKVM https://factory-kvm.bearded-pompano.ts.net",
-                "CI fallback status https://factory-ci-fallback.metacomet.workers.dev/status"
+                "Fallback status https://factory-ci-fallback.metacomet.workers.dev/status",
+                "Tailscale machines https://login.tailscale.com/admin/machines"
             ])
         );
-        // The saved job links go ahead of the page buttons.
+        // The dashboard first, then the saved job link; the CI page wins over the later
+        // runner page and the cap drops the fourth candidate.
         assert_eq!(
             buttons("ci:stuck_queue |"),
             json!([
-                "Open stuck job https://github.com/Metacomet-Technologies/factory/actions/runs/9001/job/77001",
-                "Repository Actions https://github.com/Metacomet-Technologies/factory/actions",
-                "Open CI page https://factory-gpu.bearded-pompano.ts.net/ci"
+                "Open dashboard https://factory-gpu.bearded-pompano.ts.net/ci",
+                "GitHub run https://github.com/Metacomet-Technologies/factory/actions/runs/9001/job/77001",
+                "GitHub Actions https://github.com/Metacomet-Technologies/factory/actions"
             ])
         );
         assert_eq!(
             buttons("ci:fallback_active |"),
             json!([
+                "Open dashboard https://factory-gpu.bearded-pompano.ts.net/ci",
                 "Fallback status https://factory-ci-fallback.metacomet.workers.dev/status",
-                "Open CI page https://factory-gpu.bearded-pompano.ts.net/ci",
                 "GitHub runners https://github.com/organizations/Metacomet-Technologies/settings/actions/runners"
             ])
+        );
+        // Fixed ids, so a Slack client never sees two buttons with one id.
+        let (_, post) = payloads
+            .iter()
+            .find(|(c, _)| c.starts_with("deploy:failed |") && c.ends_with("open"))
+            .unwrap();
+        let ids: Vec<_> = post["attachments"][0]["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["type"] == "actions")
+            .unwrap()["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["action_id"].clone())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                json!("open_dashboard"),
+                json!("open_github_run"),
+                json!("open_github_commit")
+            ]
         );
     }
 
@@ -8552,7 +8596,7 @@ mod tests {
         );
         assert_eq!(
             post["text"],
-            ":warning: Ollama is down on the GPU server. Local LLM requests fail until it's back."
+            ":warning: Degraded: Ollama is down on the GPU server. Local LLM requests fail until it's back."
         );
     }
 
@@ -8595,14 +8639,15 @@ mod tests {
             posts[1]["text"]
                 .as_str()
                 .unwrap()
-                .starts_with(":warning: LLM usage isn't syncing. "),
+                .starts_with(":clock3: Stale: LLM usage isn't syncing. "),
             "{}",
             posts[1]
         );
         assert!(posts[1].get("thread_ts").is_none() && posts[1].get("ts").is_none());
         assert_eq!(posts[2]["thread_ts"], posts_ts(1));
         assert_eq!(posts[3]["ts"], posts_ts(1));
-        for post in &posts[2..] {
+        // The resolved parent keeps the child it covered in its opening details.
+        for post in &posts[3..] {
             assert!(
                 shape(post)["fields"]
                     .as_array()

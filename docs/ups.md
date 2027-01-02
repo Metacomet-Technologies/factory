@@ -293,22 +293,24 @@ Audit notices use the [Slack message contract](alerts.md#slack-message-contract)
 The title says what happened in words, such as "UPS control blocked an untrusted
 request", "UPS ran a quick battery test", "Factory power cycle requested" or "UPS
 didn't run a quick battery test", followed by one impact sentence and a next step.
-Fields contain login, action, optional value and old value, and result. One button
-opens `/ups`. The context identifies the node and `audit #<id>` and uses the audit
-timestamp.
+Fields contain login, action, optional value and old value, and result. One
+`Open dashboard` button opens `/ups`. The context is `` `audit #<id>` · <node> ·
+Opened <audit timestamp> ``.
 
-`ups-control/src/lib.rs` chooses the style in this order:
+`ups-control/src/lib.rs` chooses the status in this order:
 
-| Audit condition | Style |
+| Audit condition | Status |
 | --- | --- |
-| Event is `guard-deny` or `refuse`, or result is exactly `outcome unknown (dispatching)` | Critical |
-| Otherwise, `executed=true` | Resolved |
-| All other queued outcomes | Neutral |
+| Event is `guard-deny` or `refuse` | Degraded (`:warning:`, `#9D7812`) |
+| Result is exactly `outcome unknown (dispatching)` | Unknown (`:grey_question:`, `#728894`) |
+| All other queued outcomes, including `executed=true` | Info (`:information_source:`, `#728894`) |
 
-A `dispatch` with `FSD_SET` and `executed=false` is neutral. Setting the FSD
-latch requests clean shutdown; it does not confirm physical completion. Other
-unexecuted results are neutral unless they match the critical rule above.
-The resolved style records confirmed execution, not recovery from an alert.
+A notice is a one-shot event, not an alert that recovers, so it is never Healthy
+green or Down red: a confirmed command is Info, and a blocked or refused one is
+Degraded because nothing on the UPS changed. A `dispatch` with `FSD_SET` and
+`executed=false` is Info. Setting the FSD latch requests clean shutdown; it does
+not confirm physical completion.
+
 Control audit messages have no recovery reply or parent update. `request` and
 `confirm` audit rows remain unqueued.
 

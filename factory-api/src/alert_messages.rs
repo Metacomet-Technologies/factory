@@ -16,37 +16,70 @@ pub const RUNNERS_URL: &str =
     "https://github.com/organizations/Metacomet-Technologies/settings/actions/runners";
 pub const MAX_FIELDS: usize = 6;
 pub const MAX_BUTTONS: usize = 3;
+/// The notification line: aim for this many characters, never more than FALLBACK_MAX.
+pub const FALLBACK_TARGET: usize = 120;
+pub const FALLBACK_MAX: usize = 150;
+const TITLE_MAX: usize = 80;
+const HEADER_MAX: usize = 60;
+const FIELD_MAX: usize = 120;
+/// Down alerts that take out the whole factory get a header block instead of a bold title.
+const FACTORY_WIDE: [&str; 2] = ["network:lan_down", "network:wan_down"];
 
+/// The dashboard's status words (docs/alerts.md, "Status and colors"). The colors are
+/// Slack-only blends that reach 3:1 on both light and dark Slack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Style {
-    Critical,
-    Warning,
-    Resolved,
-    /// Info and test messages: the logo's brand blue, which is never a status color.
-    Neutral,
+pub enum Status {
+    Down,
+    Degraded,
+    Healthy,
+    Stale,
+    Unknown,
+    Info,
 }
-impl Style {
-    pub fn of(severity: AlertSeverity) -> Self {
+impl Status {
+    /// Critical is Down and warning is Degraded; alerts about missing or old readings say
+    /// so instead, so stale data never looks like a live fault (or like Healthy).
+    pub fn of(key: &str, severity: AlertSeverity) -> Self {
+        match key {
+            "ups:comms_lost" => return Self::Unknown,
+            "deploy:stale" | "meter:sync" | "network:speedtest_failing" => return Self::Stale,
+            _ if key.starts_with("devices:") && key.ends_with(":telemetry") => {
+                return Self::Stale;
+            }
+            _ => {}
+        }
         match severity {
-            AlertSeverity::Critical => Self::Critical,
-            AlertSeverity::Warning => Self::Warning,
-            AlertSeverity::Info => Self::Neutral,
+            AlertSeverity::Critical => Self::Down,
+            AlertSeverity::Warning => Self::Degraded,
+            AlertSeverity::Info => Self::Info,
         }
     }
-    fn icon(self) -> &'static str {
+    pub fn emoji(self) -> &'static str {
         match self {
-            Self::Critical => ":rotating_light:",
-            Self::Warning => ":warning:",
-            Self::Resolved => ":white_check_mark:",
-            Self::Neutral => ":information_source:",
+            Self::Down => ":red_circle:",
+            Self::Degraded => ":warning:",
+            Self::Healthy => ":white_check_mark:",
+            Self::Stale => ":clock3:",
+            Self::Unknown => ":grey_question:",
+            Self::Info => ":information_source:",
         }
     }
-    fn color(self) -> &'static str {
+    pub fn word(self) -> &'static str {
         match self {
-            Self::Critical => "#ff6a4f",
-            Self::Warning => "#ffd447",
-            Self::Resolved => "#7ee081",
-            Self::Neutral => "#3154d5",
+            Self::Down => "Down",
+            Self::Degraded => "Degraded",
+            Self::Healthy => "Healthy",
+            Self::Stale => "Stale",
+            Self::Unknown => "Unknown",
+            Self::Info => "Info",
+        }
+    }
+    pub fn color(self) -> &'static str {
+        match self {
+            Self::Down => "#D94E35",
+            Self::Degraded => "#9D7812",
+            Self::Healthy => "#418D3B",
+            Self::Stale | Self::Unknown | Self::Info => "#728894",
         }
     }
 }
@@ -56,6 +89,40 @@ pub fn escape(value: &str) -> String {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+/// One line of at most `max` characters, cut at a word boundary with "...". Call it
+/// before escaping, so an entity is never cut.
+pub fn shorten(text: &str, max: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() <= max {
+        return text;
+    }
+    let cut: String = text.chars().take(max.saturating_sub(3)).collect();
+    let cut = match cut.rfind(' ') {
+        Some(space) if space > cut.len() / 2 => &cut[..space],
+        _ => &cut,
+    };
+    format!("{}...", cut.trim_end_matches([',', ';', ':', '.', ' ']))
+}
+
+/// How long an alert was open: "under 1 min", "12 min", "1 h" or "1 h 5 min".
+pub fn elapsed(ms: i64) -> String {
+    let minutes = ms.max(0) / 60_000;
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => "under 1 min".into(),
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// UPS runtime in words: "About 10 min", "Under 1 min".
+pub fn runtime(seconds: i64) -> String {
+    match (seconds.max(0) + 30) / 60 {
+        0 => "Under 1 min".into(),
+        minutes => format!("About {minutes} min"),
+    }
 }
 
 /// A Slack date in Unix seconds, with an explicit UTC fallback.
@@ -69,6 +136,90 @@ pub fn slack_date(at_ms: i64) -> String {
     )
 }
 
+/// The notification line: emoji, status word, subject and, when it fits, the detail
+/// sentence or its first clause. No markup, URLs or keys.
+pub fn fallback(status: Status, subject: &str, detail: &str) -> String {
+    let plain = |text: &str| text.replace(['`', '*'], "");
+    let lead = format!("{} {}: ", status.emoji(), status.word());
+    let subject = shorten(&plain(subject), FALLBACK_MAX - lead.chars().count() - 1);
+    let mut text = format!("{lead}{}.", subject.trim_end_matches('.'));
+    let detail = shorten(&plain(detail), FALLBACK_MAX);
+    let clause = detail
+        .split_once("; ")
+        .map(|(first, _)| format!("{first}."))
+        .unwrap_or_default();
+    // A whole sentence or clause within the target, then within the maximum, then the
+    // sentence shortened, so the line still says what it is about.
+    let length = text.chars().count() + 1;
+    let fits = |candidate: &String, limit: usize| {
+        !candidate.is_empty() && length + candidate.chars().count() <= limit
+    };
+    let detail = [FALLBACK_TARGET, FALLBACK_MAX]
+        .into_iter()
+        .find_map(|limit| {
+            [&detail, &clause]
+                .into_iter()
+                .find(|c| fits(c, limit))
+                .cloned()
+        })
+        .or_else(|| {
+            (FALLBACK_MAX - length >= 40 && !detail.is_empty())
+                .then(|| shorten(&detail, FALLBACK_MAX - length))
+        });
+    if let Some(detail) = detail {
+        text = format!("{text} {detail}");
+    }
+    escape(&text)
+}
+
+fn mrkdwn(text: impl Into<String>) -> Value {
+    json!({"type":"mrkdwn","verbatim":true,"text":text.into()})
+}
+fn section(text: impl Into<String>) -> Value {
+    json!({"type":"section","text":mrkdwn(text)})
+}
+fn title_block(status: Status, title: &str) -> Value {
+    section(format!(
+        "{} *{} · {}*",
+        status.emoji(),
+        status.word(),
+        escape(title)
+    ))
+}
+fn context(text: String) -> Value {
+    json!({"type":"context","elements":[mrkdwn(text)]})
+}
+fn envelope(channel: &str, text: String, status: Status, blocks: Vec<Value>) -> Value {
+    json!({
+        "channel": channel,
+        "text": text,
+        "unfurl_links": false,
+        "unfurl_media": false,
+        "attachments": [{"color": status.color(), "blocks": blocks}],
+    })
+}
+/// Fixed button ids (docs/alerts.md, "Buttons"): labels are unique, so ids are too.
+fn action_id(label: &str) -> String {
+    match label {
+        "Fallback status" => "open_status".into(),
+        _ => format!(
+            "open_{}",
+            label
+                .to_lowercase()
+                .trim_start_matches("open ")
+                .replace(' ', "_")
+        ),
+    }
+}
+/// The order buttons show in: the dashboard page, then the GitHub run, then the rest.
+fn button_rank(label: &str) -> u8 {
+    match label {
+        "Open dashboard" => 0,
+        "GitHub run" => 1,
+        _ => 2,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Message {
     pub title: String,
@@ -78,7 +229,7 @@ pub struct Message {
     pub next: Option<String>,
     /// (label, value already escaped for mrkdwn).
     fields: Vec<(String, String)>,
-    /// (label, URL), most specific first.
+    /// (label, URL) in the order they were added; the first of a label wins.
     buttons: Vec<(String, String)>,
 }
 
@@ -97,103 +248,235 @@ impl Message {
         self
     }
     pub fn field(&mut self, label: &str, value: impl AsRef<str>) {
-        let value = value.as_ref().trim();
+        let value = shorten(value.as_ref(), FIELD_MAX);
         if !value.is_empty() {
-            self.fields.push((label.into(), escape(value)));
+            self.fields.push((label.into(), escape(&value)));
         }
     }
-    /// A Slack date field; the date token is mrkdwn, so it is not escaped.
-    pub fn date_field(&mut self, label: &str, at_ms: i64) {
-        self.fields.push((label.into(), slack_date(at_ms)));
-    }
-    /// Puts a field first (such as "Since"), ahead of the parsed facts.
+    /// Puts a Slack date field first (such as "Since"), ahead of the parsed facts. The
+    /// date token is mrkdwn, so it is not escaped.
     pub fn first_date_field(&mut self, label: &str, at_ms: i64) {
         self.fields.insert(0, (label.into(), slack_date(at_ms)));
     }
+    /// One button per label; the first URL added for a label wins, so add the most
+    /// specific page first.
     pub fn button(&mut self, label: &str, url: impl Into<String>) {
         let url = url.into();
-        if !self.buttons.iter().any(|(_, u)| *u == url) {
+        if !self.buttons.iter().any(|(l, u)| l == label || *u == url) {
             self.buttons.push((label.into(), url));
         }
     }
-    /// Buttons that know the exact run, job or commit go ahead of page buttons.
+    /// Buttons that know the exact run, job or commit go ahead of page buttons. Alerts
+    /// saved by an older binary carry the older labels.
     pub fn lead_buttons(&mut self, links: &[(String, String)]) {
         let rest = std::mem::take(&mut self.buttons);
         for (label, url) in links.iter().chain(rest.iter()) {
+            let label = match label.as_str() {
+                "Open stuck job" | "Open CI run" => "GitHub run",
+                "Open commit" => "GitHub commit",
+                "Repository Actions" => "GitHub Actions",
+                other => other,
+            };
             self.button(label, url.clone());
         }
     }
-    fn page(&mut self, label: &str, path: &str) {
-        self.button(label, format!("{DASHBOARD_URL}{path}"));
+    /// The "Open dashboard" button for the most specific dashboard page.
+    fn page(&mut self, path: &str) {
+        self.button("Open dashboard", format!("{DASHBOARD_URL}{path}"));
     }
 
-    /// The resolved parent: same facts and buttons, with the outcome in place of the
-    /// impact and no next step.
-    pub fn resolved(mut self, elapsed: &str, confirmed: bool) -> Self {
-        let prefix = if confirmed { "Confirmed" } else { "Resolved" };
-        self.title = format!("{prefix}: {}", self.title);
-        self.impact = if confirmed {
-            "Confirmed; nothing else to do.".into()
+    fn fields_block(&self, heading: Option<&str>) -> Option<Value> {
+        if self.fields.is_empty() {
+            return None;
+        }
+        let fields: Vec<_> = self
+            .fields
+            .iter()
+            .take(MAX_FIELDS)
+            .map(|(label, value)| mrkdwn(format!("*{}*\n{value}", escape(label))))
+            .collect();
+        let mut block = json!({"type":"section","fields":fields});
+        if let Some(heading) = heading {
+            block["text"] = mrkdwn(heading);
+        }
+        Some(block)
+    }
+    fn actions_block(&self) -> Option<Value> {
+        let mut buttons = self.buttons.clone();
+        buttons.sort_by_key(|(label, _)| button_rank(label));
+        let elements: Vec<_> = buttons
+            .iter()
+            .take(MAX_BUTTONS)
+            .map(|(label, url)| json!({"type":"button","action_id":action_id(label),"text":{"type":"plain_text","text":label,"emoji":true},"url":url}))
+            .collect();
+        (!elements.is_empty()).then(|| json!({"type":"actions","elements":elements}))
+    }
+    fn context_line(key: &str, parts: &[(&str, i64)]) -> Value {
+        let mut text = format!("`{}` · {}", escape(key), escape(node_of(key)));
+        for (label, at) in parts {
+            text.push_str(&format!(" · {label} {}", slack_date(*at)));
+        }
+        context(text)
+    }
+
+    /// The opening post: title, impact, next step, fields, buttons and context.
+    pub fn opening(&self, channel: &str, key: &str, opened_at: i64, status: Status) -> Value {
+        let title = shorten(&self.title, TITLE_MAX);
+        let header = status == Status::Down
+            && FACTORY_WIDE.contains(&key)
+            && title.chars().count() <= HEADER_MAX;
+        let mut blocks = vec![if header {
+            json!({"type":"header","text":{"type":"plain_text","text":format!("{} {} · {title}", status.emoji(), status.word()),"emoji":true}})
         } else {
-            format!("Back to normal after {elapsed}.")
-        };
-        self.next = None;
-        self
-    }
-    /// The threaded recovery reply: the duration first, then recovery-only facts.
-    pub fn recovery(parent: &Message, elapsed: &str) -> Self {
-        let mut reply = Message::new(
-            format!("Back to normal after {elapsed}"),
-            format!("Cleared: {}.", parent.title),
-        );
-        reply.buttons = parent.buttons.clone();
-        reply
+            title_block(status, &title)
+        }];
+        blocks.push(section(escape(&self.impact)));
+        blocks.push(section(format!(
+            "*Next:* {}",
+            escape(
+                self.next
+                    .as_deref()
+                    .unwrap_or("Check the dashboard for updates.")
+            )
+        )));
+        blocks.extend(self.fields_block(None));
+        blocks.extend(self.actions_block());
+        blocks.push(Self::context_line(key, &[("Opened", opened_at)]));
+        envelope(
+            channel,
+            fallback(status, &title, &self.impact),
+            status,
+            blocks,
+        )
     }
 
-    pub fn payload(
+    /// The parent edited in place once the alert clears: Healthy (Info for a confirmed
+    /// notice), the outcome and the fields as they were when it opened.
+    pub fn resolved(
         &self,
         channel: &str,
-        node: &str,
         key: &str,
-        at: i64,
-        style: Style,
-        suffix: Option<&str>,
+        opened_at: i64,
+        resolved_at: i64,
+        elapsed: &str,
+        confirmed: bool,
     ) -> Value {
-        let title = escape(&self.title);
-        let impact = escape(&self.impact);
-        let mut text = format!("{} {title}", style.icon());
-        if !impact.is_empty() {
-            text.push_str(&format!(". {impact}"));
+        let (status, title, outcome) = if confirmed {
+            (
+                Status::Info,
+                format!(
+                    "Confirmed: {}",
+                    shorten(self.title.trim_end_matches(" needs confirming"), TITLE_MAX)
+                ),
+                recovered(key).to_string(),
+            )
+        } else {
+            (
+                Status::Healthy,
+                format!("Resolved: {}", shorten(&self.title, TITLE_MAX)),
+                format!("Back to normal after {elapsed}. {}", recovered(key)),
+            )
+        };
+        let mut blocks = vec![
+            title_block(status, &title),
+            section(format!("{}\n*Next:* Nothing to do.", escape(&outcome))),
+        ];
+        blocks.extend(self.fields_block(Some("*Details when the alert opened*")));
+        blocks.extend(self.actions_block());
+        blocks.push(Self::context_line(
+            key,
+            &[("Opened", opened_at), ("Resolved", resolved_at)],
+        ));
+        let text = if confirmed {
+            fallback(status, &title, "")
+        } else {
+            fallback(
+                status,
+                &format!("Back to normal after {elapsed}"),
+                recovered(key),
+            )
+        };
+        envelope(channel, text, status, blocks)
+    }
+
+    /// The threaded recovery reply: the duration, what works again and recovery-only
+    /// facts, such as the UPS's lowest charge. No buttons.
+    pub fn recovery(
+        channel: &str,
+        key: &str,
+        resolved_at: i64,
+        elapsed: &str,
+        facts: &[(&str, String)],
+    ) -> Value {
+        let title = format!("Back to normal after {elapsed}");
+        let mut reply = Message::new(&title, recovered(key));
+        for (label, value) in facts {
+            reply.field(label, value);
         }
-        let mut lead = format!("*{title}*");
-        if !impact.is_empty() {
-            lead.push_str(&format!("\n{impact}"));
+        let mut blocks = vec![
+            title_block(Status::Healthy, &title),
+            section(escape(&reply.impact)),
+        ];
+        blocks.extend(reply.fields_block(None));
+        blocks.push(Self::context_line(key, &[("Resolved", resolved_at)]));
+        envelope(
+            channel,
+            fallback(Status::Healthy, &title, &reply.impact),
+            Status::Healthy,
+            blocks,
+        )
+    }
+}
+
+/// One sentence confirming what works again, for the resolved parent and the reply.
+pub fn recovered(key: &str) -> &'static str {
+    if let Some(node) = key.strip_prefix("node:") {
+        return match node {
+            "factory-gpu" => "The GPU server is online, and CI and local LLM requests work again.",
+            "factory-console" => "The console is online and watching the GPU server again.",
+            FACTORY_MAC => "The Mac mini is online and taking iPhone CI jobs again.",
+            FACTORY_KVM => "The PiKVM is online and remote console access works again.",
+            _ => "The machine is online again.",
+        };
+    }
+    if key.starts_with("service:") {
+        return "The service is passing its health checks again.";
+    }
+    if key.ends_with(":telemetry") {
+        return "It is reporting fresh readings again.";
+    }
+    match key {
+        "gpu:unavailable" => "The GPU is responding and local LLM requests work again.",
+        "gpu:temperature" | "gpu:hw_slowdown" => "The GPU is back within its normal limits.",
+        "gpu:xid" => "No new GPU driver errors for 30 min.",
+        "ups:on_battery" => "The UPS is back on utility power and charging.",
+        "ups:low_battery" => "The UPS battery is charging again.",
+        "ups:replace_battery" => "The UPS no longer reports a worn battery.",
+        "ups:comms_lost" => "The UPS is reporting fresh readings again.",
+        "network:lan_down" => "The local network is reachable again.",
+        "network:wan_down" => "The internet connection is back.",
+        "network:dns_down" => "DNS is resolving names again.",
+        "network:throughput_low" => "Internet speed is back to normal.",
+        "network:speedtest_failing" => "Speed tests are finishing again.",
+        "ci:stuck_queue" => "The queued CI jobs have started.",
+        "ci:linux_slots" => "All CI Linux runner slots are online again.",
+        "ci:mac_offline" => "A Mac mini CI runner is online again.",
+        "ci:fallback_active" => {
+            "New CI jobs run on the factory runners again; jobs already on GitHub finish there."
         }
-        if let Some(next) = &self.next {
-            lead.push_str(&format!("\n*Next:* {}", escape(next)));
-        }
-        let mut blocks =
-            vec![json!({"type":"section","text":{"type":"mrkdwn","verbatim":true,"text":lead}})];
-        if !self.fields.is_empty() {
-            blocks.push(json!({"type":"section","fields":self.fields.iter().take(MAX_FIELDS).map(|(label, value)| json!({"type":"mrkdwn","verbatim":true,"text":format!("*{}*\n{value}", escape(label))})).collect::<Vec<_>>()}));
-        }
-        if !self.buttons.is_empty() {
-            blocks.push(json!({"type":"actions","elements":self.buttons.iter().take(MAX_BUTTONS).enumerate().map(|(index, (label, url))| json!({"type":"button","action_id":format!("open_{index}"),"text":{"type":"plain_text","text":label,"emoji":true},"url":url})).collect::<Vec<_>>()}));
-        }
-        let mut context = format!("{} · {} · {}", escape(node), escape(key), slack_date(at));
-        if let Some(suffix) = suffix {
-            context.push_str(&format!(" · {}", escape(suffix)));
-        }
-        blocks.push(
-            json!({"type":"context","elements":[{"type":"mrkdwn","verbatim":true,"text":context}]}),
-        );
-        json!({
-            "channel": channel,
-            "text": text,
-            "unfurl_links": false,
-            "unfurl_media": false,
-            "attachments": [{"color": style.color(), "blocks": blocks}],
-        })
+        "ci:fallback_check" => "The CI fallback check is passing again.",
+        "deploy:failed" => "A newer build deployed and passed its health checks.",
+        "deploy:main_red" => "main is passing CI again, so auto-deploy can continue.",
+        "deploy:stale" => "Auto-deploy is checking main again.",
+        "meter:sync" => "LLM usage is syncing again.",
+        "backup:status" => "Backups are healthy again.",
+        "clock:ntp" => "The GPU server clock is synced again.",
+        "kernel:oom" | "kernel:hardware" => "No new kernel errors for 30 min.",
+        _ if key.starts_with("pricing:") => "The new reference model is confirmed.",
+        _ if key.starts_with("retention:") => "Old request data is being pruned again.",
+        _ if key.starts_with("systemd:") => "The unit is running normally again.",
+        _ if key.starts_with("devices:") => "Readings are back within normal limits.",
+        _ => "The check is passing again.",
     }
 }
 
@@ -322,7 +605,7 @@ fn labelled<'a>(text: &'a str, labels: &[&'a str]) -> Vec<(&'a str, &'a str)> {
 pub fn describe(key: &str, summary: &str) -> Message {
     let mut m = describe_text(key, summary);
     if m.buttons.is_empty() {
-        m.page("Open dashboard", "/");
+        m.page("/");
     }
     m
 }
@@ -401,12 +684,12 @@ fn node_offline(node: &str, summary: &str) -> Message {
             .split_once(" offline for ")
             .map_or("more than 5 min", |(_, d)| d),
     );
-    m.page(&format!("Open {name}"), &format!("/devices/{node}"));
     if node == "factory-gpu" {
+        // The dashboard runs on factory-gpu, so it is down too.
         m.button("Open PiKVM", PIKVM_URL);
-        m.button("CI fallback status", FALLBACK_STATUS_URL);
-    } else if node == FACTORY_MAC {
-        m.page("Open CI page", "/ci");
+        m.button("Fallback status", FALLBACK_STATUS_URL);
+    } else {
+        m.page(&format!("/devices/{node}"));
     }
     m.button(
         "Tailscale machines",
@@ -479,10 +762,10 @@ fn service(rest: &str, summary: &str) -> Message {
         m.field("Details", summary);
     }
     match name {
-        "meter-http" | "ollama-http" => m.page("Open LLM page", "/llm"),
+        "meter-http" | "ollama-http" => m.page("/llm"),
         _ => {}
     }
-    m.page(&format!("Open {on}"), &format!("/devices/{node}"));
+    m.page(&format!("/devices/{node}"));
     m
 }
 
@@ -583,7 +866,7 @@ fn gpu(key: &str, summary: &str) -> Message {
             m
         }
     };
-    m.page("Open GPU server", device);
+    m.page(device);
     if matches!(key, "gpu:unavailable" | "gpu:xid") {
         m.button("Open PiKVM", PIKVM_URL);
     }
@@ -666,7 +949,7 @@ fn host(key: &str, summary: &str) -> Message {
         m.field("Details", summary);
         m
     };
-    m.page("Open GPU server", "/devices/factory-gpu");
+    m.page("/devices/factory-gpu");
     m
 }
 
@@ -821,7 +1104,7 @@ fn devices(node: &str, rest: &str, summary: &str, label: &str) -> Message {
         m.field("Details", summary);
         m
     };
-    m.page(&format!("Open {on}"), &format!("/devices/{node}"));
+    m.page(&format!("/devices/{node}"));
     m
 }
 
@@ -857,7 +1140,7 @@ fn remote(device: &str, rest: &str, summary: &str) -> Message {
             m.field("Details", body);
         }
         m.button("Open PiKVM", PIKVM_URL);
-        m.page("Open PiKVM page", &format!("/devices/{FACTORY_KVM}"));
+        m.page(&format!("/devices/{FACTORY_KVM}"));
         return m;
     }
     if device == FACTORY_MAC && rest == "disk:low_free" {
@@ -877,8 +1160,8 @@ fn remote(device: &str, rest: &str, summary: &str) -> Message {
         } else {
             m.field("Details", body);
         }
-        m.page("Open Mac mini", &format!("/devices/{FACTORY_MAC}"));
-        m.page("Open CI page", "/ci");
+        m.page(&format!("/devices/{FACTORY_MAC}"));
+        m.page("/ci");
         return m;
     }
     if platform_alert(&format!("devices:{device}:{rest}")).is_some() {
@@ -920,7 +1203,7 @@ fn remote(device: &str, rest: &str, summary: &str) -> Message {
             }
         };
         m.field("Details", body);
-        m.page(&format!("Open {on}"), &format!("/devices/{device}"));
+        m.page(&format!("/devices/{device}"));
         return m;
     }
     devices(device, rest, summary, &label)
@@ -974,7 +1257,10 @@ fn ups(key: &str, summary: &str) -> Message {
         if key == "ups:comms_lost" && value == "unknown" {
             continue;
         }
-        m.field(&capitalized(label), value);
+        match value.strip_suffix(" s").and_then(|s| s.parse().ok()) {
+            Some(seconds) if label == "runtime" => m.field("Runtime", runtime(seconds)),
+            _ => m.field(&capitalized(label), value),
+        }
     }
     if let Some(thresholds) = rest.strip_prefix("shutdown thresholds: ") {
         let limits = labelled(thresholds, &["charge", "runtime"])
@@ -983,7 +1269,7 @@ fn ups(key: &str, summary: &str) -> Message {
             .collect::<Vec<_>>();
         m.field("Shuts down at", limits.join(" or "));
     }
-    m.page("Open UPS page", "/ups");
+    m.page("/ups");
     m
 }
 
@@ -1055,7 +1341,7 @@ fn network(key: &str, summary: &str) -> Message {
                 .map_or(summary, |(_, s)| s),
         );
     }
-    m.page("Open network page", "/network");
+    m.page("/network");
     m
 }
 
@@ -1157,20 +1443,20 @@ fn ci(key: &str, summary: &str) -> Message {
     match key {
         "ci:fallback_active" | "ci:fallback_check" => {
             m.button("Fallback status", FALLBACK_STATUS_URL);
-            m.page("Open CI page", "/ci");
+            m.page("/ci");
             m.button("GitHub runners", RUNNERS_URL);
         }
         "ci:stuck_queue" => {
-            m.page("Open CI page", "/ci");
+            m.page("/ci");
             m.button("GitHub runners", RUNNERS_URL);
         }
         "ci:mac_offline" => {
-            m.page("Open CI page", "/ci");
-            m.page("Open Mac mini", &format!("/devices/{FACTORY_MAC}"));
+            m.page("/ci");
+            m.page(&format!("/devices/{FACTORY_MAC}"));
             m.button("GitHub runners", RUNNERS_URL);
         }
         _ => {
-            m.page("Open CI page", "/ci");
+            m.page("/ci");
             m.button("GitHub runners", RUNNERS_URL);
             m.button("Fallback status", FALLBACK_STATUS_URL);
         }
@@ -1236,7 +1522,7 @@ fn deploy(key: &str, summary: &str) -> Message {
         "GitHub Actions",
         format!("{REPO_URL}/actions?query=branch%3Amain"),
     );
-    m.page("Open GPU server", "/devices/factory-gpu");
+    m.page("/devices/factory-gpu");
     m
 }
 
@@ -1255,7 +1541,7 @@ fn other(key: &str, summary: &str) -> Message {
         .next("Confirm it on the LLM page.");
         m.field("Family", family);
         m.field("Pending model", model);
-        m.page("Open LLM page", "/llm");
+        m.page("/llm");
         return m;
     }
     let mut m = match key {
@@ -1271,7 +1557,7 @@ fn other(key: &str, summary: &str) -> Message {
                     .strip_prefix("meter sync gap: no successful sync for ")
                     .unwrap_or(summary),
             );
-            m.page("Open LLM page", "/llm");
+            m.page("/llm");
             m
         }
         "backup:status" => {
@@ -1286,7 +1572,7 @@ fn other(key: &str, summary: &str) -> Message {
             for (index, problem) in problems.split("; ").enumerate() {
                 m.field(if index == 0 { "Problem" } else { "Also" }, problem);
             }
-            m.page("Open GPU server", "/devices/factory-gpu");
+            m.page("/devices/factory-gpu");
             m
         }
         "clock:ntp" => {
@@ -1295,7 +1581,7 @@ fn other(key: &str, summary: &str) -> Message {
                 "Pricing refreshes and data writes are paused until the time is right.",
             )
             .next("Usually NTP can't reach its servers. Check `timedatectl` on factory-gpu.");
-            m.page("Open GPU server", "/devices/factory-gpu");
+            m.page("/devices/factory-gpu");
             m
         }
         _ if key.starts_with("retention:") => {
@@ -1321,7 +1607,7 @@ fn other(key: &str, summary: &str) -> Message {
             } else {
                 m.field("Details", summary);
             }
-            m.page("Open LLM page", "/llm");
+            m.page("/llm");
             m
         }
         _ if key.starts_with("devices:unsafe_shutdowns:") => {
@@ -1341,8 +1627,8 @@ fn other(key: &str, summary: &str) -> Message {
             } else {
                 m.field("Details", summary);
             }
-            m.page("Open GPU server", "/devices/factory-gpu");
-            m.page("Open UPS page", "/ups");
+            // The next step is to look for a power event, which the UPS page shows.
+            m.page("/ups");
             m
         }
         _ => {
@@ -1352,7 +1638,7 @@ fn other(key: &str, summary: &str) -> Message {
         }
     };
     if m.buttons.is_empty() {
-        m.page("Open dashboard", "/");
+        m.page("/");
     }
     m
 }
