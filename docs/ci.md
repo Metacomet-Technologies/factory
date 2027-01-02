@@ -1,12 +1,48 @@
 # CI
 
 The kiosk's `/ci` page puts GitHub Actions state for the
-`Metacomet-Technologies` org in one place: runners and runner groups, the job
-queue, recent runs, routing, usage and runner-host load during jobs. The
-overview has a CI card that links to it. Everything is display only except one
-Slack alert, `ci:stuck_queue` ([alerts](alerts.md#alerts)). When factory-linux
-is offline, the [CI fallback](ci-fallback.md) Worker moves the managed
-repositories' Linux jobs to GitHub-hosted runners.
+`Metacomet-Technologies` org in one place. It leads with where CI runs: a
+sentence ("CI runs on your machines: 4 of 4 Linux slots ready, 2 of 2 Mac minis
+ready, black Mac on standby."), the fallback's state, one tile per machine with
+each slot idle, busy or offline, where each repository's jobs run, and history
+(busy slots, queue wait, jobs on our machines against GitHub-hosted). Runners
+and groups, the queue, routing, usage and runner-host load wait in drill-downs.
+The overview has a CI card with the same slot dots that links to it. The Slack
+alerts are `ci:stuck_queue`, `ci:linux_slots`, `ci:mac_offline`,
+`ci:fallback_active` and `ci:fallback_check` ([alerts](alerts.md#alerts));
+everything else is display only. When factory-linux is offline, the
+[CI fallback](ci-fallback.md) Worker moves the managed repositories' Linux jobs
+to GitHub-hosted runners.
+
+## Machines and slots
+
+- **factory-gpu**: one slot per `factory-linux-runner@N` unit (the collector
+  lists them with `systemctl list-units`, and reads each one's `RUNNER_CPUS` and
+  `RUNNER_MEMORY`). Each job registers a new runner named
+  `factory-linux-s<N>-<timestamp>-<hex>`; factory-api folds GitHub's list by
+  slot number, so a slot is busy or idle through its online registration and
+  offline without one. Offline registrations of old ephemeral names stay in
+  GitHub's list until GitHub prunes them: they are counted once ("not counted")
+  and never as offline runners, on the page, the overview card and the alerts.
+- **Mac mini**: `mac-mini` and `mac-mini-2`, one row each.
+- **black Mac**: `black-mac`, Devon's laptop, registers only while every Mac
+  mini is busy or offline and the laptop is awake. Not registered is its normal
+  state, shown as "Standby (overflow)", never an alert.
+
+Fewer Linux slots online than units, or no Mac mini online, starts a timer in
+factory-api (memory only, so a restart restarts it); after 15 min the alert
+opens and `/ci` turns Degraded.
+
+## Where each repository runs
+
+For each repository, the targets of the jobs in the latest run of each of its
+workflows (skipped jobs left out): Our Linux (factory-gpu), Our Mac, GitHub, or
+Mixed with which jobs go where (neon's `ci` on our Linux, its `deploy` on
+GitHub; ranger-stations' iPhone job on a Mac mini, the rest on GitHub). Older
+runs from before a repository moved do not count. While the fallback is active,
+a repository whose `LINUX_RUNNER` is `ubuntu-latest` shows "moved by the
+fallback". `LINUX_RUNNER` is read with the other repository variables every
+10 min.
 
 ## Data flow
 
@@ -31,6 +67,20 @@ repositories' Linux jobs to GitHub-hosted runners.
    the day it started, and its result is the latest attempt of each job, so a
    re-run that passed replaces the failed attempt. Days before the oldest stored
    job (`history_since_ms`) are absent.
+
+The collector also reads the fallback Worker's public `/status`
+(`https://factory-ci-fallback.metacomet.workers.dev/status`, no credentials,
+5 s timeout) every poll, including during a GitHub backoff; it costs no GitHub
+requests. factory-api judges it: standing by, active (with since when), or
+failing when the Worker's last check errored or is over 15 min old.
+
+`GET /v1/ci/capacity?range=24h|7d|30d&utc_offset_minutes=N` computes, from
+`ci.db`'s jobs: average busy Linux slots, Mac minis and black-mac per bucket (at
+most 360), and per hour (24h) or local day (7d, 30d) the jobs on self-hosted
+and GitHub-hosted runners and the wait from job created to started (self-hosted
+median and p95, GitHub-hosted median). Jobs are kept 400 days, so the history
+survives restarts without a new table. Deploys and the CI alerts (fallback flips
+among them) mark the charts.
 
 factory-api never reads the GitHub App key.
 

@@ -963,6 +963,11 @@ a.insight-row:hover {
   gap: 6px;
   height: 96px;
 }
+/* The overview card gave one line to the runner dots: its bars are that much shorter, so the
+   kiosk grid row keeps its height. */
+.ci-card .ci-bars-plot {
+  height: 76px;
+}
 /* On /ci the runs chart is a trend card: as tall as the other charts, thinner bars at 30 d. */
 .ci-page .ci-bars-plot {
   height: 180px;
@@ -1855,6 +1860,180 @@ a.insight-row:hover {
   white-space: nowrap;
   max-width: 12rem;
 }
+/* Status strip under the /ci header: the fallback chip, then the runs sentence. It sits
+   straight on the scene, so it gets the same glass as the header's aside: muted text over
+   the aurora still reads at 4.5:1. */
+.ci-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  background: color-mix(in srgb, var(--card) var(--glass-alpha), transparent);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+}
+.ci-strip-item {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+/* Machines: one tile per machine, each slot a row with its indicator. */
+.ci-machines {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+}
+.ci-machine {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+}
+.ci-machine > .row {
+  justify-content: space-between;
+  gap: 8px;
+}
+.ci-machine-name {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+.ci-machine-name a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: inherit;
+}
+.ci-machine-note {
+  margin: 0;
+  font-size: 12px;
+}
+.ci-slots {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ci-slot {
+  display: grid;
+  grid-template-columns: 12px 6.5rem minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+  min-height: 28px;
+  padding: 4px 0;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.ci-slot:first-child {
+  border-top: 0;
+}
+.ci-slot-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ci-slot-state {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* Busy: a filled dot; idle: a ring in the same green; offline: a filled warn dot; standby:
+   a muted ring. The word beside it always says which. */
+.ci-slot-dot {
+  align-self: center;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid var(--muted-foreground);
+}
+.ci-slot-dot[data-state="busy"] {
+  border-color: var(--ok);
+  background: var(--ok);
+}
+.ci-slot-dot[data-state="idle"] {
+  border-color: var(--ok);
+}
+.ci-slot-dot[data-state="offline"] {
+  border-color: var(--warn);
+  background: var(--warn);
+}
+.ci-slot[data-state="busy"] .ci-slot-word,
+.ci-slot[data-state="idle"] .ci-slot-word {
+  color: var(--ok);
+}
+.ci-slot[data-state="offline"] .ci-slot-word {
+  color: var(--warn);
+}
+.ci-slot[data-state="standby"] .ci-slot-word {
+  color: var(--muted-foreground);
+}
+/* Where each repo runs: name, where, last run, one line from 640 px, stacked on phones. */
+.ci-where {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ci-where-row {
+  display: grid;
+  grid-template-columns: minmax(8rem, 1fr) minmax(8rem, 1.2fr) minmax(0, 2fr);
+  align-items: center;
+  gap: 4px 12px;
+  min-height: 44px;
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.ci-where-row:first-child {
+  border-top: 0;
+}
+.ci-where-name,
+.ci-where-on {
+  display: grid;
+  min-width: 0;
+}
+.ci-where-name .muted,
+.ci-where-on .muted {
+  font-size: 12px;
+}
+.ci-where-run {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ci-where-last {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* Overview CI card: one line of slot dots and the fallback word. */
+.ci-card-fleet {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  margin: 0;
+  font-size: 12px;
+}
+.ci-card-fleet > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.ci-card-fleet .ci-slot-dot {
+  width: 9px;
+  height: 9px;
+}
+.ci-bars i[data-tone="accent"] {
+  background: var(--primary);
+}
+.ci-bars i[data-tone="muted"] {
+  background: var(--muted-foreground);
+}
 .ci-chart-grid {
   display: grid;
   gap: 16px;
@@ -2671,6 +2850,16 @@ a.insight-row:hover {
   .ci-run-meta > span + span::before {
     content: "· ";
   }
+  .ci-where-row {
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+    padding: 10px 0;
+  }
+  .ci-where-run {
+    grid-column: 1 / -1;
+  }
+  .ci-slot {
+    grid-template-columns: 12px 5.5rem minmax(0, 1fr);
+  }
   /* Phones: the run filters take their own row under the subtitle, so "Recent runs" keeps
      its line. */
   .ci-runs .panel-action {
@@ -2897,6 +3086,16 @@ a.insight-row:hover {
     align-items: center;
     min-height: 44px;
     margin-block: -12px;
+  }
+  /* So do the machine names, a busy slot's job and a repo's last-run runners. */
+  .ci-machine-name a,
+  .ci-slot-state a,
+  .ci-where-last > a {
+    display: inline-flex;
+    align-items: center;
+    min-width: 44px;
+    min-height: 44px;
+    margin-block: -13px;
   }
   [data-slot="button"],
   [data-slot="tooltip-trigger"],

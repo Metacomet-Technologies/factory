@@ -1,59 +1,160 @@
 import { ArrowUpRight, Workflow } from "lucide-react";
 import type { Resource } from "../api/client";
 import type { CiDaily, CiView } from "../api/types";
-import { passRate, runsPerDay, waitingJobs } from "../lib/ci";
+import type { CiSlot } from "../api/types";
+import {
+  fallbackChips,
+  fleetSentence,
+  NO_FLEET,
+  passRate,
+  runsPerDay,
+  waitingJobs,
+} from "../lib/ci";
 import { ms } from "../lib/format";
 import type { Assessment } from "../lib/status";
 import { ResourceState } from "./sections";
 import { Panel } from "./ui/panel";
 import { Stat, StatGrid } from "./ui/stat";
-import { StatusBadge } from "./ui/status-chip";
+import { StatusBadge, StatusText } from "./ui/status-chip";
 
-/** Passed and failed runs per day as stacked bars, with the counts in words for screen readers.
- * A week labels each day by its weekday; longer windows label every fifth day by its date. */
-export function RunsPerDay({ days }: { days: ReturnType<typeof runsPerDay> }) {
-  const top = Math.max(1, ...days.map((day) => day.passed + day.failed));
-  const week = days.length <= 7;
+type Segment = { key: string; label: string; tone: "ok" | "fail" | "accent" | "muted" };
+
+/**
+ * Stacked bars, one per hour or day, with the totals in words for screen readers. A week
+ * labels each day by its weekday, 24 hours every sixth hour, longer windows every fifth day.
+ */
+export function StackedBars({
+  bars,
+  segments,
+  hourly = false,
+  summary,
+}: {
+  bars: ({ at: number } & Record<string, number>)[];
+  segments: Segment[];
+  hourly?: boolean | undefined;
+  summary: string;
+}) {
+  const top = Math.max(
+    1,
+    ...bars.map((bar) => segments.reduce((sum, s) => sum + (bar[s.key] ?? 0), 0)),
+  );
+  const week = !hourly && bars.length <= 7;
   const label = (ms: number, i: number) =>
-    week
-      ? new Date(ms).toLocaleDateString("en-US", { weekday: "narrow" })
-      : (days.length - 1 - i) % 5 === 0
-        ? String(new Date(ms).getDate())
-        : "";
-  const passed = days.reduce((sum, day) => sum + day.passed, 0);
-  const failed = days.reduce((sum, day) => sum + day.failed, 0);
+    hourly
+      ? (bars.length - 1 - i) % 6 === 0
+        ? new Date(ms).toLocaleTimeString("en-US", { hour: "numeric" })
+        : ""
+      : week
+        ? new Date(ms).toLocaleDateString("en-US", { weekday: "narrow" })
+        : (bars.length - 1 - i) % 5 === 0
+          ? String(new Date(ms).getDate())
+          : "";
+  const totals = segments.map(
+    (s) => `${bars.reduce((sum, bar) => sum + (bar[s.key] ?? 0), 0)} ${s.label.toLowerCase()}`,
+  );
   return (
     <figure className="ci-bars">
-      <div
-        className="ci-bars-plot"
-        role="img"
-        aria-label={`CI runs per day over ${days.length} days: ${passed} passed, ${failed} failed`}
-      >
-        {days.map((day, i) => (
+      <div className="ci-bars-plot" role="img" aria-label={`${summary}: ${totals.join(", ")}`}>
+        {bars.map((bar, i) => (
           <div
-            key={day.day}
+            key={bar.at}
             className="ci-bar"
-            title={`${new Date(day.day).toLocaleDateString()}: ${day.passed} passed · ${day.failed} failed`}
+            title={`${hourly ? new Date(bar.at).toLocaleString() : new Date(bar.at).toLocaleDateString()}: ${segments
+              .map((s) => `${bar[s.key] ?? 0} ${s.label.toLowerCase()}`)
+              .join(" · ")}`}
           >
             <span className="ci-bar-stack">
-              <i data-tone="fail" style={{ height: `${(100 * day.failed) / top}%` }} />
-              <i data-tone="ok" style={{ height: `${(100 * day.passed) / top}%` }} />
+              {[...segments].reverse().map((s) => (
+                <i
+                  key={s.key}
+                  data-tone={s.tone}
+                  style={{ height: `${(100 * (bar[s.key] ?? 0)) / top}%` }}
+                />
+              ))}
             </span>
             <span className="ci-bar-day" aria-hidden="true">
-              {label(day.day, i)}
+              {label(bar.at, i)}
             </span>
           </div>
         ))}
       </div>
       <figcaption className="chart-caption">
-        <span>
-          <i data-tone="ok" /> Passed
-        </span>
-        <span>
-          <i data-tone="fail" /> Failed
-        </span>
+        {segments.map((s) => (
+          <span key={s.key}>
+            <i data-tone={s.tone} /> {s.label}
+          </span>
+        ))}
       </figcaption>
     </figure>
+  );
+}
+
+const RUN_SEGMENTS: Segment[] = [
+  { key: "passed", label: "Passed", tone: "ok" },
+  { key: "failed", label: "Failed", tone: "fail" },
+];
+
+/** Passed and failed runs per day as stacked bars. */
+export function RunsPerDay({ days }: { days: ReturnType<typeof runsPerDay> }) {
+  return (
+    <StackedBars
+      bars={days.map((day) => ({ at: day.day, passed: day.passed, failed: day.failed }))}
+      segments={RUN_SEGMENTS}
+      summary={`CI runs per day over ${days.length} days`}
+    />
+  );
+}
+
+function Dots({ slots }: { slots: CiSlot[] }) {
+  return (
+    <>
+      {slots.map((slot) => (
+        <span key={slot.slot} className="ci-slot-dot" data-state={slot.state} aria-hidden="true" />
+      ))}
+    </>
+  );
+}
+
+/** The card's runner line: Linux and Mac slot dots with their counts, and the fallback. */
+function FleetLine({ view, now }: { view: CiView; now: number }) {
+  const fleet = view.fleet ?? NO_FLEET;
+  const up = (slots: CiSlot[]) => slots.filter((slot) => slot.state !== "offline").length;
+  // The card's short words for the /ci strip's chip: the worst one shows.
+  const chip = fallbackChips(view.fallback, now)
+    .map((c) => ({
+      tone: c.tone,
+      word:
+        c.tone === "fail"
+          ? "Fallback failing"
+          : c.tone === "warn"
+            ? "Fallback ACTIVE"
+            : c.tone === "ok"
+              ? "Fallback OK"
+              : c.label.replace("status ", ""),
+    }))
+    .sort((a, b) => (b.tone === "fail" ? 1 : 0) - (a.tone === "fail" ? 1 : 0))[0]!;
+  return (
+    <p className="ci-card-fleet" aria-label={fleetSentence(view)}>
+      {fleet.known ? (
+        <>
+          <span>
+            Linux <Dots slots={fleet.linux} /> {up(fleet.linux)}/{fleet.linux.length}
+          </span>
+          <span>
+            Mac <Dots slots={fleet.mac} /> {up(fleet.mac)}/{fleet.mac.length}
+          </span>
+        </>
+      ) : (
+        <span className="muted">Runners unknown</span>
+      )}
+      <span>
+        {chip.tone === "neutral" ? (
+          <span className="muted">{chip.word}</span>
+        ) : (
+          <StatusText tone={chip.tone}>{chip.word}</StatusText>
+        )}
+      </span>
+    </p>
   );
 }
 
@@ -111,6 +212,7 @@ export function CiSection({
                 note={waiting.length ? `oldest waiting ${ms(oldest)}` : "nothing waiting"}
               />
             </StatGrid>
+            <FleetLine view={view} now={now} />
             <RunsPerDay days={days} />
           </>
         )}

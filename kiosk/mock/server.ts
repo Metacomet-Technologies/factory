@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { ciDailyFixture, ciFixtures } from "./ci-fixtures.ts";
+import { ciCapacityFixture, ciDailyFixture, ciFixtures, type CiMode } from "./ci-fixtures.ts";
 import { deploysFixture, fixtures } from "./fixtures.ts";
 import { networkFixtures, siteFixtures, type NetworkMode } from "./site-fixtures.ts";
 import type {
@@ -26,6 +26,8 @@ function pricingView(pricing: ReturnType<typeof fixtures>["pricing"]) {
   return pricing;
 }
 const networkMode = (process.env.MOCK_NETWORK ?? "healthy") as NetworkMode;
+const ciMode = (process.env.MOCK_CI ?? "steady") as CiMode;
+if (!["steady", "fallback", "short"].includes(ciMode)) throw new Error("Invalid MOCK_CI");
 if (!["healthy", "degraded", "down"].includes(networkMode)) throw new Error("Invalid MOCK_NETWORK");
 createServer((request, response) => {
   const url = new URL(request.url ?? "/", "http://localhost");
@@ -126,7 +128,9 @@ createServer((request, response) => {
     (url.pathname === "/v1/ci/history" &&
       range !== null &&
       !["1h", "24h", "7d", "30d"].includes(range)) ||
-    (url.pathname === "/v1/ci/daily" && range !== null && !["24h", "7d", "30d"].includes(range)) ||
+    (["/v1/ci/daily", "/v1/ci/capacity"].includes(url.pathname) &&
+      range !== null &&
+      !["24h", "7d", "30d"].includes(range)) ||
     (url.pathname === "/v1/network/speed-tests" &&
       range !== null &&
       !["24h", "7d", "30d"].includes(range))
@@ -142,7 +146,7 @@ createServer((request, response) => {
     (range ?? "24h") as NetworkRange,
     (range ?? "7d") as Exclude<NetworkRange, "1h">,
   );
-  const ci = ciFixtures(outage, (range ?? "24h") as CiRange);
+  const ci = ciFixtures(outage, (range ?? "24h") as CiRange, ciMode);
   const before = Number(url.searchParams.get("before") ?? Infinity);
   const limit = Number(url.searchParams.get("limit") ?? 50);
   const events = network.events.filter((event) => event.id < before);
@@ -178,6 +182,7 @@ createServer((request, response) => {
     "/v1/ci/history": ci.history,
     "/v1/deploys": deploysFixture(),
     "/v1/ci/daily": ciDailyFixture((range ?? "7d") as "24h" | "7d" | "30d"),
+    "/v1/ci/capacity": ciCapacityFixture((range ?? "7d") as "24h" | "7d" | "30d"),
     "/control/v1/state": site.control,
     "/control/v1/audit": { rows: site.control.audit },
   };

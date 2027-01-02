@@ -22,12 +22,13 @@ import type {
 import {
   abandonedJobs,
   availabilityChip,
-  ciInsight,
   dailyQuery,
+  fleetSentence,
   ciStatus,
   kindLabel,
   medianDuration,
   missingPermissions,
+  NO_FLEET,
   passRate,
   runResult,
   runState,
@@ -37,7 +38,8 @@ import {
 } from "../lib/ci";
 import { usePages } from "../lib/pages";
 import { band, LIMITS, passBand } from "../lib/status";
-import { RunsPerDay } from "./ci";
+import { RunsPerDay, StackedBars } from "./ci";
+import { FleetStrip, Machines, WhereReposRun } from "./ci-machines";
 import { TrendCard } from "./trend-card";
 import { useMarkers } from "../lib/markers";
 import { Drilldown } from "./ui/drilldown";
@@ -795,6 +797,165 @@ function Resources({ view, revision }: { view: CiView; revision: number }) {
   );
 }
 
+type CapacityRange = "24h" | "7d" | "30d";
+const CAPACITY_RANGES: readonly CapacityRange[] = ["24h", "7d", "30d"];
+const JOB_SEGMENTS = [
+  { key: "ours", label: "Our machines", tone: "accent" },
+  { key: "github", label: "GitHub-hosted", tone: "muted" },
+] as const;
+const minutesOf = (value: number | null | undefined) =>
+  value == null ? null : Math.round((value / 60_000) * 10) / 10;
+
+/**
+ * The history: busy slots out of factory-gpu's Linux slots and the Mac minis, the wait from
+ * job created to started (our runners' median and p95, GitHub's median) and jobs on our
+ * machines against GitHub-hosted, per hour over 24 h and per day over 7 or 30 days. One
+ * range for all three, from /v1/ci/capacity (ci.db's jobs), with deploys and CI alerts
+ * (fallback flips among them) marked.
+ */
+function Capacity({
+  view,
+  revision,
+  now,
+  beside,
+}: {
+  view: CiView;
+  revision: number;
+  now: number;
+  /** The card beside "Where jobs ran" (runs per day). */
+  beside: ReactNode;
+}) {
+  const [range, setRange] = useState<CapacityRange>("24h");
+  const capacity = useApi("/v1/ci/capacity", dailyQuery(range), revision);
+  const markers = useMarkers("factory-gpu", "ci");
+  const linuxSlots = (view.fleet ?? NO_FLEET).linux.length;
+  const macSlots = (view.fleet ?? NO_FLEET).mac.length;
+  const data = capacity.data;
+  const utilization = useMemo(
+    () =>
+      data?.utilization.map((point) => ({
+        ts_ms: point.ts_ms,
+        linux: linuxSlots ? Math.min(100, (100 * point.linux_busy) / linuxSlots) : null,
+        mac: macSlots ? Math.min(100, (100 * point.mac_busy) / macSlots) : null,
+      })) ?? null,
+    [data, linuxSlots, macSlots],
+  );
+  const waits = useMemo(
+    () =>
+      data?.periods.map((period) => ({
+        ts_ms: period.start_ms,
+        median: minutesOf(period.wait_median_ms),
+        p95: minutesOf(period.wait_p95_ms),
+        hosted: minutesOf(period.hosted_wait_median_ms),
+      })) ?? null,
+    [data],
+  );
+  const bars = useMemo(
+    () =>
+      (data?.periods ?? []).map((period) => ({
+        at: period.start_ms,
+        ours: period.jobs_self_hosted,
+        github: period.jobs_github_hosted,
+      })),
+    [data],
+  );
+  const hourly = range === "24h";
+  const per = hourly ? "hour" : "day";
+  const since =
+    data?.history_since_ms != null && data.history_since_ms > data.since_ms
+      ? ` · history since ${new Date(data.history_since_ms).toLocaleDateString()}`
+      : "";
+  const totals = data?.totals;
+  const share =
+    totals && totals.jobs_self_hosted + totals.jobs_github_hosted
+      ? Math.round(
+          (100 * totals.jobs_self_hosted) / (totals.jobs_self_hosted + totals.jobs_github_hosted),
+        )
+      : null;
+  return (
+    <>
+      <div className="trend-pair">
+        <TrendCard
+          title="Runner slots in use"
+          subtitle={`Average busy slots out of ${linuxSlots} Linux and ${macSlots} Mac · ${rangeWindow(range)}${since}`}
+          range={range}
+          ranges={CAPACITY_RANGES}
+          setRange={setRange}
+          rangeLabel="CI history range"
+          loading={capacity.loading}
+          error={capacity.error}
+          data={utilization}
+          chart={{
+            series: [
+              { key: "linux", label: "Linux slots busy", look: "accent", area: true },
+              { key: "mac", label: "Mac minis busy", look: "muted" },
+            ],
+            summary: `Linux slots busy ${range}`,
+            markers,
+            now,
+          }}
+        />
+        <TrendCard
+          title="Queue wait"
+          subtitle={`Job created to started, per ${per} · ${rangeWindow(range)}${
+            totals?.wait_median_ms != null
+              ? ` · our runners: median ${ms(totals.wait_median_ms)}, p95 ${ms(totals.wait_p95_ms)}`
+              : ""
+          }`}
+          range={range}
+          ranges={CAPACITY_RANGES}
+          setRange={setRange}
+          rangeLabel="Queue wait range"
+          loading={capacity.loading}
+          error={capacity.error}
+          data={waits}
+          chart={{
+            series: [
+              { key: "median", label: "Our runners, median", look: "accent" },
+              { key: "p95", label: "Our runners, p95", look: "dashed" },
+              { key: "hosted", label: "GitHub-hosted, median", look: "muted" },
+            ],
+            domain: [0, "auto"],
+            unit: " min",
+            summary: `Queue wait on our runners ${range}`,
+            markers,
+            now,
+          }}
+        />
+      </div>
+      <div className="trend-pair">
+        <Panel
+          title="Where jobs ran"
+          subtitle={`Jobs per ${per} · our machines against GitHub-hosted · ${rangeWindow(range)}${
+            share != null ? ` · ${share}% on our machines` : ""
+          }`}
+          icon={<Activity />}
+          action={
+            <RangeToggle
+              value={range}
+              options={CAPACITY_RANGES}
+              onChange={setRange}
+              label="Jobs per period range"
+            />
+          }
+        >
+          {capacity.loading || capacity.error ? (
+            <ResourceState resource={capacity} />
+          ) : (
+            <StackedBars
+              bars={bars}
+              segments={[...JOB_SEGMENTS]}
+              hourly={hourly}
+              summary={`CI jobs per ${per}, ${rangeWindow(range)}`}
+            />
+          )}
+        </Panel>
+        {beside}
+      </div>
+    </>
+  );
+}
+
 type RunFilter = "All" | "Failed";
 const RUN_FILTERS: readonly RunFilter[] = ["All", "Failed"];
 const ALL_REPOS = "All repositories";
@@ -914,9 +1075,10 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
   const waiting = view ? waitingJobs(view) : [];
   const stuck = view ? (view.queue.items ?? []).filter((job) => job.stuck).length : 0;
   const oldest = Math.max(0, ...waiting.map((job) => job.wait_ms));
-  const runners = view?.runners.items ?? [];
-  const online = runners.filter((runner) => runner.status === "online").length;
-  const busy = runners.filter((runner) => runner.busy).length;
+  const fleet = view?.fleet ?? NO_FLEET;
+  const slots = fleet.linux.length + fleet.mac.length;
+  const ready = fleet.linux_online + fleet.mac_online;
+  const busy = fleet.linux_busy + fleet.mac_busy;
   const median = view ? medianDuration(view.runs, now) : null;
   const left = view ? abandonedJobs(view) : [];
   const days = useMemo(() => runsPerDay(shown.data), [shown.data]);
@@ -942,7 +1104,7 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
             <StatusBadge assessment={assessment} now={now} subject="CI" brief />
           ) : undefined
         }
-        insight={view ? ciInsight(view, week.data) : undefined}
+        insight={view ? fleetSentence(view) : undefined}
         aside={
           <span>
             Collected every 60 s on factory-gpu
@@ -950,6 +1112,7 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
           </span>
         }
       />
+      {view ? <FleetStrip view={view} daily={week.data} now={now} /> : null}
       <ResourceState resource={ci} title="CI unavailable" />
       {view && view.availability !== "available" ? (
         <p className={view.availability === "not_published" ? "muted" : "status-warn"}>
@@ -958,6 +1121,7 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
       ) : null}
       {view ? (
         <>
+          <Machines view={view} now={now} />
           <MetricGrid columns={5}>
             <MetricTile
               label="Pass rate 7 d"
@@ -1018,9 +1182,13 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
               now={now}
             />
             <MetricTile
-              label="Runners"
-              value={runners.length ? `${online} of ${runners.length}` : "—"}
-              note={runners.length ? `online · ${busy} busy` : "none listed"}
+              label="Slots ready"
+              value={fleet.known ? `${ready} of ${slots}` : "—"}
+              note={
+                fleet.known
+                  ? `Linux ${fleet.linux_online}/${fleet.linux.length} · Mac ${fleet.mac_online}/${fleet.mac.length} · ${busy} busy`
+                  : "runner list unreadable"
+              }
               now={now}
             />
             <MetricTile
@@ -1030,31 +1198,46 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
               now={now}
             />
           </MetricGrid>
-          <div className="trend-pair">
-            <Panel
-              title="Runs per day"
-              subtitle={`Passed and failed · last ${dayRange === "7d" ? "7" : "30"} days${
-                shown.data?.history_since_ms != null &&
-                shown.data.history_since_ms > shown.data.since_ms
-                  ? ` · history since ${new Date(shown.data.history_since_ms).toLocaleDateString()}`
-                  : ""
-              }`}
-              icon={<Activity />}
-              action={
-                <RangeToggle
-                  value={dayRange}
-                  options={DAY_RANGES}
-                  onChange={setDayRange}
-                  label="Runs per day range"
-                />
-              }
-            >
-              {shown.loading || shown.error ? (
-                <ResourceState resource={shown} />
-              ) : (
-                <RunsPerDay days={days} />
-              )}
-            </Panel>
+          <WhereReposRun view={view} now={now} />
+          <Capacity
+            view={view}
+            revision={revision}
+            now={now}
+            beside={
+              <Panel
+                title="Runs per day"
+                subtitle={`Passed and failed · last ${dayRange === "7d" ? "7" : "30"} days${
+                  shown.data?.history_since_ms != null &&
+                  shown.data.history_since_ms > shown.data.since_ms
+                    ? ` · history since ${new Date(shown.data.history_since_ms).toLocaleDateString()}`
+                    : ""
+                }`}
+                icon={<Activity />}
+                action={
+                  <RangeToggle
+                    value={dayRange}
+                    options={DAY_RANGES}
+                    onChange={setDayRange}
+                    label="Runs per day range"
+                  />
+                }
+              >
+                {shown.loading || shown.error ? (
+                  <ResourceState resource={shown} />
+                ) : (
+                  <RunsPerDay days={days} />
+                )}
+              </Panel>
+            }
+          />
+          <RecentRuns runs={view.runs} now={now} />
+          <Drilldown
+            id="runners"
+            title="runners and queue"
+            description="Runner table, groups, queued jobs, candidates and queue depth"
+          >
+            <Runners view={view} now={now} />
+            <Queue view={view} now={now} />
             <TrendCard
               title="Queue depth"
               subtitle={`Jobs waiting, as collected · ${rangeWindow(range)}${
@@ -1081,15 +1264,6 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
                 now,
               }}
             />
-          </div>
-          <RecentRuns runs={view.runs} now={now} />
-          <Drilldown
-            id="runners"
-            title="runners and queue"
-            description="Runner table, groups, queued jobs and candidates"
-          >
-            <Runners view={view} now={now} />
-            <Queue view={view} now={now} />
           </Drilldown>
           <Drilldown
             id="routing"

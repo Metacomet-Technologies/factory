@@ -1,6 +1,18 @@
-import type { CiAvailability, CiDaily, CiQueuedJob, CiRun, CiSection, CiView } from "../api/types";
+import type {
+  CiAvailability,
+  CiDaily,
+  CiFallback,
+  CiFleet,
+  CiPlacement,
+  CiQueuedJob,
+  CiRun,
+  CiRunnerRef,
+  CiSection,
+  CiSlot,
+  CiView,
+} from "../api/types";
 import type { Tone } from "../components/ui/status-chip";
-import { ms } from "./format";
+import { ms, seen } from "./format";
 import { band, LIMITS, passBand, worst, type Assessment, type Status } from "./status";
 
 /** A section's chip: its availability in words and the tone it reads at. */
@@ -189,7 +201,7 @@ export function runResult(run: Pick<CiRun, "status" | "conclusion">): {
 }
 
 /**
- * The /ci insight sentence: "CI 82% pass over 7 days · 3 runners online · 1 job queued, oldest
+ * The /ci runs sentence under the status strip: "82% pass over 7 days · 1 job queued, oldest
  * 6 min · 1 GitHub-hosted job queued for 134 d, not counted". A part without data is left out.
  */
 export function ciInsight(view: CiView, daily: CiDaily | null | undefined): string {
@@ -198,13 +210,8 @@ export function ciInsight(view: CiView, daily: CiDaily | null | undefined): stri
   parts.push(
     rate.percent == null
       ? "Too few finished runs for a 7-day pass rate"
-      : `CI ${rate.percent}% pass over 7 days`,
+      : `${rate.percent}% pass over 7 days`,
   );
-  const runners = view.runners.items;
-  if (runners.length) {
-    const online = runners.filter((runner) => runner.status === "online").length;
-    parts.push(`${online} of ${runners.length} runners online`);
-  }
   const stuck = (view.queue.items ?? []).filter((job) => job.stuck).length;
   const waiting = waitingJobs(view);
   if (stuck) parts.push(`${stuck} job${stuck === 1 ? "" : "s"} stuck`);
@@ -243,10 +250,167 @@ export const runsPerDay = (daily: CiDaily | null | undefined) =>
     failed: day.failure,
   }));
 
+/** Linux slots short, or no Mac mini online, this long is Degraded (the Slack alerts' 15 min). */
+export const SHORT_MS = 15 * 60_000;
+
+/** Slots that can take a job now: idle or busy. */
+const up = (slots: CiSlot[]) => slots.filter((slot) => slot.state !== "offline").length;
+
+/** "4 of 4 Linux slots ready", "2 of 2 Mac minis ready", "black Mac on standby". */
+export function fleetParts(fleet: CiFleet): { linux: string; mac: string; overflow: string } {
+  const black = fleet.overflow[0]?.state ?? "standby";
+  return {
+    linux: `${up(fleet.linux)} of ${fleet.linux.length} Linux slot${fleet.linux.length === 1 ? "" : "s"} ready`,
+    mac: fleet.mac.length
+      ? `${up(fleet.mac)} of ${fleet.mac.length} Mac mini${fleet.mac.length === 1 ? "" : "s"} ready`
+      : "no Mac mini registered",
+    overflow:
+      black === "busy"
+        ? "black Mac helping out"
+        : black === "idle"
+          ? "black Mac ready to help"
+          : "black Mac on standby",
+  };
+}
+
+/**
+ * The status strip's sentence: "CI runs on your machines: 4 of 4 Linux slots ready, 2 of 2
+ * Mac minis ready, black Mac on standby." While the fallback is active the Linux jobs are on
+ * GitHub's runners, and it says so first.
+ */
+export function fleetSentence(view: CiView): string {
+  const fleet = view.fleet ?? NO_FLEET;
+  if (!fleet.known) return "CI runners unknown: the runner list could not be read.";
+  const parts = fleetParts(fleet);
+  const lead =
+    view.fallback?.state === "active"
+      ? "Linux CI is on GitHub's runners for now"
+      : "CI runs on your machines";
+  return `${lead}: ${parts.linux}, ${parts.mac}, ${parts.overflow}.`;
+}
+
+/** The safety net's chip: standing by, ACTIVE since when, or its check failing. */
+export function fallbackChips(
+  fallback: CiFallback | undefined,
+  now: number,
+): { tone: Tone; label: string; detail: string }[] {
+  if (!fallback)
+    return [
+      { tone: "neutral", label: "Fallback status unknown", detail: "not reported by this server" },
+    ];
+  const checked =
+    fallback.last_check_at_ms != null ? `checked ${seen(fallback.last_check_at_ms, now)}` : "";
+  const chips: { tone: Tone; label: string; detail: string }[] = [];
+  if (fallback.state === "active")
+    chips.push({
+      tone: "warn",
+      label: "Fallback ACTIVE: jobs on GitHub runners",
+      detail: [
+        fallback.last_flip_at_ms != null
+          ? `since ${new Date(fallback.last_flip_at_ms).toLocaleString([], {
+              month: "short",
+              day: "numeric",
+              hour: "numeric",
+              minute: "2-digit",
+            })}`
+          : "",
+        fallback.switched_to_hosted != null
+          ? `${fallback.switched_to_hosted} of ${fallback.managed ?? "?"} repos moved`
+          : "",
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    });
+  if (fallback.check_failing)
+    chips.push({
+      tone: "fail",
+      label: "Fallback check failing",
+      detail: fallback.last_check_error ?? (checked ? `last ${checked}` : "never checked"),
+    });
+  if (!chips.length)
+    chips.push(
+      fallback.state === "standby"
+        ? { tone: "ok", label: "Fallback standing by", detail: checked }
+        : fallback.state === "dry_run"
+          ? { tone: "neutral", label: "Fallback in dry run", detail: checked }
+          : {
+              tone: "neutral",
+              label: "Fallback status unknown",
+              detail: fallback.detail ?? "not read yet",
+            },
+    );
+  return chips;
+}
+
+/** The fleet an older factory-api leaves out of `/v1/ci`: nothing known, shown as unknown. */
+export const NO_FLEET: CiFleet = {
+  known: false,
+  linux: [],
+  mac: [],
+  overflow: [],
+  linux_online: 0,
+  linux_busy: 0,
+  mac_online: 0,
+  mac_busy: 0,
+  stale_registrations: 0,
+  linux_short_since_ms: null,
+  mac_none_since_ms: null,
+};
+
+/** A slot's state in words: "Idle", "Busy", "Offline", "Standby". */
+export const slotWord: Record<string, string> = {
+  busy: "Busy",
+  idle: "Idle",
+  offline: "Offline",
+  standby: "Standby",
+};
+
+/** Where a repository runs, in words. */
+export const runsOnLabel: Record<string, string> = {
+  our_linux: "Our Linux",
+  our_mac: "Our Mac",
+  ours: "Our machines",
+  github: "GitHub",
+  mixed: "Mixed",
+  unknown: "—",
+};
+
+/** A placement target in words. */
+const targetWord: Record<string, string> = {
+  linux: "our Linux",
+  mac: "our Mac",
+  github: "GitHub",
+  other: "other",
+};
+
+/** "ci on our Linux · deploy on GitHub" for a Mixed repository; empty otherwise. */
+export function placementDetail(placement: CiPlacement): string {
+  if (placement.runs_on !== "mixed") return "";
+  const by = new Map<string, string[]>();
+  for (const part of placement.parts) {
+    const word = targetWord[part.target] ?? part.target;
+    by.set(word, [...(by.get(word) ?? []), part.job ?? "?"]);
+  }
+  return [...by]
+    .map(([word, jobs]) => `${[...new Set(jobs)].slice(0, 3).join(", ")} on ${word}`)
+    .join(" · ");
+}
+
+/** The runner a job used, as the machine Devon knows: "factory-gpu slot 2", "mac-mini". */
+export function runnerWord(runner: CiRunnerRef): string {
+  if (runner.host === "factory-linux")
+    return runner.slot ? `factory-gpu slot ${runner.slot}` : "factory-gpu";
+  if (runner.host) return runner.slot ?? runner.host;
+  if (runner.kind === "github_hosted") return "GitHub";
+  if (runner.kind === "blacksmith") return "Blacksmith";
+  return runner.name ?? "unknown";
+}
+
 /**
  * CI as one status: snapshot freshness and access, stuck jobs, queue depth (3 Degraded, 10
- * Down), the oldest wait (5 min Degraded) and the 7-day pass rate (under 90% Degraded,
- * under 75% Down).
+ * Down), the oldest wait (5 min Degraded), the 7-day pass rate (under 90% Degraded, under
+ * 75% Down), and the alerts' runner conditions: Linux slots short or no Mac mini online for
+ * 15 min, the fallback active or its check failing (each Degraded). black-mac never counts.
  */
 export function ciStatus(
   view: CiView | null | undefined,
@@ -267,6 +431,21 @@ export function ciStatus(
   if (depth !== "healthy") checks.push({ status: depth, reason: `${waiting.length} queued` });
   const oldest = Math.max(0, ...waiting.map((job) => job.wait_ms));
   if (oldest >= SLOW_WAIT_MS) checks.push({ status: "degraded", reason: `waiting ${ms(oldest)}` });
+  // Runner and fallback problems come before the pass rate: the first of equal rank is the
+  // reason the banner shows, and these are the ones to act on.
+  const fleet = view.fleet;
+  const long = (since: number | null | undefined) => since != null && now - since >= SHORT_MS;
+  if (fleet?.known && long(fleet.linux_short_since_ms))
+    checks.push({
+      status: "degraded",
+      reason: `${fleet.linux_online} of ${fleet.linux.length} Linux slots`,
+    });
+  if (fleet?.known && long(fleet.mac_none_since_ms))
+    checks.push({ status: "degraded", reason: "no Mac mini online" });
+  if (view.fallback?.state === "active")
+    checks.push({ status: "degraded", reason: "fallback active" });
+  if (view.fallback?.check_failing)
+    checks.push({ status: "degraded", reason: "fallback check failing" });
   const rate = passRate(daily);
   if (rate.percent != null && rate.percent < 90)
     checks.push({ status: passBand(rate.percent), reason: `${rate.percent}% pass over 7 days` });

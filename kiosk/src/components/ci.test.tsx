@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import App from "../App";
-import { ciDailyFixture, ciFixtures } from "../../mock/ci-fixtures";
+import { ciCapacityFixture, ciDailyFixture, ciFixtures } from "../../mock/ci-fixtures";
 import { fixtures } from "../../mock/fixtures";
 import { siteFixtures } from "../../mock/site-fixtures";
 import type { CiView } from "../api/types";
@@ -48,6 +48,12 @@ function serve(view: CiView) {
   };
   const fetch = vi.fn((path: string) => {
     const url = new URL(path, "http://localhost");
+    if (url.pathname === "/v1/ci/capacity")
+      return Promise.resolve(
+        new Response(
+          JSON.stringify(ciCapacityFixture(url.searchParams.get("range") as "24h" | "7d" | "30d")),
+        ),
+      );
     if (url.pathname === "/v1/ci/daily")
       return Promise.resolve(
         new Response(
@@ -74,15 +80,17 @@ describe("/ci", () => {
     // The URL hash opens every drill-down, as a reload of an opened page would.
     await open("/ci#runners,routing,hosts,repos,access", ciFixtures(false).view);
     const runners = within(await region("Runners"));
-    const ephemeral = runners.getByText("factory-linux runner · ephemeral").closest("tr")!;
-    expect(ephemeral).toHaveTextContent("factory-linux-20261231170512-9f3a2c");
+    const ephemeral = runners.getByText("factory-linux-s2-20270101185713-ad7774").closest("tr")!;
+    expect(ephemeral).toHaveTextContent("factory-linux runner · ephemeral");
     expect(ephemeral).toHaveTextContent("Online · busy");
     expect(runners.getByRole("link", { name: "factory · CI / rust (tests)" })).toHaveAttribute(
       "href",
       "https://github.com/Metacomet-Technologies/factory/actions/runs/9000",
     );
-    expect(runners.getByText("factory, pass-the-baton, wingman")).toBeInTheDocument();
-    expect(runners.getByText("factory-linux-runner.service")).toBeInTheDocument();
+    expect(
+      runners.getByText("ad-engine, factory, neon, pass-the-baton, website, wingman"),
+    ).toBeInTheDocument();
+    expect(runners.getByText("factory-linux-runner@3.service")).toBeInTheDocument();
     expect(runners.getByText("3 total · 0 in 15 min")).toBeInTheDocument();
     expect(runners.getByText("tech.metacomet.factory-mac-runner")).toBeInTheDocument();
 
@@ -107,7 +115,7 @@ describe("/ci", () => {
     expect(queue.queryByText("Stuck: idle runner")).not.toBeInTheDocument();
 
     const runs = within(await region("Runs by repository"));
-    expect(runs.getByText("1 of 3 readable")).toBeInTheDocument();
+    expect(runs.getByText("6 of 8 readable")).toBeInTheDocument();
     expect(runs.getByText(/78% success · avg 12\.5 min over 10 runs/)).toBeInTheDocument();
     expect(runs.getAllByText("failure")).toHaveLength(2);
     expect(runs.getByText(/Not readable: pass-the-baton, wingman/)).toBeInTheDocument();
@@ -120,7 +128,7 @@ describe("/ci", () => {
       "factory-linuxvariable unreadable · ran on factory-linux, GitHub-hosted",
     );
     expect(mac).toHaveTextContent("—variable unreadable");
-    expect(groups).toHaveTextContent("factory-linux");
+    expect(groups).toHaveTextContent("linux-private");
 
     const usage = within(await region("Usage"));
     expect(usage.getByText("Computed, not billing")).toBeInTheDocument();
@@ -138,10 +146,54 @@ describe("/ci", () => {
     await open("/ci", ciFixtures(false).view);
     const heading = await screen.findByRole("heading", { level: 2, name: "CI" });
     const header = heading.closest<HTMLElement>("[data-slot='page-header']")!;
+    // Slots, not GitHub's registrations: two stale offline ones are not offline runners,
+    // and black Mac absent is its standby.
+    expect(header).toHaveTextContent(
+      "CI runs on your machines: 4 of 4 Linux slots ready, 2 of 2 Mac minis ready, black Mac on standby.",
+    );
+    const strip = screen.getByRole("status", { name: "CI safety net" });
+    expect(strip).toHaveTextContent("Fallback standing by");
+    expect(strip).toHaveTextContent("checked 3 min ago");
     // ci.db's 7 days: 41 passed and 9 failed, cancelled left out: 82%, under 90%. The
     // snapshot's latest runs alone would say 78%.
-    expect(header).toHaveTextContent(
-      "CI 82% pass over 7 days · 2 of 2 runners online · 1 job queued, oldest 4 min",
+    expect(strip).toHaveTextContent("82% pass over 7 days · 1 job queued, oldest 4 min");
+    const machines = within(await region("Machines"));
+    const gpu = within(machines.getByRole("list", { name: "factory-gpu runners" }));
+    expect(gpu.getAllByRole("listitem").map((slot) => slot.textContent)).toEqual([
+      "Slot 1Idle",
+      "Slot 2Busy · factory · rust (tests) · 6 min",
+      "Slot 3Busy · ad-engine · ci · 2 min",
+      "Slot 4Idle",
+    ]);
+    expect(machines.getByRole("link", { name: /factory-gpu/ })).toHaveAttribute(
+      "href",
+      "/devices/factory-gpu",
+    );
+    expect(machines.getByText("Linux slots · 3 CPU · 6 GB each")).toBeInTheDocument();
+    expect(machines.getByText("Standby (overflow)")).toBeInTheDocument();
+    expect(
+      machines.getByText(
+        /2 old runner registrations GitHub still lists as offline are not counted/,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("article", { name: "Slots ready" })).toHaveTextContent(
+      "6 of 6Linux 4/4 · Mac 2/2 · 3 busy",
+    );
+    // Where each repo runs: neon's ci on factory-gpu, its deploy on GitHub.
+    const where = within(await region("Where each repo runs"));
+    const row = (name: string) => where.getByText(name).closest("li")!;
+    expect(row("neon")).toHaveTextContent("Mixedci on our Linux · deploy on GitHub");
+    expect(row("ad-engine")).toHaveTextContent("Our Linux");
+    expect(row("ad-engine")).toHaveTextContent("Passedfactory-gpu slot 3 · tests");
+    expect(row("ranger-stations")).toHaveTextContent("iPhone on our Mac · lint on GitHub");
+    expect(row("xgenesports")).toHaveTextContent("GitHub");
+    // History: slot use, queue wait and where jobs ran share one range.
+    expect(await region("Runner slots in use")).toHaveTextContent("out of 4 Linux and 2 Mac");
+    const jobs = await region("Where jobs ran");
+    await waitFor(() =>
+      expect(within(jobs).getByRole("img")).toHaveAccessibleName(
+        /^CI jobs per hour, last 24 h: \d+ our machines, \d+ github-hosted$/,
+      ),
     );
     expect(screen.getByRole("article", { name: "Pass rate 7 d" })).toHaveTextContent(
       "82%Degraded · 9 failed · 41 passed",
@@ -164,6 +216,66 @@ describe("/ci", () => {
     expect(screen.getByText("Show details: GitHub access")).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "GitHub access" })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Runners" })).not.toBeInTheDocument();
+  });
+
+  it("says when the fallback moved Linux jobs to GitHub and which repos it moved", async () => {
+    await open("/ci", ciFixtures(false, "24h", "fallback").view);
+    const heading = await screen.findByRole("heading", { level: 2, name: "CI" });
+    const header = heading.closest<HTMLElement>("[data-slot='page-header']")!;
+    expect(header).toHaveTextContent(
+      "Linux CI is on GitHub's runners for now: 0 of 4 Linux slots ready, 2 of 2 Mac minis ready, black Mac on standby.",
+    );
+    expect(header).toHaveTextContent("Degraded");
+    const strip = screen.getByRole("status", { name: "CI safety net" });
+    expect(strip).toHaveTextContent("Fallback ACTIVE: jobs on GitHub runners");
+    expect(strip).toHaveTextContent("9 of 9 repos moved");
+    const machines = within(await region("Machines"));
+    expect(machines.getByText("0 of 4 ready")).toBeInTheDocument();
+    expect(machines.getAllByText("· service running, not registered with GitHub")).toHaveLength(4);
+    const where = within(await region("Where each repo runs"));
+    expect(where.getByText("3 moved to GitHub by the fallback")).toBeInTheDocument();
+    expect(where.getByText("ad-engine").closest("li")!).toHaveTextContent(
+      "GitHub · moved by the fallback",
+    );
+  });
+
+  it("shows runners and fallback as unknown when an older factory-api leaves them out", async () => {
+    const { fleet: _fleet, fallback: _fallback, ...older } = ciFixtures(false, "24h").view;
+    await open("/ci", older);
+    const heading = await screen.findByRole("heading", { level: 2, name: "CI" });
+    expect(heading.closest("[data-slot='page-header']")!).toHaveTextContent(
+      "CI runners unknown: the runner list could not be read.",
+    );
+    expect(screen.getByRole("status", { name: "CI safety net" })).toHaveTextContent(
+      "Fallback status unknown",
+    );
+    window.history.replaceState(null, "", "/");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    expect(await screen.findByRole("link", { name: /^CI · / })).toBeInTheDocument();
+  });
+
+  it("turns Degraded after 15 min of a short slot and when the fallback check fails", async () => {
+    await open("/ci", ciFixtures(false, "24h", "short").view);
+    const strip = await screen.findByRole("status", { name: "CI safety net" });
+    expect(strip).toHaveTextContent("Fallback check failingGitHub 502: Bad Gateway");
+    const heading = screen.getByRole("heading", { level: 2, name: "CI" });
+    expect(heading.closest("[data-slot='page-header']")!).toHaveTextContent(
+      "3 of 4 Linux slots ready, 1 of 2 Mac minis ready",
+    );
+    expect(document.querySelector(".page-title-row [data-status]")).toHaveAttribute(
+      "data-status",
+      "degraded",
+    );
+    const gpu = within(screen.getByRole("list", { name: "factory-gpu runners" }));
+    expect(gpu.getAllByRole("listitem")[2]).toHaveTextContent(
+      "Slot 3Offline · service running, not registered with GitHub",
+    );
+    // The overview banner says why, and black Mac absent is never one of the reasons.
+    window.history.replaceState(null, "", "/");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    const banner = await screen.findByRole("link", { name: /^CI · Degraded/ });
+    expect(banner).toHaveAccessibleName(/3 of 4 Linux slots/);
+    expect(banner).not.toHaveAccessibleName(/black/i);
   });
 
   it("flags a stuck job in the queue and on the overview tile", async () => {
