@@ -846,6 +846,8 @@ export function ciDailyFixture(range: "24h" | "7d" | "30d" = "7d", now = Date.no
   const success = [5, 7, 4, 8, 6, 3, 8];
   const failure = [1, 2, 0, 3, 1, 0, 2];
   const cancelled = [1, 0, 0, 1, 0, 0, 1];
+  const skipped = [0, 1, 0, 0, 0, 1, 0];
+  const busiest = ["ad-engine", "factory", "neon", "ranger-stations"];
   // Like the API: the window reaches back 24, 168 or 720 hours from now, so it touches one
   // calendar day more than its length (the first one partly).
   const count = range === "24h" ? 2 : range === "7d" ? 8 : 31;
@@ -859,14 +861,33 @@ export function ciDailyFixture(range: "24h" | "7d" | "30d" = "7d", now = Date.no
       success: success[k]!,
       failure: failure[k]!,
       cancelled: cancelled[k]!,
-      skipped: 0,
+      skipped: skipped[k]!,
       unfinished: i === count - 1 ? 1 : 0,
     };
+    const runs = counts.success + counts.failure + counts.cancelled + counts.skipped;
     return {
       day_start_ms: day.getTime(),
-      runs: counts.success + counts.failure + counts.cancelled,
+      runs,
       ...counts,
       pass_rate: (100 * counts.success) / (counts.success + counts.failure || 1),
+    };
+  });
+  const breakdown = days.map((day, i) => {
+    const k = (i + 7 - (count % 7)) % 7;
+    const started = day.runs + day.unfinished;
+    // The busiest repository takes about half the day's runs, the next two split the rest.
+    const first = Math.ceil(started / 2);
+    const second = Math.ceil((started - first) / 2);
+    return {
+      day_start_ms: day.day_start_ms,
+      top_repos: [
+        { repo: busiest[k % 4]!, runs: first },
+        { repo: busiest[(k + 1) % 4]!, runs: second },
+        { repo: busiest[(k + 2) % 4]!, runs: started - first - second },
+      ].filter((repo) => repo.runs > 0),
+      jobs_self_hosted: 2 * started,
+      jobs_github_hosted: started,
+      jobs_other: day.skipped,
     };
   });
   // Totals count runs since since_ms: the first, partial day's fixture runs fall before it.
@@ -888,5 +909,6 @@ export function ciDailyFixture(range: "24h" | "7d" | "30d" = "7d", now = Date.no
     pass_rate: (100 * totals.success) / (totals.success + totals.failure),
     totals,
     days,
+    breakdown,
   };
 }

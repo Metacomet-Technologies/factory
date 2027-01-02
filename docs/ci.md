@@ -66,7 +66,10 @@ fallback". `LINUX_RUNNER` is read with the other repository variables every
    unfinished, with the pass rate success ÷ (success + failure). A run counts on
    the day it started, and its result is the latest attempt of each job, so a
    re-run that passed replaces the failed attempt. Days before the oldest stored
-   job (`history_since_ms`) are absent.
+   job (`history_since_ms`) are absent. Each day also names its 3 busiest
+   repositories (`top_repos`, by runs started) and where its runs' jobs ran
+   (`jobs_self_hosted`, `jobs_github_hosted`, `jobs_other`), for the tooltip
+   each bar of /ci's Runs per day opens on hover, tap or focus.
 
 The collector also reads the fallback Worker's public `/status`
 (`https://factory-ci-fallback.metacomet.workers.dev/status`, no credentials,

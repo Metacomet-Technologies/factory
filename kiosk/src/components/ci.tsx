@@ -1,9 +1,10 @@
 import { ArrowUpRight, Workflow } from "lucide-react";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { Resource } from "../api/client";
 import type { CiDaily, CiView } from "../api/types";
 import type { CiSlot } from "../api/types";
 import {
+  dayDetails,
   fallbackChips,
   fleetSentence,
   NO_FLEET,
@@ -24,15 +25,28 @@ type Segment = {
   tone: "ok" | "fail" | "accent" | "muted" | "quiet";
 };
 
-const dayWord = (ms: number) =>
-  new Date(ms).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+/** A bar's tooltip: a heading and one line per fact. */
+export type BarDetails = { title: string; lines: string[] };
 
 /**
- * Stacked bars, one per hour or day, with the totals in words for screen readers. A week
- * labels each day by its weekday, 24 hours every sixth hour, longer windows every fifth day
- * by its date ("Dec 27"). Every bar keeps the label row, labelled or not, so all of them
- * share one baseline. With `readout`, a line under the bars gives the hovered or focused
- * bar's total and parts, else the window's.
+ * A day bar's label, under every bar: "Fri 1" in a week; in longer windows the day of the
+ * month ("27"), with the month on the first bar and on each 1st ("Jan 1").
+ */
+function dayLabel(ms: number, i: number, week: boolean) {
+  const date = new Date(ms);
+  if (week) return `${date.toLocaleDateString("en-US", { weekday: "short" })} ${date.getDate()}`;
+  return i === 0 || date.getDate() === 1
+    ? date.toLocaleDateString("en-US", { month: "short", day: "numeric" })
+    : String(date.getDate());
+}
+
+/**
+ * Stacked bars, one per hour or day, with the totals in words for screen readers. Every day
+ * bar is labelled (a week "Fri 1", longer windows "27" turned upright to fit), 24 hours
+ * every sixth hour. Every bar keeps the label row, labelled or not, so all of them share one
+ * baseline. `interactive` bars show a tooltip on hover, tap or focus: one tab stop, the
+ * arrow keys, Home and End move between bars and Escape closes it. `details` fills the
+ * tooltip; by default it gives the bar's total and parts.
  */
 export function StackedBars({
   bars,
@@ -40,7 +54,8 @@ export function StackedBars({
   hourly = false,
   summary,
   unit,
-  readout = false,
+  interactive = false,
+  details,
 }: {
   bars: ({ at: number } & Record<string, number>)[];
   segments: Segment[];
@@ -48,88 +63,147 @@ export function StackedBars({
   summary: string;
   /** "runs" or "jobs": what the totals count. */
   unit: string;
-  readout?: boolean | undefined;
+  interactive?: boolean | undefined;
+  details?: ((index: number) => BarDetails) | undefined;
 }) {
   const [active, setActive] = useState<number | null>(null);
+  const focused = useRef<number | null>(null);
+  const plot = useRef<HTMLDivElement>(null);
+  const tip = useRef<HTMLDivElement>(null);
   const total = (bar: Record<string, number>) =>
     segments.reduce((sum, s) => sum + (bar[s.key] ?? 0), 0);
   const top = Math.max(1, ...bars.map(total));
   const week = !hourly && bars.length <= 7;
+  const dense = !hourly && !week;
   const label = (ms: number, i: number) =>
     hourly
       ? (bars.length - 1 - i) % 6 === 0
         ? new Date(ms).toLocaleTimeString("en-US", { hour: "numeric" })
         : ""
-      : week
-        ? new Date(ms).toLocaleDateString("en-US", { weekday: "short" })
-        : (bars.length - 1 - i) % 5 === 0
-          ? new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric" })
-          : "";
-  const when = (ms: number) =>
-    hourly
-      ? new Date(ms).toLocaleString("en-US", {
-          weekday: "short",
-          hour: "numeric",
-          minute: "2-digit",
-        })
-      : dayWord(ms);
+      : dayLabel(ms, i, week);
   const parts = (bar: Record<string, number>) =>
     segments.map((s) => `${bar[s.key] ?? 0} ${s.label.toLowerCase()}`).join(" · ");
-  const describe = (bar: { at: number } & Record<string, number>) =>
-    `${when(bar.at)}: ${total(bar)} ${unit} (${parts(bar)})`;
+  const about = (i: number): BarDetails => {
+    if (details) return details(i);
+    const bar = bars[i]!;
+    return {
+      title: hourly
+        ? new Date(bar.at).toLocaleString("en-US", {
+            weekday: "long",
+            hour: "numeric",
+            minute: "2-digit",
+          })
+        : new Date(bar.at).toLocaleDateString("en-US", {
+            weekday: "long",
+            month: "long",
+            day: "numeric",
+          }),
+      lines: [`${total(bar)} ${unit}`, parts(bar)],
+    };
+  };
   const sums = Object.fromEntries(
     segments.map((s) => [s.key, bars.reduce((sum, bar) => sum + (bar[s.key] ?? 0), 0)]),
   );
-  const shown = active != null ? bars[active] : undefined;
+  const stop = active ?? bars.length - 1;
+  const move = (to: number) =>
+    plot.current
+      ?.querySelectorAll<HTMLElement>(".ci-bar")
+      [Math.max(0, Math.min(bars.length - 1, to))]?.focus();
+  const keys = (event: React.KeyboardEvent, i: number) => {
+    const to = {
+      ArrowLeft: i - 1,
+      ArrowRight: i + 1,
+      Home: 0,
+      End: bars.length - 1,
+    }[event.key];
+    if (to != null) {
+      event.preventDefault();
+      move(to);
+    } else if (event.key === "Escape") setActive(null);
+    else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      setActive(active === i ? null : i);
+    }
+  };
+  const shown = active != null && bars[active] ? about(active) : null;
+  const n = Math.max(1, bars.length);
+  // Centred over its bar, but never past either edge of the chart.
+  useLayoutEffect(() => {
+    const tipBox = tip.current;
+    const frame = tipBox?.parentElement;
+    if (!tipBox || !frame || active == null) return;
+    const width = frame.clientWidth;
+    const centre = ((active + 0.5) / n) * width;
+    const left = Math.max(0, Math.min(width - tipBox.offsetWidth, centre - tipBox.offsetWidth / 2));
+    tipBox.style.left = `${left}px`;
+  }, [active, n]);
   return (
     <figure className="ci-bars">
-      <div
-        className="ci-bars-plot"
-        role={readout ? "group" : "img"}
-        aria-label={`${summary}: ${parts(sums)}`}
-      >
-        {bars.map((bar, i) => (
-          <div
-            key={bar.at}
-            className="ci-bar"
-            title={describe(bar)}
-            data-active={active === i || undefined}
-            {...(readout
-              ? {
-                  tabIndex: 0,
-                  role: "img",
-                  "aria-label": describe(bar),
-                  onMouseEnter: () => setActive(i),
-                  onMouseLeave: () => setActive(null),
-                  onFocus: () => setActive(i),
-                  onBlur: () => setActive(null),
-                }
-              : {})}
-          >
-            <span className="ci-bar-stack">
-              {[...segments].reverse().map((s) => (
-                <i
-                  key={s.key}
-                  data-tone={s.tone}
-                  style={{ height: `${(100 * (bar[s.key] ?? 0)) / top}%` }}
-                />
-              ))}
-            </span>
-            <span
-              className="ci-bar-day"
-              data-edge={(!week && i === bars.length - 1) || undefined}
-              aria-hidden="true"
-            >
-              {label(bar.at, i)}
-            </span>
+      <div className="ci-bars-frame">
+        <div
+          ref={plot}
+          className="ci-bars-plot"
+          data-dense={dense || undefined}
+          role={interactive ? "group" : "img"}
+          aria-label={`${summary}: ${parts(sums)}`}
+        >
+          {bars.map((bar, i) => {
+            const words = interactive ? about(i) : null;
+            return (
+              <div
+                key={bar.at}
+                className="ci-bar"
+                data-active={active === i || undefined}
+                {...(words
+                  ? {
+                      tabIndex: i === stop ? 0 : -1,
+                      role: "img",
+                      "aria-label": `${words.title}: ${words.lines.join(". ")}`,
+                      onMouseEnter: () => setActive(i),
+                      onMouseLeave: () => setActive(focused.current),
+                      onClick: () => setActive(i),
+                      onFocus: () => {
+                        focused.current = i;
+                        setActive(i);
+                      },
+                      onBlur: () => {
+                        focused.current = null;
+                        setActive(null);
+                      },
+                      onKeyDown: (event: React.KeyboardEvent) => keys(event, i),
+                    }
+                  : {
+                      title: `${about(i).title}: ${about(i).lines.join(" · ")}`,
+                    })}
+              >
+                <span className="ci-bar-stack">
+                  {[...segments].reverse().map((s) => (
+                    <i
+                      key={s.key}
+                      data-tone={s.tone}
+                      style={{ height: `${(100 * (bar[s.key] ?? 0)) / top}%` }}
+                    />
+                  ))}
+                </span>
+                <span className="ci-bar-day" aria-hidden="true">
+                  <span>{label(bar.at, i)}</span>
+                </span>
+              </div>
+            );
+          })}
+        </div>
+        {shown ? (
+          <div ref={tip} className="ci-bars-tip" aria-hidden="true">
+            <strong>{shown.title}</strong>
+            {shown.lines.map((line) => (
+              <span key={line}>{line}</span>
+            ))}
           </div>
-        ))}
+        ) : null}
       </div>
-      {readout ? (
+      {interactive ? (
         <p className="ci-bars-readout">
-          {shown
-            ? describe(shown)
-            : `${total(sums)} ${unit} in ${bars.length} ${hourly ? "hours" : "days"} · hover or tap a bar for its total`}
+          {`${total(sums)} ${unit} in ${bars.length} ${hourly ? "hours" : "days"} · hover, tap or use the arrow keys for one ${hourly ? "hour" : "day"}`}
         </p>
       ) : null}
       <figcaption className="chart-caption">
@@ -149,13 +223,16 @@ const RUN_SEGMENTS: Segment[] = [
   { key: "other", label: "Skipped/cancelled", tone: "quiet" },
 ];
 
-/** Passed, failed and skipped or cancelled runs per day as stacked bars. */
+/**
+ * Passed, failed and skipped or cancelled runs per day as stacked bars. On /ci each day's
+ * tooltip gives its date, results, pass rate, busiest repositories and where jobs ran.
+ */
 export function RunsPerDay({
   days,
-  readout = false,
+  interactive = false,
 }: {
   days: ReturnType<typeof runsPerDay>;
-  readout?: boolean;
+  interactive?: boolean;
 }) {
   return (
     <StackedBars
@@ -163,12 +240,13 @@ export function RunsPerDay({
         at: day.day,
         passed: day.passed,
         failed: day.failed,
-        other: day.other,
+        other: day.skipped + day.cancelled,
       }))}
       segments={RUN_SEGMENTS}
       summary={`CI runs per day over ${days.length} days`}
       unit="runs"
-      readout={readout}
+      interactive={interactive}
+      details={(i) => dayDetails(days[i]!)}
     />
   );
 }

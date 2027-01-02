@@ -322,43 +322,82 @@ const driveGpu = () =>
       page.getByRole("region", { name: "GPU", exact: true }).getByText("Utilization").first().waitFor(),
   });
 
-// /ci's Runs per day: 7 bars (today and the 6 before), every bar on one baseline whether or
-// not it has a label, the same at 30 d, and a day's total on hover.
+// /ci's Runs per day at desktop and phone width: 7 bars (today and the 6 before) and 30 bars,
+// every one labelled, no two labels overlapping, every bar on one baseline, and a tooltip
+// with the day's facts on hover (desktop) or tap (phone).
 async function driveCiRuns() {
+  const { chromium } = createRequire(import.meta.url)(`${kiosk}/node_modules/@playwright/test`);
   const dir = `${evidenceDir}/ci-runs`;
   mkdirSync(dir, { recursive: true });
-  const { browser, page, requests } = await openPage("/ci");
+  const browser = await chromium.launch({ headless: true });
+  const lines = [];
   try {
-    const panel = page.getByRole("region", { name: "Runs per day", exact: true });
-    await panel.scrollIntoViewIfNeeded();
-    const lines = [`url: ${page.url()}`];
-    for (const [range, count] of [["7d", 7], ["30d", 30]]) {
-      if (range === "30d") {
-        await panel.getByRole("group", { name: "Runs per day range" }).getByRole("button", { name: "30d" }).click();
-        const deadline = Date.now() + 10_000;
-        while (!requests.some((r) => r.startsWith("GET /v1/ci/daily?range=30d"))) {
-          if (Date.now() > deadline) throw new Error("browser never asked for 30 days of runs");
-          await delay(200);
+    for (const width of [1280, 390]) {
+      const phone = width < 600;
+      const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: phone, isMobile: phone });
+      const requests = [];
+      page.on("request", (r) => requests.push(`${r.method()} ${new URL(r.url()).pathname}${new URL(r.url()).search}`));
+      await page.goto(`http://127.0.0.1:${uiPort}/ci`, { waitUntil: "domcontentloaded" });
+      await page.getByRole("heading", { level: 1, name: "factory", exact: true }).waitFor();
+      const panel = page.getByRole("region", { name: "Runs per day", exact: true });
+      await panel.scrollIntoViewIfNeeded();
+      for (const [range, count] of [["7d", 7], ["30d", 30]]) {
+        if (range === "30d") {
+          await panel.getByRole("group", { name: "Runs per day range" }).getByRole("button", { name: "30d" }).click();
+          const deadline = Date.now() + 10_000;
+          while (!requests.some((r) => r.startsWith("GET /v1/ci/daily?range=30d"))) {
+            if (Date.now() > deadline) throw new Error("browser never asked for 30 days of runs");
+            await delay(200);
+          }
         }
+        const plot = panel.getByRole("group", { name: new RegExp(`^CI runs per day over ${count} days`) });
+        await plot.waitFor();
+        await delay(600);
+        const found = await plot.evaluate((element) => {
+          const box = element.getBoundingClientRect();
+          return {
+            left: box.left,
+            right: box.right,
+            bottoms: [...element.querySelectorAll(".ci-bar-stack")].map((s) => s.getBoundingClientRect().bottom),
+            labels: [...element.querySelectorAll(".ci-bar-day > span")].map((l) => {
+              const r = l.getBoundingClientRect();
+              return { text: l.textContent, left: r.left, right: r.right };
+            }),
+          };
+        });
+        const name = `${width}px ${range}`;
+        if (found.bottoms.length !== count) throw new Error(`${name}: ${found.bottoms.length} bars, expected ${count}`);
+        const spread = Math.max(...found.bottoms) - Math.min(...found.bottoms);
+        if (spread > 0.5) throw new Error(`${name}: bar baselines differ by ${spread.toFixed(1)} px`);
+        const blank = found.labels.filter((l) => !l.text).length;
+        if (blank) throw new Error(`${name}: ${blank} bars have no label`);
+        for (const [i, l] of found.labels.entries()) {
+          const next = found.labels[i + 1];
+          if (next && l.right > next.left + 0.5)
+            throw new Error(`${name}: labels "${l.text}" and "${next.text}" overlap by ${(l.right - next.left).toFixed(1)} px`);
+          if (l.left < found.left - 1 || l.right > found.right + 1)
+            throw new Error(`${name}: label "${l.text}" leaves the chart`);
+        }
+        const last = plot.getByRole("img").last();
+        if (phone) await last.tap();
+        else await last.hover();
+        const tip = panel.locator(".ci-bars-tip");
+        await tip.waitFor();
+        const text = await tip.innerText();
+        if (!/\d+ runs/.test(text) || !/passed · \d+ failed · \d+ skipped · \d+ cancelled/.test(text))
+          throw new Error(`${name}: tooltip says ${JSON.stringify(text)}`);
+        const tipBox = await tip.boundingBox();
+        if (!tipBox || tipBox.x < 0 || tipBox.x + tipBox.width > width + 1)
+          throw new Error(`${name}: tooltip leaves the screen (${JSON.stringify(tipBox)})`);
+        await page.screenshot({ path: `${dir}/${width}-${range}.png` });
+        lines.push(
+          `${name}: ${count} bars, baseline spread ${spread.toFixed(2)} px, labels ${JSON.stringify(found.labels.map((l) => l.text))}, ${phone ? "tap" : "hover"} tooltip ${JSON.stringify(text)}`,
+        );
       }
-      const plot = panel.getByRole("group", { name: new RegExp(`^CI runs per day over ${count} days`) });
-      await plot.waitFor();
-      await delay(600);
-      const { bottoms, labels } = await plot.evaluate((element) => ({
-        bottoms: [...element.querySelectorAll(".ci-bar-stack")].map((s) => s.getBoundingClientRect().bottom),
-        labels: [...element.querySelectorAll(".ci-bar-day")].map((l) => l.textContent),
-      }));
-      if (bottoms.length !== count) throw new Error(`${range}: ${bottoms.length} bars, expected ${count}`);
-      const spread = Math.max(...bottoms) - Math.min(...bottoms);
-      if (spread > 0.5) throw new Error(`${range}: bar baselines differ by ${spread.toFixed(1)} px (${bottoms.join(", ")})`);
-      await plot.getByRole("img").last().hover();
-      const readout = await panel.locator(".ci-bars-readout").textContent();
-      if (!/: \d+ runs \(/.test(readout ?? "")) throw new Error(`${range}: hover readout says ${readout}`);
-      await page.screenshot({ path: `${dir}/${range}.png` });
-      lines.push(`${range}: ${count} bars, baseline spread ${spread.toFixed(2)} px, labels ${JSON.stringify(labels)}, hover "${readout}"`);
+      await page.close();
     }
     writeFileSync(`${dir}/bars.txt`, lines.join("\n") + "\n");
-    console.log(`proved ci-runs 7 and 30 days on one baseline; evidence ${dir}`);
+    console.log(`proved ci-runs at 1280 and 390 px, 7 and 30 days; evidence ${dir}`);
   } finally {
     await browser.close();
   }

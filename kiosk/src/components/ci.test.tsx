@@ -220,38 +220,79 @@ describe("/ci", () => {
     expect(screen.queryByRole("region", { name: "Runners" })).not.toBeInTheDocument();
   });
 
-  it("charts runs for today and the 6 days before, on one baseline, with each day's total", async () => {
+  it("charts runs for today and the 6 days before, every bar labelled, on one baseline, with a tooltip per day", async () => {
     await open("/ci", ciFixtures(false, "24h").view);
     const panel = within(await region("Runs per day"));
     // /v1/ci/daily?range=7d covers 168 h, so it has 8 calendar days; the chart shows 7.
     const plot = await panel.findByRole("group", { name: /^CI runs per day over 7 days: / });
     const bars = within(plot).getAllByRole("img");
     expect(bars).toHaveLength(7);
-    const weekday = (offset: number) => {
+    const ago = (offset: number) => {
       const day = new Date();
+      day.setHours(0, 0, 0, 0);
       day.setDate(day.getDate() - offset);
-      return day.toLocaleDateString("en-US", { weekday: "short" });
+      return day;
     };
     expect(bars.map((bar) => bar.querySelector(".ci-bar-day")?.textContent)).toEqual(
-      [6, 5, 4, 3, 2, 1, 0].map(weekday),
+      [6, 5, 4, 3, 2, 1, 0].map(
+        (offset) =>
+          `${ago(offset).toLocaleDateString("en-US", { weekday: "short" })} ${ago(offset).getDate()}`,
+      ),
     );
-    // Today: 8 passed, 2 failed, 1 cancelled. The first bar is 6 days ago, not the partial 8th.
+    // One tab stop, today's bar; focus opens its tooltip with every fact of the day.
+    expect(bars.map((bar) => bar.tabIndex)).toEqual([-1, -1, -1, -1, -1, -1, 0]);
     fireEvent.focus(bars[6]!);
-    expect(
-      panel.getByText(/: 11 runs \(8 passed · 2 failed · 1 skipped\/cancelled\)$/),
-    ).toBeInTheDocument();
-    expect(bars[0]).toHaveAccessibleName(
-      /: 7 runs \(5 passed · 1 failed · 1 skipped\/cancelled\)$/,
+    const tip = () => document.querySelector(".ci-bars-tip")!;
+    const today = ago(0).toLocaleDateString("en-US", {
+      weekday: "long",
+      month: "long",
+      day: "numeric",
+      year: "numeric",
+    });
+    expect(tip()).toHaveTextContent(
+      `${today}11 runs · 1 still running8 passed · 2 failed · 0 skipped · 1 cancelledPass rate 80%`,
     );
+    expect(tip()).toHaveTextContent(/Busiest: \w[\w-]* \(6\), \w[\w-]* \(3\), \w[\w-]* \(3\)/);
+    expect(tip()).toHaveTextContent("Jobs: 24 on our machines · 12 on GitHub-hosted");
+    // Screen readers hear the same facts on the bar itself.
+    expect(bars[6]).toHaveAccessibleName(
+      new RegExp(
+        `^${today}: 11 runs · 1 still running\\. 8 passed · 2 failed · 0 skipped · 1 cancelled\\. Pass rate 80%\\. Busiest: .+\\. Jobs: 24 on our machines · 12 on GitHub-hosted$`,
+      ),
+    );
+    // The arrow keys move between days; Escape closes the tooltip.
+    fireEvent.keyDown(bars[6]!, { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(bars[5]);
+    fireEvent.focus(bars[5]!);
+    expect(tip()).toHaveTextContent(
+      ago(1).toLocaleDateString("en-US", {
+        weekday: "long",
+        month: "long",
+        day: "numeric",
+        year: "numeric",
+      }),
+    );
+    fireEvent.keyDown(bars[5]!, { key: "Escape" });
+    expect(document.querySelector(".ci-bars-tip")).toBeNull();
+    // A tap opens a day too.
+    fireEvent.click(bars[0]!);
+    expect(tip()).toHaveTextContent(/7 runs5 passed · 1 failed · 0 skipped · 1 cancelled/);
     expect(panel.getByText("Skipped/cancelled")).toBeInTheDocument();
-    // 30 days: whole dates every fifth day, and every bar keeps its (maybe empty) label row.
+    // 30 days: a date under every bar, the month on the first bar and on the 1st.
     fireEvent.click(panel.getByRole("button", { name: "30d" }));
     const month = await panel.findByRole("group", { name: /^CI runs per day over 30 days: / });
     const days = within(month).getAllByRole("img");
     expect(days).toHaveLength(30);
     const labels = days.map((bar) => bar.querySelector(".ci-bar-day")?.textContent);
-    expect(labels.filter(Boolean)).toHaveLength(6);
-    for (const label of labels.filter(Boolean)) expect(label).toMatch(/^[A-Z][a-z]{2} \d{1,2}$/);
+    expect(labels).toEqual(
+      Array.from({ length: 30 }, (_, i) => {
+        const day = ago(29 - i);
+        return i === 0 || day.getDate() === 1
+          ? day.toLocaleDateString("en-US", { month: "short", day: "numeric" })
+          : String(day.getDate());
+      }),
+    );
+    expect(labels.every(Boolean)).toBe(true);
   });
 
   it("says when the fallback moved Linux jobs to GitHub and which repos it moved", async () => {

@@ -951,7 +951,7 @@ function Capacity({
               hourly={hourly}
               summary={`CI jobs per ${per}, ${rangeWindow(range)}`}
               unit="jobs"
-              readout
+              interactive
             />
           )}
         </Panel>
@@ -1230,7 +1230,7 @@ export default function CiPage({ now, revision }: { now: number; revision: numbe
                 {shown.loading || shown.error ? (
                   <ResourceState resource={shown} />
                 ) : (
-                  <RunsPerDay days={days} readout />
+                  <RunsPerDay days={days} interactive />
                 )}
               </Panel>
             }

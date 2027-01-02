@@ -774,6 +774,11 @@ export interface components {
     /** @description `GET /v1/ci/daily`: runs, pass rate and failures per local day, from `ci.db` jobs. */
     CiDaily: {
       /**
+       * @description One entry per entry of `days`, in the same order. Always sent; optional for older
+       *     servers.
+       */
+      breakdown?: components["schemas"]["CiDayBreakdown"][];
+      /**
        * @description Each local day from the window's first day (or the day history starts) through
        *     today, oldest first; days without runs are zeros.
        */
@@ -806,6 +811,34 @@ export interface components {
       day_start_ms: number;
       /** Format: double */
       pass_rate?: number | null;
+    };
+    /** @description One local day's busiest repositories and where its jobs ran. */
+    CiDayBreakdown: {
+      /**
+       * Format: int64
+       * @description The same local midnight as the matching entry of `days`.
+       */
+      day_start_ms: number;
+      /**
+       * Format: int64
+       * @description The same on GitHub-hosted runners.
+       */
+      jobs_github_hosted: number;
+      /**
+       * Format: int64
+       * @description Skipped jobs, other providers and jobs not yet given a runner.
+       */
+      jobs_other: number;
+      /**
+       * Format: int64
+       * @description Jobs of the day's runs (their latest attempts) on self-hosted runners.
+       */
+      jobs_self_hosted: number;
+      /**
+       * @description The day's busiest repositories by runs started (finished or not), at most 3, most
+       *     first; ties by name.
+       */
+      top_repos: components["schemas"]["CiRepoRuns"][];
     };
     /**
      * @description The factory-ci-fallback Worker's public `/status` (docs/ci-fallback.md), read by the
@@ -1412,6 +1445,12 @@ export interface components {
       enabled: boolean | null;
       /** @default null */
       sha_pinning_required: boolean | null;
+    };
+    /** @description One repository's runs on one day. */
+    CiRepoRuns: {
+      repo: string;
+      /** Format: int64 */
+      runs: number;
     };
     CiRepoStats: {
       /**

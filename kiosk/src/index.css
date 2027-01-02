@@ -1010,9 +1010,37 @@ a.insight-row:hover {
   line-height: 14px;
   white-space: nowrap;
 }
-/* Today's date would spill past the plot's right edge: it ends there instead. */
-.ci-bar-day[data-edge] {
-  justify-content: flex-end;
+/* 30 days: each date stands upright (reading upward, ending at its bar), so every bar keeps
+   its label even at 390 px, where a bar is about 9 px wide. */
+.ci-bars-plot[data-dense] .ci-bar-day {
+  align-items: flex-start;
+  height: 34px;
+  line-height: 1;
+}
+.ci-bars-plot[data-dense] .ci-bar-day > span {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+}
+.ci-bars-frame {
+  position: relative;
+}
+/* A bar's tooltip, in the tooltip primitive's colours: over the plot, beside its bar. */
+.ci-bars-tip {
+  position: absolute;
+  top: 0;
+  z-index: 5;
+  display: grid;
+  gap: 2px;
+  width: max-content;
+  max-width: min(18rem, 100%);
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  background: var(--foreground);
+  color: var(--background);
+  font-size: 12px;
+  line-height: 1.35;
+  pointer-events: none;
+  box-shadow: 0 8px 24px -12px #000a;
 }
 .ci-bar[tabindex] {
   border-radius: 3px;

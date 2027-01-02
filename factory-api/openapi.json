@@ -577,6 +577,13 @@
       "CiDaily": {
         "description": "`GET /v1/ci/daily`: runs, pass rate and failures per local day, from `ci.db` jobs.",
         "properties": {
+          "breakdown": {
+            "description": "One entry per entry of `days`, in the same order. Always sent; optional for older\nservers.",
+            "items": {
+              "$ref": "#/components/schemas/CiDayBreakdown"
+            },
+            "type": "array"
+          },
           "days": {
             "description": "Each local day from the window's first day (or the day history starts) through\ntoday, oldest first; days without runs are zeros.",
             "items": {
@@ -652,6 +659,46 @@
           }
         ],
         "description": "One local calendar day of runs, by the day each run started."
+      },
+      "CiDayBreakdown": {
+        "description": "One local day's busiest repositories and where its jobs ran.",
+        "properties": {
+          "day_start_ms": {
+            "description": "The same local midnight as the matching entry of `days`.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "jobs_github_hosted": {
+            "description": "The same on GitHub-hosted runners.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "jobs_other": {
+            "description": "Skipped jobs, other providers and jobs not yet given a runner.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "jobs_self_hosted": {
+            "description": "Jobs of the day's runs (their latest attempts) on self-hosted runners.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "top_repos": {
+            "description": "The day's busiest repositories by runs started (finished or not), at most 3, most\nfirst; ties by name.",
+            "items": {
+              "$ref": "#/components/schemas/CiRepoRuns"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "day_start_ms",
+          "top_repos",
+          "jobs_self_hosted",
+          "jobs_github_hosted",
+          "jobs_other"
+        ],
+        "type": "object"
       },
       "CiFallback": {
         "description": "The factory-ci-fallback Worker's public `/status` (docs/ci-fallback.md), read by the\ncollector every poll; `state` and `check_failing` are judged by factory-api.",
@@ -1728,6 +1775,23 @@
             "type": "object"
           }
         ]
+      },
+      "CiRepoRuns": {
+        "description": "One repository's runs on one day.",
+        "properties": {
+          "repo": {
+            "type": "string"
+          },
+          "runs": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repo",
+          "runs"
+        ],
+        "type": "object"
       },
       "CiRepoStats": {
         "properties": {

@@ -1418,6 +1418,29 @@ pub struct CiDay {
     pub pass_rate: Option<f64>,
 }
 
+/// One local day's busiest repositories and where its jobs ran.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CiDayBreakdown {
+    /// The same local midnight as the matching entry of `days`.
+    pub day_start_ms: i64,
+    /// The day's busiest repositories by runs started (finished or not), at most 3, most
+    /// first; ties by name.
+    pub top_repos: Vec<CiRepoRuns>,
+    /// Jobs of the day's runs (their latest attempts) on self-hosted runners.
+    pub jobs_self_hosted: i64,
+    /// The same on GitHub-hosted runners.
+    pub jobs_github_hosted: i64,
+    /// Skipped jobs, other providers and jobs not yet given a runner.
+    pub jobs_other: i64,
+}
+
+/// One repository's runs on one day.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CiRepoRuns {
+    pub repo: String,
+    pub runs: i64,
+}
+
 /// `GET /v1/ci/daily`: runs, pass rate and failures per local day, from `ci.db` jobs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct CiDaily {
@@ -1434,6 +1457,11 @@ pub struct CiDaily {
     /// Each local day from the window's first day (or the day history starts) through
     /// today, oldest first; days without runs are zeros.
     pub days: Vec<CiDay>,
+    /// One entry per entry of `days`, in the same order. Always sent; optional for older
+    /// servers.
+    #[serde(default)]
+    #[schema(required = false)]
+    pub breakdown: Vec<CiDayBreakdown>,
 }
 
 const FAILED: [&str; 3] = ["failure", "timed_out", "startup_failure"];
@@ -1441,7 +1469,7 @@ const FAILED: [&str; 3] = ["failure", "timed_out", "startup_failure"];
 /// that started just before it is not mistaken for one that started inside it.
 const RUN_SPAN_MS: i64 = DAY_MS;
 
-pub const DAILY_SQL: &str = "SELECT run_id, repo, name, id, status, conclusion, created_ms FROM ci_jobs INDEXED BY ci_jobs_created WHERE created_ms >= ?1 AND created_ms <= ?2";
+pub const DAILY_SQL: &str = "SELECT run_id, repo, name, id, status, conclusion, created_ms, runner_kind FROM ci_jobs INDEXED BY ci_jobs_created WHERE created_ms >= ?1 AND created_ms <= ?2";
 
 /// Runs that started since `since`, by local day at `offset_minutes`. A run's result
 /// comes from the latest attempt of each of its jobs (the highest job id per name), so a
@@ -1459,6 +1487,7 @@ pub fn daily(
         id: i64,
         status: String,
         conclusion: Option<String>,
+        kind: String,
     }
     #[derive(Default)]
     struct Run {
@@ -1476,6 +1505,7 @@ pub fn daily(
                 id: r.get(3)?,
                 status: r.get(4)?,
                 conclusion: r.get(5)?,
+                kind: r.get(7)?,
             },
             r.get::<_, i64>(6)?,
         ))
@@ -1504,10 +1534,18 @@ pub fn daily(
             ..Default::default()
         })
         .collect();
+    let mut breakdown: Vec<CiDayBreakdown> = days
+        .iter()
+        .map(|d| CiDayBreakdown {
+            day_start_ms: d.day_start_ms,
+            ..Default::default()
+        })
+        .collect();
     let mut totals = CiRunCounts::default();
-    for run in runs
-        .values()
-        .filter(|r| r.started_ms >= since && r.started_ms <= now)
+    let mut repos: BTreeMap<i64, BTreeMap<&str, i64>> = BTreeMap::new();
+    for ((repo, _), run) in runs
+        .iter()
+        .filter(|(_, r)| r.started_ms >= since && r.started_ms <= now)
     {
         let jobs = || run.jobs.values();
         let mut counts = CiRunCounts::default();
@@ -1527,6 +1565,16 @@ pub fn daily(
             }
         }
         let day = local_day(run.started_ms);
+        *repos.entry(day).or_default().entry(repo).or_default() += 1;
+        if let Some(entry) = breakdown.iter_mut().find(|d| d.day_start_ms == day) {
+            for job in jobs() {
+                match job.kind.as_str() {
+                    "self_hosted" => entry.jobs_self_hosted += 1,
+                    "github_hosted" => entry.jobs_github_hosted += 1,
+                    _ => entry.jobs_other += 1,
+                }
+            }
+        }
         for target in days
             .iter_mut()
             .filter(|d| d.day_start_ms == day)
@@ -1544,6 +1592,20 @@ pub fn daily(
     for day in &mut days {
         day.pass_rate = day.counts.pass_rate();
     }
+    for day in &mut breakdown {
+        let mut busiest: Vec<CiRepoRuns> = repos
+            .remove(&day.day_start_ms)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(repo, runs)| CiRepoRuns {
+                repo: repo.into(),
+                runs,
+            })
+            .collect();
+        busiest.sort_by(|a, b| b.runs.cmp(&a.runs).then_with(|| a.repo.cmp(&b.repo)));
+        busiest.truncate(3);
+        day.top_repos = busiest;
+    }
     Ok(CiDaily {
         range: range.into(),
         since_ms: since,
@@ -1552,6 +1614,7 @@ pub fn daily(
         pass_rate: totals.pass_rate(),
         totals,
         days,
+        breakdown,
     })
 }
 
@@ -2050,6 +2113,62 @@ mod tests {
             &[],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn daily_names_the_busiest_repos_and_where_jobs_ran() {
+        let mut db = db();
+        let mut jobs = vec![];
+        let mut add = |id: i64, run: i64, repo: &str, kind: &str, conclusion: Option<&str>| {
+            jobs.push(CiJob {
+                id,
+                run_id: run,
+                repo: repo.into(),
+                name: Some(format!("job{id}")),
+                status: "completed".into(),
+                conclusion: conclusion.map(Into::into),
+                labels: vec![],
+                runner_kind: kind.into(),
+                created_ms: Some(T0 - 60 * MIN),
+                started_ms: Some(T0 - 60 * MIN),
+                completed_ms: Some(T0 - 59 * MIN),
+                ..Default::default()
+            });
+        };
+        // factory: 3 runs, one with a GitHub-hosted job beside a self-hosted one. wingman:
+        // 2 runs. zeta and ad-engine: 1 each, so the third place goes to ad-engine by name.
+        add(1, 1, "factory", "self_hosted", Some("success"));
+        add(2, 1, "factory", "github_hosted", Some("success"));
+        add(3, 2, "factory", "self_hosted", Some("failure"));
+        add(4, 3, "factory", "unknown", Some("skipped"));
+        add(5, 4, "wingman", "github_hosted", Some("success"));
+        add(6, 5, "wingman", "github_hosted", Some("success"));
+        add(7, 6, "zeta", "self_hosted", Some("success"));
+        add(8, 7, "ad-engine", "self_hosted", Some("success"));
+        record(&mut db, &snapshot(T0, jobs)).unwrap();
+        let week = daily(&db, "7d", T0 - 7 * DAY_MS, T0, 0).unwrap();
+        assert_eq!(week.breakdown.len(), week.days.len());
+        let today = week.breakdown.last().unwrap();
+        assert_eq!(today.day_start_ms, week.days.last().unwrap().day_start_ms);
+        let top: Vec<_> = today
+            .top_repos
+            .iter()
+            .map(|r| (r.repo.as_str(), r.runs))
+            .collect();
+        assert_eq!(top, [("factory", 3), ("wingman", 2), ("ad-engine", 1)]);
+        assert_eq!(
+            (
+                today.jobs_self_hosted,
+                today.jobs_github_hosted,
+                today.jobs_other
+            ),
+            (4, 3, 1)
+        );
+        assert!(
+            week.breakdown[..week.breakdown.len() - 1]
+                .iter()
+                .all(|d| d.top_repos.is_empty() && d.jobs_self_hosted == 0)
+        );
     }
 
     #[test]

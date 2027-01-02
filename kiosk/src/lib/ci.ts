@@ -246,13 +246,53 @@ export function runsToday(daily: CiDaily | null | undefined, now: number) {
  * Runs per local day, oldest first: today and the 6 (or 29) days before it. The summary's
  * 168 h (720 h) window also reaches into part of one more day, which the chart leaves out.
  */
-export const runsPerDay = (daily: CiDaily | null | undefined) =>
-  (daily?.days ?? []).slice(daily?.range === "30d" ? -30 : -7).map((day) => ({
-    day: day.day_start_ms,
-    passed: day.success,
-    failed: day.failure,
-    other: day.cancelled + day.skipped,
-  }));
+export function runsPerDay(daily: CiDaily | null | undefined) {
+  const breakdown = new Map((daily?.breakdown ?? []).map((b) => [b.day_start_ms, b]));
+  return (daily?.days ?? []).slice(daily?.range === "30d" ? -30 : -7).map((day) => {
+    const more = breakdown.get(day.day_start_ms);
+    return {
+      day: day.day_start_ms,
+      passed: day.success,
+      failed: day.failure,
+      skipped: day.skipped,
+      cancelled: day.cancelled,
+      unfinished: day.unfinished,
+      passRate: day.pass_rate,
+      topRepos: more?.top_repos ?? [],
+      // An older factory-api sends no breakdown: the tooltip then leaves these lines out.
+      jobs: more ? { ours: more.jobs_self_hosted, github: more.jobs_github_hosted } : null,
+    };
+  });
+}
+
+/**
+ * A day's tooltip: its full date, then the total, each result, the pass rate, the busiest
+ * repositories and where its jobs ran, each as one line.
+ */
+export function dayDetails(day: ReturnType<typeof runsPerDay>[number]) {
+  const finished = day.passed + day.failed + day.skipped + day.cancelled;
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const lines = [
+    `${plural(finished, "run")}${day.unfinished ? ` · ${day.unfinished} still running` : ""}`,
+    `${day.passed} passed · ${day.failed} failed · ${day.skipped} skipped · ${day.cancelled} cancelled`,
+    day.passRate != null
+      ? `Pass rate ${Math.round(day.passRate)}%`
+      : "No pass rate: none passed or failed",
+  ];
+  if (day.topRepos.length)
+    lines.push(`Busiest: ${day.topRepos.map((repo) => `${repo.repo} (${repo.runs})`).join(", ")}`);
+  if (day.jobs && day.jobs.ours + day.jobs.github > 0)
+    lines.push(`Jobs: ${day.jobs.ours} on our machines · ${day.jobs.github} on GitHub-hosted`);
+  return {
+    title: new Date(day.day).toLocaleDateString("en-US", {
+      weekday: "long",
+      month: "long",
+      day: "numeric",
+      year: "numeric",
+    }),
+    lines,
+  };
+}
 
 /** Linux slots short, or no Mac mini online, this long is Degraded (the Slack alerts' 15 min). */
 export const SHORT_MS = 15 * 60_000;
