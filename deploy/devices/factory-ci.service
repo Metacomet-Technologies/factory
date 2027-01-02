@@ -10,5 +10,9 @@ TimeoutStartSec=55
 # writes its lock files under the runner's home and runtime directory.
 ProtectSystem=strict
 ReadWritePaths=/var/lib/factory-devices -/var/lib/gha-runner -/run/user
-PrivateTmp=yes
+# No PrivateTmp: the first podman call after boot starts gha-runner's pause process,
+# and every later podman call, the job containers included, joins its mount namespace.
+# A private /tmp is deleted when this oneshot exits, and pasta then cannot start
+# (Jan 2, 2027: 1,565 dead runner registrations). docs/linux-runner.md#jan-2-2027-re-registration-loop
+PrivateTmp=no
 UMask=0027

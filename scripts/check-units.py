@@ -15,6 +15,26 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def check_runner_podman_tmp(source, text):
+    """A unit that runs gha-runner's rootless podman must keep the host /tmp.
+
+    The first podman call after boot starts gha-runner's pause process, and every later call,
+    job containers included, joins its mount namespace. A PrivateTmp /tmp is deleted when its
+    unit stops, and pasta then fails every job container (docs/linux-runner.md).
+    """
+    scripts = set()
+    for executable in re.findall(r"^Exec\w+=([^\n]+)", text, re.M):
+        for word in shlex.split(executable):
+            path = Path(word.lstrip("-+!:@"))
+            if path.is_absolute() and path.name:
+                scripts.update(p for p in (ROOT / "deploy").rglob(path.name) if p.is_file())
+    if not any("gha-runner" in p.read_text(errors="replace") and "podman" in p.read_text(errors="replace") for p in scripts):
+        return
+    values = re.findall(r"^PrivateTmp=(\S*)", text, re.M)
+    if values and values[-1].lower() not in ("no", "false", "0", "off"):
+        raise SystemExit(f"{source}: runs gha-runner's podman, so it must set PrivateTmp=no, not PrivateTmp={values[-1]}")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="factory-units-") as directory:
         root = Path(directory)
@@ -32,6 +52,7 @@ def main():
                 text = text.replace(token, value)
             if re.search(r"@[A-Z_]+@", text):
                 raise ValueError(f"Unrendered unit placeholder: {source}")
+            check_runner_podman_tmp(source.relative_to(ROOT), text)
             (units / name).write_text(text)
             names.append(name)
             for executable in re.findall(r"^Exec\w+=([^\n]+)", text, re.M):
