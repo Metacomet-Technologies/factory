@@ -127,6 +127,81 @@ fn slack_escape(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// What an action does, in words: "a quick battery test", "a power cycle".
+fn action_words(action: Option<&str>) -> String {
+    match action {
+        Some("test.quick") => "a quick battery test".into(),
+        Some("test.stop") => "stopping the battery test".into(),
+        Some("beeper.enable") => "turning the beeper on".into(),
+        Some("beeper.disable") => "turning the beeper off".into(),
+        Some("beeper.mute") => "muting the beeper".into(),
+        Some("shutdown.stop") => "cancelling a UPS shutdown".into(),
+        Some("power.cycle") => "a power cycle of the factory".into(),
+        Some("power.off_stay") => "powering the factory off".into(),
+        Some(setting) if SETTINGS.contains(&setting) => format!("changing {setting}"),
+        Some(other) => other.into(),
+        None => "a UPS control request".into(),
+    }
+}
+
+/// Title, impact and next step of a UPS control audit notice (docs/ups.md, "UPS
+/// control Slack severity"). The style comes from the same audit fields.
+fn notice_copy(row: &store::Row) -> (String, String, &'static str) {
+    let what = action_words(row.action.as_deref());
+    if row.event == "guard-deny" {
+        return (
+            "UPS control blocked an untrusted request".into(),
+            "Nothing on the UPS changed; the request came from a login or peer that may not control it.".into(),
+            "If that wasn't you, check the login below on the UPS page audit log.",
+        );
+    }
+    if row.result == "outcome unknown (dispatching)" {
+        return (
+            format!("UPS command outcome unknown: {what}"),
+            "The command was sent but no result came back, so it may or may not have run.".into(),
+            "Check the UPS page before retrying; never repeat it blindly.",
+        );
+    }
+    if row.executed {
+        return (
+            format!("UPS ran {what}"),
+            "The UPS confirmed the command.".into(),
+            "Nothing to do; the UPS page shows the result.",
+        );
+    }
+    if row.event == "dispatch" && row.action.as_deref() == Some("power.cycle") {
+        return (
+            "Factory power cycle requested".into(),
+            "factory-gpu shuts down cleanly and the UPS cycles power; expect 5 to 15 min of downtime.".into(),
+            "Wait for it to come back; check the PiKVM if it's not back in 20 min.",
+        );
+    }
+    if row.event == "dispatch" {
+        return (
+            format!("UPS accepted {what}"),
+            "The UPS accepted the command but hasn't confirmed it finished.".into(),
+            "Check the UPS page for the outcome.",
+        );
+    }
+    if row.event == "refuse" {
+        return (
+            format!("UPS didn't run {what}"),
+            "The command didn't run, or hasn't confirmed it did; the result below says which."
+                .into(),
+            if row.login.as_deref() == Some("scheduled") {
+                "The monthly test tries again next month; check the UPS page if it keeps failing."
+            } else {
+                "Read the result below; don't retry it automatically."
+            },
+        );
+    }
+    (
+        format!("UPS control: {what}"),
+        "Recorded in the UPS audit log.".into(),
+        "Nothing to do.",
+    )
+}
+
 fn tier(action: &str) -> &'static str {
     if action.starts_with("power.") {
         "power"
@@ -718,9 +793,9 @@ impl Control {
             } else if row.executed {
                 ("✅", "#7ee081")
             } else {
-                ("ℹ️", "#728894")
+                ("ℹ️", "#3154d5")
             };
-            let event = slack_escape(&row.event);
+            let (title, impact, next) = notice_copy(&row);
             let fields: Vec<_> = [
                 ("Login", Some(row.login.as_deref().unwrap_or("unidentified"))),
                 ("Action", Some(row.action.as_deref().unwrap_or("identity guard"))),
@@ -734,20 +809,26 @@ impl Control {
             })
             .collect();
             let context = format!(
-                "{} · audit #{} · <!date^{}^{{date_short_pretty}} {{time}}|{} UTC> · <https://factory-gpu.bearded-pompano.ts.net/ups|Open UPS page>",
+                "{} · audit #{} · <!date^{}^{{date_short_pretty}} {{time}}|{} UTC>",
                 slack_escape(&self.config.hostname),
                 row.id,
                 row.ts_ms / 1000,
                 slack_escape(&timestamp),
             );
+            let (title, impact, next) = (
+                slack_escape(&title),
+                slack_escape(&impact),
+                slack_escape(next),
+            );
             let payload = json!({
                 "channel":"C0C9N9HCRG8",
-                "text":format!("{emoji} UPS {event}"),
+                "text":format!("{emoji} {title}. {impact}"),
                 "unfurl_links":false,
                 "unfurl_media":false,
                 "attachments":[{"color":color,"blocks":[
-                    {"type":"section","text":{"type":"mrkdwn","verbatim":true,"text":format!("*UPS {event}*")}},
+                    {"type":"section","text":{"type":"mrkdwn","verbatim":true,"text":format!("*{title}*\n{impact}\n*Next:* {next}")}},
                     {"type":"section","fields":fields},
+                    {"type":"actions","elements":[{"type":"button","action_id":"open_0","text":{"type":"plain_text","text":"Open UPS page","emoji":true},"url":"https://factory-gpu.bearded-pompano.ts.net/ups"}]},
                     {"type":"context","elements":[{"type":"mrkdwn","verbatim":true,"text":context}]}
                 ]}]
             });

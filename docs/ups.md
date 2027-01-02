@@ -289,10 +289,13 @@ duplicate a post. Unknown dispatches are reported after 30 seconds.
 
 ### UPS control Slack severity
 
-MET-253 uses the [shared Slack Block Kit contract](alerts.md#shared-slack-block-kit-contract-met-253).
-The title is `UPS <event>`. Fields contain login, action, optional value and old
-value, and result. The context identifies the node and `audit #<id>`, uses the
-audit timestamp, and links to `/ups`.
+Audit notices use the [Slack message contract](alerts.md#slack-message-contract).
+The title says what happened in words, such as "UPS control blocked an untrusted
+request", "UPS ran a quick battery test", "Factory power cycle requested" or "UPS
+didn't run a quick battery test", followed by one impact sentence and a next step.
+Fields contain login, action, optional value and old value, and result. One button
+opens `/ups`. The context identifies the node and `audit #<id>` and uses the audit
+timestamp.
 
 `ups-control/src/lib.rs` chooses the style in this order:
 

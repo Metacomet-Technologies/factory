@@ -3,7 +3,7 @@
 
 factory-api evaluates every other alert, but it runs on factory-gpu and cannot
 report that node going down. A systemd timer runs this once a minute: after
-five consecutive failed health checks it posts "factory-gpu unreachable" to
+five consecutive failed health checks it posts "GPU server is unreachable" to
 Slack, and on the next success it posts a recovery threaded under that alert.
 Recovery replies and resolved parent updates retry independently from persisted
 outboxes. State survives runs in $FACTORY_WATCHDOG_STATE. The bot token comes from the
@@ -82,24 +82,48 @@ def escape(value):
     return str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def message(title, fields, now_ms, severity, suffix=""):
+PIKVM_URL = "https://factory-kvm.bearded-pompano.ts.net"
+FALLBACK_URL = "https://factory-ci-fallback.metacomet.workers.dev/status"
+TITLE = "GPU server is unreachable"
+IMPACT = ("CI Linux jobs and local LLM requests will fail until it's back, and factory-api "
+          "can't send alerts meanwhile; the fallback moves CI to GitHub after ~10 min.")
+NEXT = "Usually a power or network blip. Check the PiKVM if it's not back in 10 min."
+BUTTONS = [("Open PiKVM", PIKVM_URL), ("CI fallback status", FALLBACK_URL),
+           ("Open GPU server", DASHBOARD_URL + "/devices/factory-gpu")]
+
+
+def slack_date(ms):
+    seconds = ms // 1000
+    utc = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(seconds))
+    return f"<!date^{seconds}^{{date_short_pretty}} {{time}}|{utc}>"
+
+
+def message(title, impact, fields, now_ms, severity, suffix="", next_step=None, buttons=BUTTONS):
+    """The shared Slack contract (docs/alerts.md): the title, impact and next step first,
+    then at most 6 fields (an int value is a time in ms, shown as a Slack date), at most
+    3 link buttons and the context line."""
     colors = {"critical": "#ff6a4f", "warning": "#ffd447",
-              "resolved": "#7ee081", "neutral": "#728894"}
+              "resolved": "#7ee081", "neutral": "#3154d5"}
     emojis = {"critical": ":rotating_light:", "warning": ":warning:",
               "resolved": ":white_check_mark:", "neutral": ":information_source:"}
-    blocks = [{"type": "section", "text": {"type": "mrkdwn", "verbatim": True,
-                                          "text": f"*{escape(title)}*"}}]
+    lead = f"*{escape(title)}*\n{escape(impact)}"
+    if next_step:
+        lead += f"\n*Next:* {escape(next_step)}"
+    blocks = [{"type": "section", "text": {"type": "mrkdwn", "verbatim": True, "text": lead}}]
     if fields:
         blocks.append({"type": "section", "fields": [
-            {"type": "mrkdwn", "verbatim": True, "text": f"*{escape(label)}*\n{escape(value)}"}
-            for label, value in fields[:10]]})
-    seconds = now_ms // 1000
-    utc = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(seconds))
-    context = (f"factory-gpu · watchdog · <!date^{seconds}^{{date_short_pretty}} {{time}}|{utc}>"
-               f" · <{DASHBOARD_URL}/devices/factory-gpu|Open devices page>{escape(suffix)}")
+            {"type": "mrkdwn", "verbatim": True, "text": f"*{escape(label)}*\n"
+             + (slack_date(value) if isinstance(value, int) else escape(value))}
+            for label, value in fields[:6]]})
+    if buttons:
+        blocks.append({"type": "actions", "elements": [
+            {"type": "button", "action_id": f"open_{index}",
+             "text": {"type": "plain_text", "text": label, "emoji": True}, "url": url}
+            for index, (label, url) in enumerate(buttons[:3])]})
+    context = f"factory-gpu · watchdog · {slack_date(now_ms)}{escape(suffix)}"
     blocks.append({"type": "context", "elements": [
         {"type": "mrkdwn", "verbatim": True, "text": context}]})
-    return {"text": f"{emojis[severity]} {escape(title)}",
+    return {"text": f"{emojis[severity]} {escape(title)}. {escape(impact)}",
             "attachments": [{"color": colors[severity], "blocks": blocks}],
             "unfurl_links": False, "unfurl_media": False}
 
@@ -192,7 +216,7 @@ def run(env=None, now_ms=None, clock=clock_synchronized):
         # Older state stored neither the channel nor the opening field snapshot.
         opened.setdefault("channel", setting(env, "FACTORY_ALERTS_CHANNEL"))
         opened.setdefault("fields", [("Failed checks", str(state["failures"])),
-                                     ("Checking node", "factory-console"),
+                                     ("Checked from", "factory-console"),
                                      ("Detail", opened["detail"])])
     if ok:
         if state["failures"]:
@@ -203,12 +227,12 @@ def run(env=None, now_ms=None, clock=clock_synchronized):
                 log("Alert cleared; it was never posted, so no recovery is posted")
             else:
                 duration = minutes(now_ms - opened["opened_at_ms"])
-                reply = message(f"Resolved after {duration}: factory-gpu unreachable",
-                                [("Checking node", "factory-console"), ("Detail", detail)],
-                                now_ms, "resolved")
+                started = opened.get("since_ms", opened["opened_at_ms"])
+                reply = message(f"Back to normal after {duration}", f"Cleared: {TITLE}.",
+                                [("Started", started), ("Detail", detail)], now_ms, "resolved")
                 reply.update(channel=opened["channel"], thread_ts=opened["ts"])
-                update = message("Resolved: factory-gpu unreachable", opened["fields"],
-                                 opened["opened_at_ms"], "resolved",
+                update = message(f"Resolved: {TITLE}", f"Back to normal after {duration}.",
+                                 opened["fields"], opened["opened_at_ms"], "resolved",
                                  f" · resolved after {duration}")
                 update.update(channel=opened["channel"], ts=opened["ts"])
                 state.setdefault("replies", []).append({"body": reply})
@@ -221,17 +245,19 @@ def run(env=None, now_ms=None, clock=clock_synchronized):
         state["failures"] += 1
         log(f"Health check failed ({state['failures']}/{threshold}): {detail}")
         if state["failures"] >= threshold and not opened:
+            # Checks run once a minute, so the first failure was (failures - 1) min ago.
+            since = now_ms - (state["failures"] - 1) * 60_000
             opened = state["open"] = {
-                "opened_at_ms": now_ms, "ts": None, "detail": detail,
+                "opened_at_ms": now_ms, "since_ms": since, "ts": None, "detail": detail,
                 "channel": setting(env, "FACTORY_ALERTS_CHANNEL"),
-                "fields": [("Failed checks", str(state["failures"])),
-                           ("Checking node", "factory-console"), ("Detail", detail)]}
+                "fields": [("Since", since), ("Failed checks", str(state["failures"])),
+                           ("Checked from", "factory-console"), ("Detail", detail)]}
         if opened and not opened.get("ts") and retry_ready(opened, now_ms):
             if token is None:
                 log("No Slack token; alert not posted")
             else:
-                body = message("factory-gpu unreachable", opened["fields"],
-                               opened["opened_at_ms"], "critical")
+                body = message(TITLE, IMPACT, opened["fields"], opened["opened_at_ms"],
+                               "critical", next_step=NEXT)
                 body["channel"] = opened["channel"]
                 save_state(path, state)
                 try:
@@ -256,16 +282,18 @@ def test_alert(env=None):
         return 1
     now_ms = int(time.time() * 1000)
     title = "factory-watchdog alert test"
-    fields = [("Checking node", "factory-console"), ("Detail", "No action needed")]
-    body = message(title, fields, now_ms, "neutral")
+    impact = "A test from factory-console; nothing is wrong."
+    fields = [("Sent from", "factory-console")]
+    body = message(title, impact, fields, now_ms, "neutral")
     body["channel"] = setting(env, "FACTORY_ALERTS_CHANNEL")
     result = slack(env, token, "chat.postMessage", body)
     channel = result.get("channel", body["channel"])
-    reply = message(f"Resolved after 0 min: {title}", [("Detail", "Test completed")],
-                    now_ms, "resolved")
+    reply = message("Back to normal after 0 min", f"Cleared: {title}.",
+                    [("Detail", "Test completed")], now_ms, "resolved")
     reply.update(channel=channel, thread_ts=result["ts"])
     slack(env, token, "chat.postMessage", reply)
-    update = message(f"Resolved: {title}", fields, now_ms, "resolved", " · resolved after 0 min")
+    update = message(f"Resolved: {title}", "Back to normal after 0 min.", fields, now_ms,
+                     "resolved", " · resolved after 0 min")
     update.update(channel=channel, ts=result["ts"])
     slack(env, token, "chat.update", update)
     log(f"Posted test alert ts={result['ts']} with a threaded reply and parent update")

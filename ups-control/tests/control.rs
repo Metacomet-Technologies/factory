@@ -300,17 +300,18 @@ async fn guard_notifications_have_complete_escaped_block_kit_payloads() {
             h.posts(),
             vec![json!({
                 "channel":"C0C9N9HCRG8",
-                "text":"🚨 UPS guard-deny",
+                "text":"🚨 UPS control blocked an untrusted request. Nothing on the UPS changed; the request came from a login or peer that may not control it.",
                 "unfurl_links":false,
                 "unfurl_media":false,
                 "attachments":[{"color":"#ff6a4f","blocks":[
-                    {"type":"section","text":{"type":"mrkdwn","verbatim":true,"text":"*UPS guard-deny*"}},
+                    {"type":"section","text":{"type":"mrkdwn","verbatim":true,"text":"*UPS control blocked an untrusted request*\nNothing on the UPS changed; the request came from a login or peer that may not control it.\n*Next:* If that wasn't you, check the login below on the UPS page audit log."}},
                     {"type":"section","fields":[
                         {"type":"mrkdwn","verbatim":true,"text":format!("*Login*\n{expected_login}")},
                         {"type":"mrkdwn","verbatim":true,"text":"*Action*\nidentity guard"},
                         {"type":"mrkdwn","verbatim":true,"text":"*Result*\nuntrusted peer or identity"}
                     ]},
-                    {"type":"context","elements":[{"type":"mrkdwn","verbatim":true,"text":"host&lt;&amp;&gt; · audit #1 · <!date^1709164800^{date_short_pretty} {time}|2024-02-29 00:00:00 UTC> · <https://factory-gpu.bearded-pompano.ts.net/ups|Open UPS page>"}]}
+                    {"type":"actions","elements":[{"type":"button","action_id":"open_0","text":{"type":"plain_text","text":"Open UPS page","emoji":true},"url":"https://factory-gpu.bearded-pompano.ts.net/ups"}]},
+                    {"type":"context","elements":[{"type":"mrkdwn","verbatim":true,"text":"host&lt;&amp;&gt; · audit #1 · <!date^1709164800^{date_short_pretty} {time}|2024-02-29 00:00:00 UTC>"}]}
                 ]}]
             })]
         );
@@ -344,11 +345,11 @@ async fn outbox_notifications_escape_all_values_and_classify_outcomes() {
         h.posts(),
         vec![json!({
             "channel":"C0C9N9HCRG8",
-            "text":"ℹ️ UPS request",
+            "text":"ℹ️ UPS control: action&lt;&amp;&gt;. Recorded in the UPS audit log.",
             "unfurl_links":false,
             "unfurl_media":false,
-            "attachments":[{"color":"#728894","blocks":[
-                {"type":"section","text":{"type":"mrkdwn","verbatim":true,"text":"*UPS request*"}},
+            "attachments":[{"color":"#3154d5","blocks":[
+                {"type":"section","text":{"type":"mrkdwn","verbatim":true,"text":"*UPS control: action&lt;&amp;&gt;*\nRecorded in the UPS audit log.\n*Next:* Nothing to do."}},
                 {"type":"section","fields":[
                     {"type":"mrkdwn","verbatim":true,"text":"*Login*\nlogin&lt;&amp;&gt;"},
                     {"type":"mrkdwn","verbatim":true,"text":"*Action*\naction&lt;&amp;&gt;"},
@@ -356,44 +357,75 @@ async fn outbox_notifications_escape_all_values_and_classify_outcomes() {
                     {"type":"mrkdwn","verbatim":true,"text":"*Old value*\nold&lt;&amp;&gt;"},
                     {"type":"mrkdwn","verbatim":true,"text":"*Result*\nresult&lt;&amp;&gt;"}
                 ]},
-                {"type":"context","elements":[{"type":"mrkdwn","verbatim":true,"text":"synthetic-host · audit #1 · <!date^1709164800^{date_short_pretty} {time}|2024-02-29 00:00:00 UTC> · <https://factory-gpu.bearded-pompano.ts.net/ups|Open UPS page>"}]}
+                {"type":"actions","elements":[{"type":"button","action_id":"open_0","text":{"type":"plain_text","text":"Open UPS page","emoji":true},"url":"https://factory-gpu.bearded-pompano.ts.net/ups"}]},
+                {"type":"context","elements":[{"type":"mrkdwn","verbatim":true,"text":"synthetic-host · audit #1 · <!date^1709164800^{date_short_pretty} {time}|2024-02-29 00:00:00 UTC>"}]}
             ]}]
         })]
     );
-    for (event, result, executed, color) in [
-        ("guard-deny", "untrusted peer or identity", false, "#ff6a4f"),
+    for (event, action, result, executed, color, title) in [
+        (
+            "guard-deny",
+            None,
+            "untrusted peer or identity",
+            false,
+            "#ff6a4f",
+            "UPS control blocked an untrusted request",
+        ),
         (
             "refuse",
+            Some("test.quick"),
             "scheduled test requires one hour uptime",
             false,
             "#ff6a4f",
+            "UPS didn't run a quick battery test",
         ),
         (
             "dispatch",
+            Some("power.cycle"),
             "outcome unknown (dispatching)",
             false,
             "#ff6a4f",
+            "UPS command outcome unknown: a power cycle of the factory",
         ),
         (
             "execute",
+            Some("beeper.mute"),
             "executed: driver tracking SUCCESS",
             true,
             "#7ee081",
+            "UPS ran muting the beeper",
         ),
         (
             "dispatch",
+            Some("power.cycle"),
             "FSD latch set; clean shutdown requested, physical completion unverified",
             false,
-            "#728894",
+            "#3154d5",
+            "Factory power cycle requested",
         ),
-        ("request", "requested", false, "#728894"),
-        ("confirm", "confirmed; ID consumed", false, "#728894"),
+        (
+            "request",
+            Some("test.quick"),
+            "requested",
+            false,
+            "#3154d5",
+            "UPS control: a quick battery test",
+        ),
+        (
+            "confirm",
+            Some("ups.delay.start"),
+            "confirmed; ID consumed",
+            false,
+            "#3154d5",
+            "UPS control: changing ups.delay.start",
+        ),
     ] {
         h.control
             .store
             .append(
                 factory_ups_control::store::Row {
                     event: event.into(),
+                    action: action.map(str::to_owned),
                     result: result.into(),
                     executed,
                     ..row.clone()
@@ -403,11 +435,11 @@ async fn outbox_notifications_escape_all_values_and_classify_outcomes() {
             .await
             .unwrap();
         h.flush_notifications().await.unwrap();
-        assert_eq!(
-            h.posts().last().unwrap()["attachments"][0]["color"],
-            color,
-            "{event}: {result}"
-        );
+        let post = h.posts().last().unwrap().clone();
+        assert_eq!(post["attachments"][0]["color"], color, "{event}: {result}");
+        let text = post["text"].as_str().unwrap();
+        assert!(text.contains(&format!(" {title}. ")), "{event}: {text}");
+        assert!(!text.contains("http"), "{event}: {text}");
     }
 }
 
@@ -565,7 +597,7 @@ async fn denial_flood_preserves_allowed_actions_and_aggregates_audit() {
     assert_eq!(
         posts
             .lines()
-            .filter(|line| line.contains("guard-deny"))
+            .filter(|line| line.contains("UPS control blocked an untrusted request"))
             .count(),
         1
     );
@@ -773,7 +805,7 @@ async fn power_preflight_rechecked_and_pending_survives_restart() {
     assert_eq!(result["tracking_status"], "FSD_SET");
     assert_eq!(
         h.posts().last().unwrap()["attachments"][0]["color"],
-        "#728894"
+        "#3154d5"
     );
     assert_eq!(
         h.received()

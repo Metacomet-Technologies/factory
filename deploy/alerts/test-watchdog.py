@@ -61,6 +61,14 @@ class Fake(BaseHTTPRequestHandler):
                          "ts": body.get("ts", f"1791900000.{len(Fake.posts):06}")})
 
 
+BUTTONS = [("Open PiKVM", "https://factory-kvm.bearded-pompano.ts.net"),
+           ("CI fallback status", "https://factory-ci-fallback.metacomet.workers.dev/status"),
+           ("Open GPU server", "https://factory-gpu.bearded-pompano.ts.net/devices/factory-gpu")]
+IMPACT = ("CI Linux jobs and local LLM requests will fail until it's back, and factory-api "
+          "can't send alerts meanwhile; the fallback moves CI to GitHub after ~10 min.")
+NEXT = "Usually a power or network blip. Check the PiKVM if it's not back in 10 min."
+
+
 class WatchdogTest(unittest.TestCase):
     def setUp(self):
         Fake.healthy, Fake.posts, Fake.slack_fail = True, [], 0
@@ -98,17 +106,26 @@ class WatchdogTest(unittest.TestCase):
         self.assertNotIn(TOKEN, output.getvalue())
         return output.getvalue()
 
-    def expected(self, title, fields, now_ms, color, emoji, suffix="", **routing):
-        utc = datetime.fromtimestamp(now_ms // 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        blocks = [{"type": "section", "text": {"type": "mrkdwn", "verbatim": True, "text": f"*{title}*"}}]
+    def date(self, ms):
+        utc = datetime.fromtimestamp(ms // 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        return f"<!date^{ms // 1000}^{{date_short_pretty}} {{time}}|{utc}>"
+
+    def expected(self, title, impact, fields, now_ms, color, emoji, suffix="", next_step=None,
+                 buttons=BUTTONS, **routing):
+        """Written out independently of watchdog.message; field values are already mrkdwn."""
+        lead = f"*{title}*\n{impact}" + (f"\n*Next:* {next_step}" if next_step else "")
+        blocks = [{"type": "section", "text": {"type": "mrkdwn", "verbatim": True, "text": lead}}]
         if fields:
             blocks.append({"type": "section", "fields": [
                 {"type": "mrkdwn", "verbatim": True, "text": f"*{label}*\n{value}"} for label, value in fields]})
+        if buttons:
+            blocks.append({"type": "actions", "elements": [
+                {"type": "button", "action_id": f"open_{i}",
+                 "text": {"type": "plain_text", "text": label, "emoji": True}, "url": url}
+                for i, (label, url) in enumerate(buttons)]})
         blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "verbatim": True, "text":
-            f"factory-gpu · watchdog · <!date^{now_ms // 1000}^{{date_short_pretty}} {{time}}|{utc}>"
-            " · <https://factory-gpu.bearded-pompano.ts.net/devices/factory-gpu|Open devices page>"
-            + suffix}]})
-        return {"channel": "C-test", "text": f"{emoji} {title}",
+            f"factory-gpu · watchdog · {self.date(now_ms)}" + suffix}]})
+        return {"channel": "C-test", "text": f"{emoji} {title}. {impact}",
                 "attachments": [{"color": color, "blocks": blocks}],
                 "unfurl_links": False, "unfurl_media": False, **routing}
 
@@ -126,9 +143,12 @@ class WatchdogTest(unittest.TestCase):
         for _ in range(10):
             self.run_once(False)
         self.assertEqual(len(Fake.posts), 1)
-        fields = [("Failed checks", "5"), ("Checking node", "factory-console"), ("Detail", "HTTP 503")]
+        first_failure = opened_at - 4 * MINUTE
+        fields = [("Since", self.date(first_failure)), ("Failed checks", "5"),
+                  ("Checked from", "factory-console"), ("Detail", "HTTP 503")]
         self.assertEqual(Fake.posts[0], self.expected(
-            "factory-gpu unreachable", fields, opened_at, "#ff6a4f", ":rotating_light:"))
+            "GPU server is unreachable", IMPACT, fields, opened_at, "#ff6a4f", ":rotating_light:",
+            next_step=NEXT))
         self.assertEqual(self.state.stat().st_mode & 0o777, 0o600)
         recovered_at = self.now
         self.env["FACTORY_ALERTS_CHANNEL"] = "C-changed"
@@ -136,12 +156,12 @@ class WatchdogTest(unittest.TestCase):
         self.run_once(True)
         self.assertEqual(len(Fake.posts), 3)
         self.assertEqual(Fake.posts[1], self.expected(
-            "Resolved after 11 min: factory-gpu unreachable",
-            [("Checking node", "factory-console"), ("Detail", "HTTP 200")],
+            "Back to normal after 11 min", "Cleared: GPU server is unreachable.",
+            [("Started", self.date(first_failure)), ("Detail", "HTTP 200")],
             recovered_at, "#7ee081", ":white_check_mark:", thread_ts="1791900000.000001"))
         self.assertEqual(Fake.posts[2], self.expected(
-            "Resolved: factory-gpu unreachable", fields, opened_at, "#7ee081", ":white_check_mark:",
-            " · resolved after 11 min", ts="1791900000.000001"))
+            "Resolved: GPU server is unreachable", "Back to normal after 11 min.", fields, opened_at,
+            "#7ee081", ":white_check_mark:", " · resolved after 11 min", ts="1791900000.000001"))
         self.assertEqual([method for method, _ in Fake.requests],
                          ["chat.postMessage", "chat.postMessage", "chat.update"])
         self.assertEqual(json.loads(self.state.read_text()),
@@ -181,13 +201,16 @@ class WatchdogTest(unittest.TestCase):
     def test_test_alert_posts_and_threads(self):
         with contextlib.redirect_stdout(io.StringIO()), patch.object(watchdog.time, "time", return_value=self.now / 1000):
             self.assertEqual(watchdog.test_alert(self.env), 0)
-        fields = [("Checking node", "factory-console"), ("Detail", "No action needed")]
+        fields = [("Sent from", "factory-console")]
         self.assertEqual(Fake.posts, [
-            self.expected("factory-watchdog alert test", fields, self.now, "#728894", ":information_source:"),
-            self.expected("Resolved after 0 min: factory-watchdog alert test", [("Detail", "Test completed")],
-                          self.now, "#7ee081", ":white_check_mark:", thread_ts="1791900000.000001"),
-            self.expected("Resolved: factory-watchdog alert test", fields, self.now, "#7ee081",
-                          ":white_check_mark:", " · resolved after 0 min", ts="1791900000.000001")])
+            self.expected("factory-watchdog alert test", "A test from factory-console; nothing is wrong.",
+                          fields, self.now, "#3154d5", ":information_source:"),
+            self.expected("Back to normal after 0 min", "Cleared: factory-watchdog alert test.",
+                          [("Detail", "Test completed")], self.now, "#7ee081", ":white_check_mark:",
+                          thread_ts="1791900000.000001"),
+            self.expected("Resolved: factory-watchdog alert test", "Back to normal after 0 min.", fields,
+                          self.now, "#7ee081", ":white_check_mark:", " · resolved after 0 min",
+                          ts="1791900000.000001")])
         self.assertEqual([method for method, _ in Fake.requests],
                          ["chat.postMessage", "chat.postMessage", "chat.update"])
 
@@ -197,14 +220,17 @@ class WatchdogTest(unittest.TestCase):
         for severity, color, emoji in [("critical", "#ff6a4f", ":rotating_light:"),
                                        ("warning", "#ffd447", ":warning:"),
                                        ("resolved", "#7ee081", ":white_check_mark:"),
-                                       ("neutral", "#728894", ":information_source:")]:
+                                       ("neutral", "#3154d5", ":information_source:")]:
             for count in (0, 1, 12):
-                body = watchdog.message(raw, [(raw, raw)] * count,
-                                        self.now, severity, " · " + raw)
+                body = watchdog.message(raw, raw, [(raw, raw)] * count,
+                                        self.now, severity, " · " + raw, next_step=raw)
                 body["channel"] = "C-test"
+                # At most 6 fields and 3 buttons; the fallback text carries no raw markup.
                 self.assertEqual(body, self.expected(
-                    escaped, [(escaped, escaped)] * min(count, 10),
-                    self.now, color, emoji, " · " + escaped))
+                    escaped, escaped, [(escaped, escaped)] * min(count, 6),
+                    self.now, color, emoji, " · " + escaped, next_step=escaped))
+        body = watchdog.message("t", "i", [], self.now, "critical", buttons=BUTTONS * 2)
+        self.assertEqual(len(body["attachments"][0]["blocks"][1]["elements"]), 3)
 
     def test_health_errors_are_escaped_on_open_and_resolution(self):
         with patch.object(watchdog, "check_health", return_value=(False, "TLS & <failed>")):
@@ -227,7 +253,7 @@ class WatchdogTest(unittest.TestCase):
         self.assertEqual(Fake.posts[1]["ts"], "old-ts")
         self.assertEqual(Fake.posts[1]["attachments"][0]["blocks"][1]["fields"], [
             {"type": "mrkdwn", "verbatim": True, "text": "*Failed checks*\n7"},
-            {"type": "mrkdwn", "verbatim": True, "text": "*Checking node*\nfactory-console"},
+            {"type": "mrkdwn", "verbatim": True, "text": "*Checked from*\nfactory-console"},
             {"type": "mrkdwn", "verbatim": True, "text": "*Detail*\nold &amp; &lt;error&gt;"}])
 
     def test_missing_token_keeps_resolution_outboxes(self):
