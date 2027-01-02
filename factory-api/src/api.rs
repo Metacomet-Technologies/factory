@@ -230,6 +230,7 @@ async fn dispatch(State(mut state): State<AppState>, request: Request<Body>) -> 
             | "/v1/ci"
             | "/v1/ci/history"
             | "/v1/ci/daily"
+            | "/v1/ci/capacity"
             | "/v1/deploys"
             | "/v1/pricing"
             | "/v1/pricing/refresh"
@@ -1718,7 +1719,16 @@ mod tests {
         assert_eq!(daily["utc_offset_minutes"], -300);
         assert!(daily["days"].as_array().is_some_and(|d| !d.is_empty()));
         assert!(daily["totals"]["runs"].as_i64().is_some());
+        // The recorded job ran on a factory-linux slot: capacity counts it as self-hosted.
+        let capacity = reqwest::get(format!("{url}/v1/ci/capacity?range=7d"))
+            .await
+            .unwrap();
+        assert_eq!(capacity.status(), StatusCode::OK);
+        let capacity = capacity.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(capacity["range"], "7d");
+        assert_eq!(capacity["totals"]["jobs_self_hosted"], 1);
         for bad in [
+            "/v1/ci/capacity?range=1h",
             "/v1/ci/daily?range=1h",
             "/v1/ci/daily?utc_offset_minutes=900",
             "/v1/ci/daily?utc_offset_minutes=east",
