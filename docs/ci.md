@@ -24,6 +24,8 @@ to GitHub-hosted runners.
   offline without one. Offline registrations of old ephemeral names stay in
   GitHub's list until GitHub prunes them: they are counted once ("not counted")
   and never as offline runners, on the page, the overview card and the alerts.
+  The slot supervisor, its units and its loop guard are in
+  [Linux runner](linux-runner.md).
 - **Mac mini**: `mac-mini` and `mac-mini-2`, one row each.
 - **black Mac**: `black-mac`, Devon's laptop, registers only while every Mac
   mini is busy or offline and the laptop is awake. Not registered is its normal
@@ -52,7 +54,9 @@ fallback". `LINUX_RUNNER` is read with the other repository variables every
    `/etc/factory-linux-runner` (`github-app.pem`, `github-app-id`,
    `github-app-installation-id`), exchanges it for an installation token each
    run, and makes GET requests only. It never uses gh CLI credentials or PATs
-   and never writes the token.
+   and never writes the token. Its podman calls run as gha-runner, and the
+   unit keeps the host `/tmp` (`PrivateTmp=no`): a private `/tmp` broke every
+   job container on Jan 2, 2027 ([Linux runner](linux-runner.md#jan-2-2027-re-registration-loop)).
 2. It writes `/var/lib/factory-devices/ci.json` (`root:factory-api 0640`,
    atomic rename) and keeps ETags, cached bodies and its request log in
    `ci-cache.json` (`root 0600`, no credentials).

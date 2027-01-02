@@ -47,6 +47,14 @@ MAX_AUTH_FAILURES = 3
 BACKOFF_START = 30
 BACKOFF_MAX = 900
 IDLE_RECHECK = 300
+# A job container that never ran a job is a host failure, not a job result: podman could
+# not create or stage it, or `podman start` failed fast with podman's own exit codes
+# (125 podman error, 126 cannot invoke, 127 not found). A job's result never becomes the
+# runner's exit code. After MAX_INFRA_FAILURES in a row the slot exits 1, which the unit's
+# RestartPreventExitStatus=1 keeps stopped, instead of registering a runner every 2 s.
+INFRA_RCS = {125, 126, 127}
+FAST_FAIL_S = 60
+MAX_INFRA_FAILURES = 5
 
 SLOT = "1"
 LABELS = [PRIMARY_LABEL, "factory-linux-php"]
@@ -86,6 +94,10 @@ def runner_gid():
     return pwd.getpwnam(RUNNER_USER).pw_gid
 
 
+def runner_runtime_dir():
+    return f"/run/user/{runner_uid()}"
+
+
 def runner_env():
     import pwd
     pw = pwd.getpwnam(RUNNER_USER)
@@ -110,6 +122,17 @@ class AuthError(Exception):
 
 class GroupError(Exception):
     pass
+
+
+class InfraError(Exception):
+    """The job container never ran a job."""
+
+
+def podman_error(e):
+    if isinstance(e, subprocess.CalledProcessError):
+        lines = (e.stderr or b"").decode(errors="replace").strip().splitlines()
+        return f"exit {e.returncode}" + (f": {lines[-1][:300]}" if lines else "")
+    return str(e)
 
 
 def b64url(data: bytes) -> str:
@@ -217,6 +240,18 @@ def generate_jit(token, name):
     return cfg, runner.get("id")
 
 
+def remove_runner(token, runner_id, name):
+    """Delete a registration whose container never ran, so dead runners do not pile up."""
+    if runner_id is None:
+        log(f"runner {name} has no id; cannot remove its registration")
+        return
+    try:
+        api("DELETE", f"/orgs/{ORG}/actions/runners/{runner_id}", token)
+        log(f"removed registration of runner {name} (id {runner_id})")
+    except Exception as e:
+        log(f"could not remove registration of runner {name} (id {runner_id}): {e}")
+
+
 def write_jit_file(cfg):
     os.makedirs(RUNTIME_DIR, mode=0o700, exist_ok=True)
     os.chmod(RUNTIME_DIR, 0o700)
@@ -231,7 +266,7 @@ def write_jit_file(cfg):
 def run_one_job(cfg, name):
     global current_container
     jit_path = write_jit_file(cfg)
-    staged_path = os.path.join(f"/run/user/{runner_uid()}", STAGED_PREFIX + secrets.token_hex(8))
+    staged_path = os.path.join(runner_runtime_dir(), STAGED_PREFIX + secrets.token_hex(8))
     job_dir = os.path.join(JOB_ROOT, name)
     created = False
     try:
@@ -260,16 +295,23 @@ def run_one_job(cfg, name):
         os.remove(jit_path)
         runner_podman(["cp", staged_path, f"{name}:/home/runner/.jitconfig"])
         os.remove(staged_path)
+        started = time.monotonic()
         proc = subprocess.Popen(
             ["runuser", "-u", RUNNER_USER, "--", "nice", "-n", NICE, "podman", "start", "--attach", name],
             env=runner_env(), cwd="/tmp")
         rc = proc.wait()
+        elapsed = time.monotonic() - started
         logs = runner_podman(["logs", name], check=False)
         for stream in (logs.stdout, logs.stderr):
             for line in stream.decode(errors="replace").splitlines():
                 log(f"[{name}] {line}")
-        log(f"job container {name} exited rc={rc}")
+        log(f"job container {name} exited rc={rc} after {elapsed:.0f}s")
+        if rc in INFRA_RCS and elapsed < FAST_FAIL_S:
+            raise InfraError(f"podman start exited rc={rc} after {elapsed:.0f}s; the container never ran a job")
         return rc
+    except (OSError, subprocess.CalledProcessError) as e:
+        # Everything that raises here runs before the job: create, staging, cp, or starting podman.
+        raise InfraError(f"could not start job container {name}: {podman_error(e)}") from e
     finally:
         for pth in (jit_path, staged_path):
             if pth and os.path.exists(pth):
@@ -295,7 +337,7 @@ def cleanup_orphans():
 
 
 def cleanup_staged():
-    d = f"/run/user/{runner_uid()}"
+    d = runner_runtime_dir()
     if os.path.isdir(d):
         for fn in os.listdir(d):
             if fn.startswith(STAGED_PREFIX):
@@ -344,6 +386,7 @@ def main():
     cleanup_staged()
     backoff = BACKOFF_START
     auth_failures = 0
+    infra_failures = 0
     while not stop_requested:
         if os.path.exists(DRAIN_FILE) or os.path.exists(SLOT_DRAIN_FILE):
             log(f"drain file present; not registering new runners")
@@ -365,9 +408,24 @@ def main():
             cfg, runner_id = generate_jit(token, name)
             log(f"registered ephemeral runner {name} (id {runner_id}) in group {GROUP_ID}; labels {LABELS}; caps cpus={CPUS} mem={MEMORY}; repos={len(repos)}")
             auth_failures = 0
-            backoff = BACKOFF_START
             run_one_job(cfg, name)
             cfg = None
+            # The container ran, so podman works; a failed job is the job's business.
+            infra_failures = 0
+            backoff = BACKOFF_START
+        except InfraError as e:
+            cfg = None
+            infra_failures += 1
+            log(f"infrastructure failure ({infra_failures}/{MAX_INFRA_FAILURES}): {e}")
+            remove_runner(token, runner_id, name)
+            if infra_failures >= MAX_INFRA_FAILURES:
+                log(f"job containers keep failing before any job runs; stopping this slot (exit 1, not restarted). "
+                    f"Repair {RUNNER_USER}'s podman, for example: runuser -u {RUNNER_USER} -- podman system migrate; "
+                    f"then: systemctl restart factory-linux-runner@{SLOT}")
+                return 1
+            log(f"backing off {backoff}s")
+            sleep_interruptible(backoff)
+            backoff = min(backoff * 2, BACKOFF_MAX)
         except AuthError as e:
             auth_failures += 1
             log(f"authorization error ({auth_failures}/{MAX_AUTH_FAILURES}): {e}")

@@ -10,5 +10,10 @@ factory-linux-runner (standby)
     /etc/factory-linux-runner/github-app.pem
   Without it the supervisor stays idle and registers nothing.
 - Drain: touch /var/lib/factory-linux-runner/drain  (stops new registrations between jobs)
+- Loop guard: a job container that never runs a job (podman create/cp fails, or podman start
+  exits 125/126/127 within 60 s) deletes its runner registration and backs off 30 s, doubling
+  to 900 s. After 5 in a row the slot exits 1 and stays stopped. Repair gha-runner's podman
+  (runuser -u gha-runner -- podman system migrate), then systemctl restart factory-linux-runner@N.
+  Source and incident notes: deploy/linux-runner and docs/linux-runner.md in the factory repo.
 - Image: localhost/factory-linux-runner:ubuntu24.04-r2.339.1
   digest sha256:c6b0a3dbe3fa6cb7b7d3eb54a9d96cebb20eea710d2928038dd207ff0f2d3db2
