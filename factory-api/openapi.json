@@ -464,6 +464,67 @@
         },
         "type": "object"
       },
+      "CiCapacity": {
+        "description": "`GET /v1/ci/capacity`: how busy the factory's runners were and how long jobs waited,\ncomputed from `ci.db`'s jobs (kept 400 days), so it survives restarts.",
+        "properties": {
+          "bucket_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "history_since_ms": {
+            "description": "The earliest job start `ci.db` holds; nothing before it is known.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "period_ms": {
+            "description": "3 600 000 (hours) for 24h, 86 400 000 (local days) otherwise.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "periods": {
+            "items": {
+              "$ref": "#/components/schemas/CiPeriod"
+            },
+            "type": "array"
+          },
+          "range": {
+            "type": "string"
+          },
+          "since_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/CiPeriod",
+            "description": "The whole window, `start_ms` at `since_ms`."
+          },
+          "utc_offset_minutes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "utilization": {
+            "description": "One point per bucket from the window's start (or history's), at most 360.",
+            "items": {
+              "$ref": "#/components/schemas/CiUtilizationPoint"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "range",
+          "since_ms",
+          "utc_offset_minutes",
+          "bucket_ms",
+          "utilization",
+          "period_ms",
+          "periods",
+          "totals"
+        ],
+        "type": "object"
+      },
       "CiCurrentJob": {
         "properties": {
           "job": {
@@ -591,6 +652,217 @@
           }
         ],
         "description": "One local calendar day of runs, by the day each run started."
+      },
+      "CiFallback": {
+        "description": "The factory-ci-fallback Worker's public `/status` (docs/ci-fallback.md), read by the\ncollector every poll; `state` and `check_failing` are judged by factory-api.",
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/CiAvailability",
+            "default": "unknown",
+            "description": "Whether the collector could read `/status` this poll."
+          },
+          "check_failing": {
+            "default": false,
+            "description": "The Worker's last check errored or is over 15 min old.",
+            "type": "boolean"
+          },
+          "detail": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dry_run": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "fallback_active": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "last_check_at_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_check_error": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_check_online": {
+            "default": null,
+            "description": "factory-linux runners online and registered at the last check.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_check_total": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_flip_at_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_flip_to": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "managed": {
+            "default": null,
+            "description": "Repositories whose LINUX_RUNNER the Worker manages.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mode": {
+            "default": null,
+            "description": "`self-hosted` or `hosted`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observed_at_ms": {
+            "default": null,
+            "description": "When the collector read `/status`.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "default": "",
+            "description": "`standby` (runners healthy, nothing moved), `active` (managed repositories run\nLinux jobs on GitHub-hosted runners), `dry_run` or `unknown` (unreadable or stale).",
+            "type": "string"
+          },
+          "switched_to_hosted": {
+            "default": null,
+            "description": "Managed repositories it switched to GitHub-hosted runners.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "url": {
+            "default": null,
+            "description": "The status URL the collector read, for links.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CiFleet": {
+        "description": "The runners as machines and slots: GitHub's list collapsed by slot, with stale offline\nregistrations of old ephemeral names left out of every count.",
+        "properties": {
+          "known": {
+            "default": false,
+            "description": "False when the runner list could not be read this poll: every count is unknown.",
+            "type": "boolean"
+          },
+          "linux": {
+            "default": [],
+            "description": "factory-gpu's slots, one per `factory-linux-runner@N` unit.",
+            "items": {
+              "$ref": "#/components/schemas/CiSlot"
+            },
+            "type": "array"
+          },
+          "linux_busy": {
+            "default": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "linux_online": {
+            "default": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "linux_short_since_ms": {
+            "default": null,
+            "description": "Since when fewer than every Linux slot has been online (alert after 15 min).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mac": {
+            "default": [],
+            "description": "factory-mac's Mac minis.",
+            "items": {
+              "$ref": "#/components/schemas/CiSlot"
+            },
+            "type": "array"
+          },
+          "mac_busy": {
+            "default": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "mac_none_since_ms": {
+            "default": null,
+            "description": "Since when no Mac mini has been online (alert after 15 min).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mac_online": {
+            "default": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "overflow": {
+            "default": [],
+            "description": "black-mac, registered only while every Mac mini is busy or offline.",
+            "items": {
+              "$ref": "#/components/schemas/CiSlot"
+            },
+            "type": "array"
+          },
+          "stale_registrations": {
+            "default": 0,
+            "description": "Offline registrations of old ephemeral Linux names GitHub has not pruned yet.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
       },
       "CiHistory": {
         "description": "`GET /v1/ci/history`.",
@@ -790,6 +1062,157 @@
           "blacksmith_ms",
           "unknown_ms"
         ],
+        "type": "object"
+      },
+      "CiPeriod": {
+        "description": "Jobs that started in one hour (24 h) or local day (7 and 30 days), by where they ran,\nand how long they waited from created to started.",
+        "properties": {
+          "hosted_wait_median_ms": {
+            "description": "GitHub-hosted jobs' median wait.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "jobs_github_hosted": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "jobs_other": {
+            "description": "Blacksmith and jobs whose runner is unknown.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "jobs_self_hosted": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "start_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "wait_median_ms": {
+            "description": "Self-hosted jobs' wait, median and 95th percentile (nearest rank).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "wait_p95_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "start_ms",
+          "jobs_self_hosted",
+          "jobs_github_hosted",
+          "jobs_other"
+        ],
+        "type": "object"
+      },
+      "CiPlacement": {
+        "description": "Where a repository's jobs run now, from the latest run of each of its workflows.",
+        "properties": {
+          "fallback_switched": {
+            "default": false,
+            "description": "The fallback is active and this repository's LINUX_RUNNER is ubuntu-latest: it moved.",
+            "type": "boolean"
+          },
+          "last_run_conclusion": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_run_created_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_run_id": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_run_runners": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/CiRunnerRef"
+            },
+            "type": "array"
+          },
+          "last_run_status": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_run_url": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_run_workflow": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parts": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/CiPlacementPart"
+            },
+            "type": "array"
+          },
+          "runs_on": {
+            "default": "",
+            "description": "`our_linux`, `our_mac`, `ours` (both), `github`, `mixed` or `unknown`.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "CiPlacementPart": {
+        "description": "Where a job of the repository's latest run of a workflow ran.",
+        "properties": {
+          "job": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "default": "",
+            "description": "`linux` (factory-gpu), `mac` (a Mac mini or black-mac), `github` or `other`.",
+            "type": "string"
+          },
+          "workflow": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "CiPodman": {
@@ -1167,6 +1590,22 @@
           "name": {
             "default": "",
             "type": "string"
+          },
+          "placement": {
+            "$ref": "#/components/schemas/CiPlacement",
+            "default": {
+              "fallback_switched": false,
+              "last_run_conclusion": null,
+              "last_run_created_ms": null,
+              "last_run_id": null,
+              "last_run_runners": [],
+              "last_run_status": null,
+              "last_run_url": null,
+              "last_run_workflow": null,
+              "parts": [],
+              "runs_on": ""
+            },
+            "description": "Filled by factory-api from the snapshot's jobs."
           },
           "private": {
             "default": false,
@@ -1781,6 +2220,39 @@
           }
         ]
       },
+      "CiRunnerRef": {
+        "description": "A runner a job used, placed on a factory machine when it is one.",
+        "properties": {
+          "host": {
+            "default": null,
+            "description": "`factory-linux`, `factory-mac`, `black-mac`, or null for GitHub-hosted and others.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "default": "",
+            "description": "`self_hosted`, `github_hosted`, `blacksmith` or `unknown`.",
+            "type": "string"
+          },
+          "name": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slot": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "CiRunners": {
         "allOf": [
           {
@@ -1874,6 +2346,69 @@
         },
         "type": "object"
       },
+      "CiSlot": {
+        "description": "One place a job can run: a factory-gpu Linux slot, a Mac mini, or the black-mac overflow.",
+        "properties": {
+          "current_job": {
+            "default": null,
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CiCurrentJob"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "detail": {
+            "default": null,
+            "description": "Why an offline slot is offline, in words.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host": {
+            "default": "",
+            "description": "`factory-linux`, `factory-mac` or `black-mac`.",
+            "type": "string"
+          },
+          "runner_name": {
+            "default": null,
+            "description": "The registration GitHub lists for it now (an ephemeral name changes every job).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slot": {
+            "default": "",
+            "description": "`1`…`4` for factory-gpu, the runner name for a Mac.",
+            "type": "string"
+          },
+          "state": {
+            "default": "",
+            "description": "`busy`, `idle`, `offline`, or `standby` (black-mac not registered, its normal state).",
+            "type": "string"
+          },
+          "unit": {
+            "default": null,
+            "description": "factory-gpu's systemd unit for the slot.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unit_active_state": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "CiUnit": {
         "description": "One factory-gpu runner unit: systemd from the collector, status from host monitoring.",
         "properties": {
@@ -1888,7 +2423,22 @@
             "$ref": "#/components/schemas/CiAvailability",
             "default": "unknown"
           },
+          "cpus": {
+            "default": null,
+            "description": "A factory-gpu slot's job container limits: RUNNER_CPUS and RUNNER_MEMORY (`6g`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "detail": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "memory": {
             "default": null,
             "type": [
               "string",
@@ -2002,6 +2552,37 @@
         ],
         "type": "object"
       },
+      "CiUtilizationPoint": {
+        "description": "Busy factory slots over one bucket: job time divided by the bucket's length, so 1.5\nmeans one and a half slots busy on average.",
+        "properties": {
+          "linux_busy": {
+            "description": "factory-gpu's Linux slots.",
+            "format": "double",
+            "type": "number"
+          },
+          "mac_busy": {
+            "description": "factory-mac's Mac minis.",
+            "format": "double",
+            "type": "number"
+          },
+          "overflow_busy": {
+            "description": "black-mac.",
+            "format": "double",
+            "type": "number"
+          },
+          "ts_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ts_ms",
+          "linux_busy",
+          "mac_busy",
+          "overflow_busy"
+        ],
+        "type": "object"
+      },
       "CiVariables": {
         "allOf": [
           {
@@ -2058,6 +2639,14 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "fallback": {
+            "$ref": "#/components/schemas/CiFallback",
+            "description": "The GitHub-hosted safety net for factory-linux. Always sent; optional for older servers."
+          },
+          "fleet": {
+            "$ref": "#/components/schemas/CiFleet",
+            "description": "The runners as factory machines and slots. Always sent; optional for older servers."
           },
           "github_observed_at_ms": {
             "description": "When GitHub was last read (older than `observed_at_ms` while backing off).",
@@ -8472,6 +9061,66 @@
           }
         },
         "summary": "Runners, runner groups, the job queue, recent runs, routing, billing or computed\njob minutes, and factory-gpu's runner units and job containers, from the latest\nsnapshot of the root CI collector. Each section carries its availability and, when\nGitHub refuses it, the GitHub App permission it needs.",
+        "tags": []
+      }
+    },
+    "/v1/ci/capacity": {
+      "get": {
+        "operationId": "ci_capacity",
+        "parameters": [
+          {
+            "description": "24h, 7d (default) or 30d, ending now",
+            "in": "query",
+            "name": "range",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Local time's offset from UTC for hour and day boundaries, -840 to 840 (default 0, UTC)",
+            "in": "query",
+            "name": "utc_offset_minutes",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CiCapacity"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "How busy factory-gpu's Linux slots and factory-mac's Mac minis were (average busy slots\nper bucket), and per hour (24h) or local day (7d, 30d) the jobs by where they ran and\ntheir wait from created to started (self-hosted median and p95, GitHub-hosted median).\nComputed from `ci.db`'s jobs, back to `history_since_ms`.",
         "tags": []
       }
     },

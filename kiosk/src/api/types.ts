@@ -60,6 +60,13 @@ export type CiMinutes = components["schemas"]["CiMinutes"];
 export type CiHistory = components["schemas"]["CiHistory"];
 export type CiDaily = components["schemas"]["CiDaily"];
 export type CiJobWindow = components["schemas"]["CiJobWindow"];
+export type CiFleet = components["schemas"]["CiFleet"];
+export type CiUnit = components["schemas"]["CiUnit"];
+export type CiSlot = components["schemas"]["CiSlot"];
+export type CiFallback = components["schemas"]["CiFallback"];
+export type CiPlacement = components["schemas"]["CiPlacement"];
+export type CiRunnerRef = components["schemas"]["CiRunnerRef"];
+export type CiCapacity = components["schemas"]["CiCapacity"];
 export type CiRange = "1h" | "24h" | "7d" | "30d";
 
 // OpenAPI exposes an untyped SSE envelope. Payloads still come from its schemas;

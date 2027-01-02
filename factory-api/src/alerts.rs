@@ -126,9 +126,18 @@ const SOURCES: [&str; 15] = [
     "retention",
     "ci",
 ];
-/// The only CI alert: a job queued over 15 min while a matching self-hosted runner is
-/// online and idle. Failures, offline runners and everything else on /ci are display only.
+/// CI alerts. Everything else on /ci (failures, black-mac absent, stale registrations) is
+/// display only. Stuck: a job queued over 15 min while a matching self-hosted runner is
+/// online and idle.
 const CI_STUCK: &str = "ci:stuck_queue";
+/// Fewer than every factory-gpu Linux slot online for 15 min.
+const CI_LINUX_SLOTS: &str = "ci:linux_slots";
+/// No Mac mini online for 15 min.
+const CI_MAC_OFFLINE: &str = "ci:mac_offline";
+/// factory-ci-fallback moved the managed repositories' Linux jobs to GitHub-hosted runners.
+const CI_FALLBACK_ACTIVE: &str = "ci:fallback_active";
+/// factory-ci-fallback's last check errored or is over 15 min old.
+const CI_FALLBACK_CHECK: &str = "ci:fallback_check";
 const NETWORK_DOWN_MS: i64 = 2 * 60_000;
 const NETWORK_SPEED_TESTS: usize = crate::network_history::ALERT_SPEED_TESTS as usize;
 const DEVICE_STALE_MS: i64 = 120_000;
@@ -657,7 +666,7 @@ fn opening_links(key: &str, signals: &Signals) -> Vec<(String, String)> {
         CI_STUCK => signals
             .ci
             .as_ref()
-            .and_then(|input| input.stuck.first())
+            .and_then(|input| input.stuck.as_ref()?.first())
             .map(|job| {
                 vec![
                     (
@@ -2302,38 +2311,7 @@ impl Engine {
         match source {
             "ci" => {
                 let input = signals.ci.as_ref()?;
-                if !input.stuck.is_empty() {
-                    let jobs = input
-                        .stuck
-                        .iter()
-                        .take(3)
-                        .map(|job| {
-                            format!(
-                                "{} · {} / {} ({} min; idle: {})",
-                                job.repo,
-                                job.workflow.as_deref().unwrap_or("?"),
-                                job.name.as_deref().unwrap_or("?"),
-                                minutes(job.wait_ms),
-                                job.idle_candidates.join(", ")
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    let more = input.stuck.len().saturating_sub(3);
-                    out.insert(
-                        CI_STUCK.into(),
-                        Verdict::Fire(
-                            AlertSeverity::Warning,
-                            format!(
-                                "{} CI job{} queued over {} min while a matching self-hosted runner is online and idle: {jobs}{}",
-                                input.stuck.len(),
-                                if input.stuck.len() == 1 { "" } else { "s" },
-                                crate::ci::STUCK_MS / 60_000,
-                                if more > 0 { format!("; {more} more") } else { String::new() }
-                            ),
-                        ),
-                    );
-                }
+                out = ci_findings(now, input);
             }
             "network" => {
                 out = self.network_findings(now, signals.network.as_ref()?);
@@ -3271,6 +3249,141 @@ pub async fn send_test(config: &Config) -> Result<String> {
     update["ts"] = ts.clone().into();
     send(&client, config, token, true, &update).await?;
     Ok(ts)
+}
+
+/// The CI alerts from one fresh snapshot: each holds while its part was not read freshly.
+fn ci_findings(now: i64, input: &crate::ci::AlertInput) -> Findings {
+    let mut out = Findings::new();
+    let hold = |out: &mut Findings, key: &str| {
+        out.insert(key.into(), Verdict::Hold);
+    };
+    match &input.stuck {
+        None => hold(&mut out, CI_STUCK),
+        Some(stuck) if !stuck.is_empty() => {
+            let jobs = stuck
+                .iter()
+                .take(3)
+                .map(|job| {
+                    format!(
+                        "{} · {} / {} ({} min; idle: {})",
+                        job.repo,
+                        job.workflow.as_deref().unwrap_or("?"),
+                        job.name.as_deref().unwrap_or("?"),
+                        minutes(job.wait_ms),
+                        job.idle_candidates.join(", ")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            let more = stuck.len().saturating_sub(3);
+            out.insert(
+                CI_STUCK.into(),
+                Verdict::Fire(
+                    AlertSeverity::Warning,
+                    format!(
+                        "{} CI job{} queued over {} min while a matching self-hosted runner is online and idle: {jobs}{}",
+                        stuck.len(),
+                        if stuck.len() == 1 { "" } else { "s" },
+                        crate::ci::STUCK_MS / 60_000,
+                        if more > 0 { format!("; {more} more") } else { String::new() }
+                    ),
+                ),
+            );
+        }
+        Some(_) => {}
+    }
+    let long = |since: Option<i64>| since.filter(|at| now - at >= crate::ci::SHORT_MS);
+    match &input.fleet {
+        None => {
+            hold(&mut out, CI_LINUX_SLOTS);
+            hold(&mut out, CI_MAC_OFFLINE);
+        }
+        Some(fleet) => {
+            if let Some(since) = long(fleet.linux_short_since_ms) {
+                let offline = fleet
+                    .linux
+                    .iter()
+                    .filter(|slot| slot.state == "offline")
+                    .map(|slot| format!("slot {}", slot.slot))
+                    .collect::<Vec<_>>();
+                out.insert(
+                    CI_LINUX_SLOTS.into(),
+                    Verdict::Fire(
+                        AlertSeverity::Warning,
+                        format!(
+                            "{} of {} Linux runner slots online on factory-gpu for {} min{}",
+                            fleet.linux_online,
+                            fleet.linux.len(),
+                            minutes(now - since),
+                            if offline.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" (offline: {})", offline.join(", "))
+                            }
+                        ),
+                    ),
+                );
+            }
+            if let Some(since) = long(fleet.mac_none_since_ms) {
+                out.insert(
+                    CI_MAC_OFFLINE.into(),
+                    Verdict::Fire(
+                        AlertSeverity::Warning,
+                        format!(
+                            "No Mac mini CI runner online for {} min ({}); iPhone jobs wait for black-mac or queue",
+                            minutes(now - since),
+                            if fleet.mac.is_empty() {
+                                "none registered".to_string()
+                            } else {
+                                fleet.mac.iter().map(|slot| slot.slot.as_str()).collect::<Vec<_>>().join(", ")
+                                    + " offline"
+                            }
+                        ),
+                    ),
+                );
+            }
+        }
+    }
+    match &input.fallback {
+        None => {
+            hold(&mut out, CI_FALLBACK_ACTIVE);
+            hold(&mut out, CI_FALLBACK_CHECK);
+        }
+        Some(fallback) => {
+            if fallback.state == "active" {
+                out.insert(
+                    CI_FALLBACK_ACTIVE.into(),
+                    Verdict::Fire(
+                        AlertSeverity::Warning,
+                        format!(
+                            "CI fallback active: no factory-linux runner was online, so {} managed repositor{} run Linux jobs on GitHub-hosted runners until factory-gpu's runners return",
+                            fallback.switched_to_hosted.unwrap_or(0),
+                            if fallback.switched_to_hosted == Some(1) { "y" } else { "ies" }
+                        ),
+                    ),
+                );
+            }
+            if fallback.check_failing {
+                out.insert(
+                    CI_FALLBACK_CHECK.into(),
+                    Verdict::Fire(
+                        AlertSeverity::Warning,
+                        match (&fallback.last_check_error, fallback.last_check_at_ms) {
+                            (Some(error), _) => {
+                                format!("CI fallback check failing: {}", one_line(error, 200))
+                            }
+                            (None, Some(at)) => format!(
+                                "CI fallback last checked {} min ago (it checks every 5 min)",
+                                minutes(now - at)
+                            ),
+                            (None, None) => "CI fallback has not checked yet".into(),
+                        },
+                    ),
+                );
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -7480,8 +7593,226 @@ mod tests {
         }
     }
 
+    /// factory-gpu's four slot units with the registrations GitHub lists: `online` of the
+    /// four slots online (slot 4 busy, the rest idle), two stale offline registrations of
+    /// old names, the Mac minis online or not, and no black-mac (its normal standby).
+    fn fleet_snapshot(
+        at: i64,
+        online: usize,
+        macs: bool,
+        fallback: crate::ci::CiFallback,
+    ) -> crate::ci::Snapshot {
+        use crate::ci::*;
+        let runner = |name: String, up: bool, busy: bool| CiRunner {
+            name,
+            status: Some(if up { "online" } else { "offline" }.into()),
+            busy,
+            ..Default::default()
+        };
+        let mut items: Vec<CiRunner> = (1..=online)
+            .map(|n| {
+                runner(
+                    format!("factory-linux-s{n}-20270101185719-0a07e{n}"),
+                    true,
+                    n == 4,
+                )
+            })
+            .collect();
+        items.push(runner(
+            "factory-linux-s3-20270101120000-deadbe".into(),
+            false,
+            false,
+        ));
+        items.push(runner(
+            "factory-linux-20270101150205-cb4fb3".into(),
+            false,
+            false,
+        ));
+        items.push(runner("mac-mini".into(), macs, false));
+        items.push(runner("mac-mini-2".into(), macs, false));
+        Snapshot {
+            schema: 1,
+            observed_at_ms: at,
+            github_observed_at_ms: Some(at),
+            runners: CiRunners {
+                section: CiSection {
+                    availability: CiAvailability::Available,
+                    ..Default::default()
+                },
+                items,
+            },
+            local: CiLocal {
+                units: (1..=4)
+                    .map(|n| CiUnit {
+                        unit: format!("factory-linux-runner@{n}.service"),
+                        availability: CiAvailability::Available,
+                        active_state: Some("active".into()),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            fallback,
+            ..Default::default()
+        }
+    }
+
+    fn fallback_read(at: i64, active: bool, error: Option<&str>) -> crate::ci::CiFallback {
+        crate::ci::CiFallback {
+            availability: crate::ci::CiAvailability::Available,
+            observed_at_ms: Some(at),
+            dry_run: Some(false),
+            mode: Some(if active { "hosted" } else { "self-hosted" }.into()),
+            fallback_active: Some(active),
+            last_check_at_ms: Some(at - 2 * MIN),
+            last_check_error: error.map(Into::into),
+            switched_to_hosted: Some(if active { 9 } else { 0 }),
+            managed: Some(9),
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
-    async fn ci_stuck_queue_is_the_only_ci_alert_and_holds_without_a_fresh_queue() {
+    async fn ci_runner_alerts_wait_15_min_and_ignore_stale_registrations_and_black_mac() {
+        let (_slack, url) = fake_slack().await;
+        let mut engine = Engine::load(config(&url, None, true));
+        let mut store = crate::ci::Store::default();
+        let keys = |engine: &Engine| active(engine).into_iter().map(|a| a.0).collect::<Vec<_>>();
+        let mut run = async |engine: &mut Engine, at: i64, snapshot: crate::ci::Snapshot| {
+            store.apply(crate::ci::Read::Snapshot(Box::new(snapshot)));
+            let signals = Signals {
+                ci: store.alert_input(at),
+                ..Default::default()
+            };
+            engine.tick(at, &signals).await;
+        };
+        // All four slots online beside two stale offline registrations and no black-mac:
+        // nothing opens, however long it lasts.
+        for minute in 0..20 {
+            let at = T0 + minute * MIN;
+            run(
+                &mut engine,
+                at,
+                fleet_snapshot(at, 4, true, fallback_read(at, false, None)),
+            )
+            .await;
+        }
+        assert!(keys(&engine).is_empty());
+        // Slot 4 drops (three online) and the Mac minis go offline: nothing for 14 min...
+        let start = T0 + 20 * MIN;
+        for minute in 0..15 {
+            let at = start + minute * MIN;
+            run(
+                &mut engine,
+                at,
+                fleet_snapshot(at, 3, false, fallback_read(at, false, None)),
+            )
+            .await;
+        }
+        assert!(keys(&engine).is_empty(), "{:?}", keys(&engine));
+        // ...then at 15 min both open.
+        let at = start + 15 * MIN;
+        run(
+            &mut engine,
+            at,
+            fleet_snapshot(at, 3, false, fallback_read(at, false, None)),
+        )
+        .await;
+        let open = active(&engine);
+        let summary = |key: &str| {
+            open.iter()
+                .find(|a| a.0 == key)
+                .map(|a| a.2.clone())
+                .unwrap()
+        };
+        assert_eq!(keys(&engine), [CI_LINUX_SLOTS, CI_MAC_OFFLINE]);
+        assert_eq!(
+            summary(CI_LINUX_SLOTS),
+            "3 of 4 Linux runner slots online on factory-gpu for 15 min (offline: slot 4)"
+        );
+        assert!(
+            summary(CI_MAC_OFFLINE).starts_with(
+                "No Mac mini CI runner online for 15 min (mac-mini, mac-mini-2 offline)"
+            )
+        );
+        // Back to full strength: both clear.
+        let at = start + 16 * MIN;
+        run(
+            &mut engine,
+            at,
+            fleet_snapshot(at, 4, true, fallback_read(at, false, None)),
+        )
+        .await;
+        assert!(keys(&engine).is_empty());
+    }
+
+    #[tokio::test]
+    async fn ci_fallback_alerts_open_while_active_or_failing_and_hold_while_unreadable() {
+        let (_slack, url) = fake_slack().await;
+        let mut engine = Engine::load(config(&url, None, true));
+        let mut store = crate::ci::Store::default();
+        let keys = |engine: &Engine| active(engine).into_iter().map(|a| a.0).collect::<Vec<_>>();
+        let mut run = async |engine: &mut Engine, at: i64, fallback: crate::ci::CiFallback| {
+            store.apply(crate::ci::Read::Snapshot(Box::new(fleet_snapshot(
+                at, 4, true, fallback,
+            ))));
+            let signals = Signals {
+                ci: store.alert_input(at),
+                ..Default::default()
+            };
+            engine.tick(at, &signals).await;
+        };
+        run(&mut engine, T0, fallback_read(T0, false, None)).await;
+        assert!(keys(&engine).is_empty());
+        // Active opens at once.
+        let at = T0 + MIN;
+        run(&mut engine, at, fallback_read(at, true, None)).await;
+        assert_eq!(keys(&engine), [CI_FALLBACK_ACTIVE]);
+        assert!(
+            active(&engine)[0]
+                .2
+                .contains("9 managed repositories run Linux jobs on GitHub-hosted runners")
+        );
+        // Unreadable /status holds it open.
+        let at = T0 + 2 * MIN;
+        let unreadable = crate::ci::CiFallback {
+            availability: crate::ci::CiAvailability::Error,
+            detail: Some("timed out".into()),
+            ..Default::default()
+        };
+        run(&mut engine, at, unreadable).await;
+        assert_eq!(keys(&engine), [CI_FALLBACK_ACTIVE]);
+        // Flipped back, but the Worker's last check errored: active clears, check opens.
+        let at = T0 + 3 * MIN;
+        run(
+            &mut engine,
+            at,
+            fallback_read(at, false, Some("GitHub 502: Bad Gateway")),
+        )
+        .await;
+        assert_eq!(keys(&engine), [CI_FALLBACK_CHECK]);
+        assert_eq!(
+            active(&engine)[0].2,
+            "CI fallback check failing: GitHub 502: Bad Gateway"
+        );
+        // A fresh check clears it; one 20 min old fails again.
+        let at = T0 + 4 * MIN;
+        run(&mut engine, at, fallback_read(at, false, None)).await;
+        assert!(keys(&engine).is_empty());
+        let at = T0 + 5 * MIN;
+        let mut old = fallback_read(at, false, None);
+        old.last_check_at_ms = Some(at - 20 * MIN);
+        run(&mut engine, at, old).await;
+        assert_eq!(keys(&engine), [CI_FALLBACK_CHECK]);
+        assert!(
+            active(&engine)[0]
+                .2
+                .starts_with("CI fallback last checked 20 min ago")
+        );
+    }
+
+    #[tokio::test]
+    async fn ci_stuck_queue_opens_on_a_stuck_job_and_holds_without_a_fresh_queue() {
         let (slack, url) = fake_slack().await;
         let mut engine = Engine::load(config(&url, None, true));
         let mut store = crate::ci::Store::default();

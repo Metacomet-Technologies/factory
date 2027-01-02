@@ -19,8 +19,9 @@ so the devices deploy never rolls back other helpers because of GitHub.
 
 Test hooks: FACTORY_DEVICES_ROOT (fake root), FACTORY_CI_API (GitHub API base
 URL), FACTORY_CI_CREDENTIALS (credential directory), FACTORY_CI_NOW_MS (clock),
-FACTORY_CI_PODMAN (JSON argv replacing podman, run without runuser) and
-FACTORY_CI_SYSTEMCTL (systemctl path).
+FACTORY_CI_PODMAN (JSON argv replacing podman, run without runuser),
+FACTORY_CI_SYSTEMCTL (systemctl path) and FACTORY_CI_FALLBACK_URL (the fallback
+Worker's status URL).
 """
 
 import base64
@@ -60,9 +61,15 @@ RUN_PAGE = 20
 STUCK_MS = 15 * 60_000
 BLOCKED_RETRY_S = 600
 CAP = 4 * 1_048_576
-UNITS = ("factory-linux-runner.service", "amp-runner.service")
+# factory-gpu's Linux slots are factory-linux-runner@1..N, discovered every poll.
+SLOT_UNITS = "factory-linux-runner@*.service"
+UNITS = ("amp-runner.service",)
 RUNNER_USER = "gha-runner"
-EPHEMERAL = re.compile(r"^factory-linux-\d{6,}-[0-9a-f]{4,}$")
+# Slot N registers factory-linux-s<N>-<timestamp>-<hex> for each job; older names had no slot.
+EPHEMERAL = re.compile(r"^factory-linux-(?:s\d+-)?\d{6,}-[0-9a-f]{4,}$")
+# The factory-ci-fallback Worker's public status: no credentials, no repository names.
+FALLBACK_URL = "https://factory-ci-fallback.metacomet.workers.dev/status"
+FALLBACK_TIMEOUT = 5
 HOSTED = re.compile(r"^(ubuntu|windows|macos)-")
 
 # The permission each refused endpoint needs, phrased as the GitHub App settings show it.
@@ -315,7 +322,7 @@ def local_runner(name):
         return "factory-linux"
     if name.startswith("black-mac"):
         return "black-mac"
-    if name.startswith("factory-mac"):
+    if name.startswith("factory-mac") or name.startswith("mac-mini"):
         return "factory-mac"
     return None
 
@@ -426,15 +433,29 @@ def candidates(job, repo, public, path, runners, groups):
     return found
 
 
+def slot_units(command):
+    """factory-linux-runner@N units systemd knows, in slot order; a failed listing is none."""
+    try:
+        result = subprocess.run(
+            [command, "list-units", "--all", "--plain", "--no-legend", "--no-pager", SLOT_UNITS],
+            capture_output=True, text=True, timeout=TIMEOUT, check=False,
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"})
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    names = {line.split()[0] for line in result.stdout.splitlines() if line.strip()} if result.returncode == 0 else set()
+    slots = [n for n in names if re.match(r"^factory-linux-runner@\d+\.service$", n)]
+    return sorted(slots, key=lambda n: int(n.split("@")[1].split(".")[0]))
+
+
 def systemctl_units():
     command = os.environ.get("FACTORY_CI_SYSTEMCTL", "systemctl")
     units = []
-    for unit in UNITS:
+    for unit in (*slot_units(command), *UNITS):
         entry = {"unit": unit, "availability": "available", "active_state": None, "sub_state": None,
                  "since_ms": None, "n_restarts": None, "detail": None}
         try:
             result = subprocess.run(
-                [command, "show", unit, "-p", "LoadState,ActiveState,SubState,ActiveEnterTimestamp,NRestarts",
+                [command, "show", unit, "-p", "LoadState,ActiveState,SubState,ActiveEnterTimestamp,NRestarts,Environment",
                  "--timestamp=unix"],
                 capture_output=True, text=True, timeout=TIMEOUT, check=False,
                 env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"})
@@ -454,6 +475,10 @@ def systemctl_units():
             entry["since_ms"] = int(since) * 1000 if since.isdigit() and since != "0" else None
             restarts = values.get("NRestarts", "")
             entry["n_restarts"] = int(restarts) if restarts.isdigit() else None
+            # A slot's container limits, from its unit's RUNNER_CPUS and RUNNER_MEMORY.
+            environment = dict(pair.split("=", 1) for pair in values.get("Environment", "").split() if "=" in pair)
+            entry["cpus"] = environment.get("RUNNER_CPUS") or None
+            entry["memory"] = environment.get("RUNNER_MEMORY") or None
         units.append(entry)
     return units
 
@@ -521,6 +546,36 @@ def podman_state(cache):
         result["df"], result["df_observed_at_ms"] = df, now_ms()
     except (OSError, RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError, AttributeError) as error:
         result["detail"] = f"podman system df: {str(error)[:160]}"
+    return result
+
+
+def fallback_state():
+    """The fallback Worker's /status, flattened; any failure is recorded, never raised."""
+    url = os.environ.get("FACTORY_CI_FALLBACK_URL", FALLBACK_URL)
+    result = {"availability": "available", "detail": None, "observed_at_ms": now_ms(), "url": url}
+    try:
+        request = urllib.request.Request(url, headers={"Accept": "application/json",
+                                                       "User-Agent": "factory-ci-snapshot"})
+        with urllib.request.urlopen(request, timeout=FALLBACK_TIMEOUT) as response:
+            body = json.loads(response.read(65_536))
+        if not isinstance(body, dict):
+            raise ValueError("status is not an object")
+    except Exception as error:  # Never fail the unit: the page says it is unreadable.
+        result.update(availability="error", detail=f"fallback status unreadable: {str(error)[:160]}")
+        return result
+    check = body.get("last_check") if isinstance(body.get("last_check"), dict) else {}
+    repos = body.get("repos") if isinstance(body.get("repos"), dict) else {}
+    number = lambda value: value if isinstance(value, int) and not isinstance(value, bool) else None
+    flag = lambda value: value if isinstance(value, bool) else None
+    text = lambda value: value[:200] if isinstance(value, str) else None
+    result.update(
+        dry_run=flag(body.get("dry_run")), mode=text(body.get("mode")),
+        fallback_active=flag(body.get("fallback_active")),
+        last_check_at_ms=iso_ms(body.get("last_check_at")),
+        last_check_online=number(check.get("online")), last_check_total=number(check.get("total")),
+        last_check_error=text(check.get("error")),
+        last_flip_at_ms=iso_ms(body.get("last_flip_at")), last_flip_to=text(body.get("last_flip_to")),
+        managed=number(repos.get("managed")), switched_to_hosted=number(repos.get("switched_to_hosted")))
     return result
 
 
@@ -1023,7 +1078,7 @@ def main() -> None:
         if cache.get("backoff_until_ms", 0) > now_ms() and isinstance(previous, dict) and previous.get("schema") == SCHEMA:
             # Backing off a rate limit: republish the last GitHub reading, marked with its age.
             snapshot = {k: v for k, v in previous.items()
-                        if k not in ("local", "observed_at_ms", "duration_ms", "rate", "errors")}
+                        if k not in ("local", "fallback", "observed_at_ms", "duration_ms", "rate", "errors")}
             snapshot["errors"] = [f"GitHub rate limit: no requests until the backoff ends ({cache.get('backoff_reason')})"]
             recompute_durations(snapshot)
             snapshot["rate"] = rate(client, cache)
@@ -1035,6 +1090,8 @@ def main() -> None:
                     "errors": [f"collector error: {type(error).__name__}: {str(error)[:200]}"],
                     "rate": rate(client, cache)}
     client.token = None
+    # Not GitHub: read even while backing off, and never with the token.
+    snapshot["fallback"] = fallback_state()
     try:
         snapshot["local"] = {"units": systemctl_units(), "podman": podman_state(cache)}
     except Exception as error:

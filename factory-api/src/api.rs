@@ -285,6 +285,7 @@ async fn dispatch(State(mut state): State<AppState>, request: Request<Body>) -> 
         "/v1/ci" => ci(&state).await.into_response(),
         "/v1/ci/history" => ci_history(&state, request).await,
         "/v1/ci/daily" => ci_daily(&state, request).await,
+        "/v1/ci/capacity" => ci_capacity(&state, request).await,
         "/v1/deploys" => deploys(&state, request).await,
         "/openapi.json" => Json(ApiDoc::openapi()).into_response(),
         "/v1/stream" => stream(&state).into_response(),
@@ -1279,14 +1280,14 @@ struct DailyQuery {
     range: Option<String>,
     utc_offset_minutes: Option<i64>,
 }
-/// Runs, pass rate and failures per local day, computed from `ci.db`'s jobs (kept 400
-/// days, back to `history_since_ms`). Pass rate is success ÷ (success + failure); cancelled
-/// and skipped runs are left out. A run counts on the day it started; its result comes
-/// from the latest attempt of each job.
-#[utoipa::path(get, path="/v1/ci/daily", params(("range"=Option<String>, Query, description="24h, 7d (default) or 30d, ending now"), ("utc_offset_minutes"=Option<i64>, Query, description="Local time's offset from UTC for day boundaries, -840 to 840 (default 0, UTC); the kiosk sends the browser's")), responses((status=200, description="OK", body=crate::ci::CiDaily),(status=400, description="Invalid request", body=ApiError),(status=500, description="Internal error", body=ApiError)))]
-async fn ci_daily(state: &AppState, request: Request<Body>) -> Response {
+/// The range, start, end and UTC offset of a `/v1/ci/daily` or `/v1/ci/capacity` query.
+fn local_window(request: &Request<Body>) -> Result<(String, i64, i64, i64), Box<Response>> {
     let Ok(Query(query)) = Query::<DailyQuery>::try_from_uri(request.uri()) else {
-        return error(StatusCode::BAD_REQUEST, "invalid_range", "malformed query");
+        return Err(Box::new(error(
+            StatusCode::BAD_REQUEST,
+            "invalid_range",
+            "malformed query",
+        )));
     };
     let range = query.range.unwrap_or_else(|| "7d".into());
     let hours = match range.as_str() {
@@ -1294,29 +1295,60 @@ async fn ci_daily(state: &AppState, request: Request<Body>) -> Response {
         "7d" => 168,
         "30d" => 720,
         _ => {
-            return error(
+            return Err(Box::new(error(
                 StatusCode::BAD_REQUEST,
                 "invalid_range",
                 "range must be 24h, 7d, or 30d",
-            );
+            )));
         }
     };
     let offset = query.utc_offset_minutes.unwrap_or(0);
     if !(-840..=840).contains(&offset) {
-        return error(
+        return Err(Box::new(error(
             StatusCode::BAD_REQUEST,
             "invalid_offset",
             "utc_offset_minutes must be between -840 and 840",
-        );
+        )));
     }
     let now = now_ms();
-    let since = now - hours * 3_600_000;
+    Ok((range, now - hours * 3_600_000, now, offset))
+}
+/// Runs, pass rate and failures per local day, computed from `ci.db`'s jobs (kept 400
+/// days, back to `history_since_ms`). Pass rate is success ÷ (success + failure); cancelled
+/// and skipped runs are left out. A run counts on the day it started; its result comes
+/// from the latest attempt of each job.
+#[utoipa::path(get, path="/v1/ci/daily", params(("range"=Option<String>, Query, description="24h, 7d (default) or 30d, ending now"), ("utc_offset_minutes"=Option<i64>, Query, description="Local time's offset from UTC for day boundaries, -840 to 840 (default 0, UTC); the kiosk sends the browser's")), responses((status=200, description="OK", body=crate::ci::CiDaily),(status=400, description="Invalid request", body=ApiError),(status=500, description="Internal error", body=ApiError)))]
+async fn ci_daily(state: &AppState, request: Request<Body>) -> Response {
+    let (range, since, now, offset) = match local_window(&request) {
+        Ok(window) => window,
+        Err(response) => return *response,
+    };
     response(
         state
             .db
             .ci
             .read(&state.query_scope, move |db| {
                 crate::ci::daily(db, &range, since, now, offset)
+            })
+            .await,
+    )
+}
+/// How busy factory-gpu's Linux slots and factory-mac's Mac minis were (average busy slots
+/// per bucket), and per hour (24h) or local day (7d, 30d) the jobs by where they ran and
+/// their wait from created to started (self-hosted median and p95, GitHub-hosted median).
+/// Computed from `ci.db`'s jobs, back to `history_since_ms`.
+#[utoipa::path(get, path="/v1/ci/capacity", params(("range"=Option<String>, Query, description="24h, 7d (default) or 30d, ending now"), ("utc_offset_minutes"=Option<i64>, Query, description="Local time's offset from UTC for hour and day boundaries, -840 to 840 (default 0, UTC)")), responses((status=200, description="OK", body=crate::ci::CiCapacity),(status=400, description="Invalid request", body=ApiError),(status=500, description="Internal error", body=ApiError)))]
+async fn ci_capacity(state: &AppState, request: Request<Body>) -> Response {
+    let (range, since, now, offset) = match local_window(&request) {
+        Ok(window) => window,
+        Err(response) => return *response,
+    };
+    response(
+        state
+            .db
+            .ci
+            .read(&state.query_scope, move |db| {
+                crate::ci::capacity(db, &range, since, now, offset)
             })
             .await,
     )
@@ -1350,6 +1382,7 @@ async fn ci_daily(state: &AppState, request: Request<Body>) -> Response {
         ci,
         ci_history,
         ci_daily,
+        ci_capacity,
         deploys,
         pricing,
         refresh,

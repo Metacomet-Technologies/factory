@@ -38,6 +38,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/ci/capacity": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * How busy factory-gpu's Linux slots and factory-mac's Mac minis were (average busy slots
+     *     per bucket), and per hour (24h) or local day (7d, 30d) the jobs by where they ran and
+     *     their wait from created to started (self-hosted median and p95, GitHub-hosted median).
+     *     Computed from `ci.db`'s jobs, back to `history_since_ms`.
+     */
+    get: operations["ci_capacity"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/ci/daily": {
     parameters: {
       query?: never;
@@ -701,6 +723,34 @@ export interface components {
       /** @default null */
       unit: string | null;
     };
+    /**
+     * @description `GET /v1/ci/capacity`: how busy the factory's runners were and how long jobs waited,
+     *     computed from `ci.db`'s jobs (kept 400 days), so it survives restarts.
+     */
+    CiCapacity: {
+      /** Format: int64 */
+      bucket_ms: number;
+      /**
+       * Format: int64
+       * @description The earliest job start `ci.db` holds; nothing before it is known.
+       */
+      history_since_ms?: number | null;
+      /**
+       * Format: int64
+       * @description 3 600 000 (hours) for 24h, 86 400 000 (local days) otherwise.
+       */
+      period_ms: number;
+      periods: components["schemas"]["CiPeriod"][];
+      range: string;
+      /** Format: int64 */
+      since_ms: number;
+      /** @description The whole window, `start_ms` at `since_ms`. */
+      totals: components["schemas"]["CiPeriod"];
+      /** Format: int64 */
+      utc_offset_minutes: number;
+      /** @description One point per bucket from the window's start (or history's), at most 360. */
+      utilization: components["schemas"]["CiUtilizationPoint"][];
+    };
     CiCurrentJob: {
       /** @default null */
       job: string | null;
@@ -756,6 +806,151 @@ export interface components {
       day_start_ms: number;
       /** Format: double */
       pass_rate?: number | null;
+    };
+    /**
+     * @description The factory-ci-fallback Worker's public `/status` (docs/ci-fallback.md), read by the
+     *     collector every poll; `state` and `check_failing` are judged by factory-api.
+     */
+    CiFallback: {
+      /**
+       * @description Whether the collector could read `/status` this poll.
+       * @default unknown
+       */
+      availability: components["schemas"]["CiAvailability"];
+      /**
+       * @description The Worker's last check errored or is over 15 min old.
+       * @default false
+       */
+      check_failing: boolean;
+      /** @default null */
+      detail: string | null;
+      /** @default null */
+      dry_run: boolean | null;
+      /** @default null */
+      fallback_active: boolean | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      last_check_at_ms: number | null;
+      /** @default null */
+      last_check_error: string | null;
+      /**
+       * Format: int64
+       * @description factory-linux runners online and registered at the last check.
+       * @default null
+       */
+      last_check_online: number | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      last_check_total: number | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      last_flip_at_ms: number | null;
+      /** @default null */
+      last_flip_to: string | null;
+      /**
+       * Format: int64
+       * @description Repositories whose LINUX_RUNNER the Worker manages.
+       * @default null
+       */
+      managed: number | null;
+      /**
+       * @description `self-hosted` or `hosted`.
+       * @default null
+       */
+      mode: string | null;
+      /**
+       * Format: int64
+       * @description When the collector read `/status`.
+       * @default null
+       */
+      observed_at_ms: number | null;
+      /**
+       * @description `standby` (runners healthy, nothing moved), `active` (managed repositories run
+       *     Linux jobs on GitHub-hosted runners), `dry_run` or `unknown` (unreadable or stale).
+       * @default
+       */
+      state: string;
+      /**
+       * Format: int64
+       * @description Managed repositories it switched to GitHub-hosted runners.
+       * @default null
+       */
+      switched_to_hosted: number | null;
+      /**
+       * @description The status URL the collector read, for links.
+       * @default null
+       */
+      url: string | null;
+    };
+    /**
+     * @description The runners as machines and slots: GitHub's list collapsed by slot, with stale offline
+     *     registrations of old ephemeral names left out of every count.
+     */
+    CiFleet: {
+      /**
+       * @description False when the runner list could not be read this poll: every count is unknown.
+       * @default false
+       */
+      known: boolean;
+      /**
+       * @description factory-gpu's slots, one per `factory-linux-runner@N` unit.
+       * @default []
+       */
+      linux: components["schemas"]["CiSlot"][];
+      /**
+       * Format: int64
+       * @default 0
+       */
+      linux_busy: number;
+      /**
+       * Format: int64
+       * @default 0
+       */
+      linux_online: number;
+      /**
+       * Format: int64
+       * @description Since when fewer than every Linux slot has been online (alert after 15 min).
+       * @default null
+       */
+      linux_short_since_ms: number | null;
+      /**
+       * @description factory-mac's Mac minis.
+       * @default []
+       */
+      mac: components["schemas"]["CiSlot"][];
+      /**
+       * Format: int64
+       * @default 0
+       */
+      mac_busy: number;
+      /**
+       * Format: int64
+       * @description Since when no Mac mini has been online (alert after 15 min).
+       * @default null
+       */
+      mac_none_since_ms: number | null;
+      /**
+       * Format: int64
+       * @default 0
+       */
+      mac_online: number;
+      /**
+       * @description black-mac, registered only while every Mac mini is busy or offline.
+       * @default []
+       */
+      overflow: components["schemas"]["CiSlot"][];
+      /**
+       * Format: int64
+       * @description Offline registrations of old ephemeral Linux names GitHub has not pruned yet.
+       * @default 0
+       */
+      stale_registrations: number;
     };
     /** @description `GET /v1/ci/history`. */
     CiHistory: {
@@ -834,6 +1029,82 @@ export interface components {
       self_hosted_ms: number;
       /** Format: int64 */
       unknown_ms: number;
+    };
+    /**
+     * @description Jobs that started in one hour (24 h) or local day (7 and 30 days), by where they ran,
+     *     and how long they waited from created to started.
+     */
+    CiPeriod: {
+      /**
+       * Format: int64
+       * @description GitHub-hosted jobs' median wait.
+       */
+      hosted_wait_median_ms?: number | null;
+      /** Format: int64 */
+      jobs_github_hosted: number;
+      /**
+       * Format: int64
+       * @description Blacksmith and jobs whose runner is unknown.
+       */
+      jobs_other: number;
+      /** Format: int64 */
+      jobs_self_hosted: number;
+      /** Format: int64 */
+      start_ms: number;
+      /**
+       * Format: int64
+       * @description Self-hosted jobs' wait, median and 95th percentile (nearest rank).
+       */
+      wait_median_ms?: number | null;
+      /** Format: int64 */
+      wait_p95_ms?: number | null;
+    };
+    /** @description Where a repository's jobs run now, from the latest run of each of its workflows. */
+    CiPlacement: {
+      /**
+       * @description The fallback is active and this repository's LINUX_RUNNER is ubuntu-latest: it moved.
+       * @default false
+       */
+      fallback_switched: boolean;
+      /** @default null */
+      last_run_conclusion: string | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      last_run_created_ms: number | null;
+      /**
+       * Format: int64
+       * @default null
+       */
+      last_run_id: number | null;
+      /** @default [] */
+      last_run_runners: components["schemas"]["CiRunnerRef"][];
+      /** @default null */
+      last_run_status: string | null;
+      /** @default null */
+      last_run_url: string | null;
+      /** @default null */
+      last_run_workflow: string | null;
+      /** @default [] */
+      parts: components["schemas"]["CiPlacementPart"][];
+      /**
+       * @description `our_linux`, `our_mac`, `ours` (both), `github`, `mixed` or `unknown`.
+       * @default
+       */
+      runs_on: string;
+    };
+    /** @description Where a job of the repository's latest run of a workflow ran. */
+    CiPlacementPart: {
+      /** @default null */
+      job: string | null;
+      /**
+       * @description `linux` (factory-gpu), `mac` (a Mac mini or black-mac), `github` or `other`.
+       * @default
+       */
+      target: string;
+      /** @default null */
+      workflow: string | null;
     };
     /** @description Rootless podman of the gha-runner user (the factory-linux job containers). */
     CiPodman: {
@@ -1051,6 +1322,22 @@ export interface components {
       installed: boolean;
       /** @default  */
       name: string;
+      /**
+       * @description Filled by factory-api from the snapshot's jobs.
+       * @default {
+       *       "fallback_switched": false,
+       *       "last_run_conclusion": null,
+       *       "last_run_created_ms": null,
+       *       "last_run_id": null,
+       *       "last_run_runners": [],
+       *       "last_run_status": null,
+       *       "last_run_url": null,
+       *       "last_run_workflow": null,
+       *       "parts": [],
+       *       "runs_on": ""
+       *     }
+       */
+      placement: components["schemas"]["CiPlacement"];
       /** @default false */
       private: boolean;
       /**
@@ -1376,6 +1663,23 @@ export interface components {
       /** @default [] */
       items: components["schemas"]["CiRunnerGroup"][];
     };
+    /** @description A runner a job used, placed on a factory machine when it is one. */
+    CiRunnerRef: {
+      /**
+       * @description `factory-linux`, `factory-mac`, `black-mac`, or null for GitHub-hosted and others.
+       * @default null
+       */
+      host: string | null;
+      /**
+       * @description `self_hosted`, `github_hosted`, `blacksmith` or `unknown`.
+       * @default
+       */
+      kind: string;
+      /** @default null */
+      name: string | null;
+      /** @default null */
+      slot: string | null;
+    };
     CiRunners: components["schemas"]["CiSection"] & {
       /** @default [] */
       items: components["schemas"]["CiRunner"][];
@@ -1412,14 +1716,58 @@ export interface components {
        */
       missing_permission: string | null;
     };
+    /** @description One place a job can run: a factory-gpu Linux slot, a Mac mini, or the black-mac overflow. */
+    CiSlot: {
+      /** @default null */
+      current_job: components["schemas"]["CiCurrentJob"] | null;
+      /**
+       * @description Why an offline slot is offline, in words.
+       * @default null
+       */
+      detail: string | null;
+      /**
+       * @description `factory-linux`, `factory-mac` or `black-mac`.
+       * @default
+       */
+      host: string;
+      /**
+       * @description The registration GitHub lists for it now (an ephemeral name changes every job).
+       * @default null
+       */
+      runner_name: string | null;
+      /**
+       * @description `1`…`4` for factory-gpu, the runner name for a Mac.
+       * @default
+       */
+      slot: string;
+      /**
+       * @description `busy`, `idle`, `offline`, or `standby` (black-mac not registered, its normal state).
+       * @default
+       */
+      state: string;
+      /**
+       * @description factory-gpu's systemd unit for the slot.
+       * @default null
+       */
+      unit: string | null;
+      /** @default null */
+      unit_active_state: string | null;
+    };
     /** @description One factory-gpu runner unit: systemd from the collector, status from host monitoring. */
     CiUnit: {
       /** @default null */
       active_state: string | null;
       /** @default unknown */
       availability: components["schemas"]["CiAvailability"];
+      /**
+       * @description A factory-gpu slot's job container limits: RUNNER_CPUS and RUNNER_MEMORY (`6g`).
+       * @default null
+       */
+      cpus: string | null;
       /** @default null */
       detail: string | null;
+      /** @default null */
+      memory: string | null;
       /**
        * Format: int64
        * @description systemd's NRestarts since the unit was last started by hand.
@@ -1465,6 +1813,29 @@ export interface components {
       start_ms: number;
       total: components["schemas"]["CiMinutes"];
     };
+    /**
+     * @description Busy factory slots over one bucket: job time divided by the bucket's length, so 1.5
+     *     means one and a half slots busy on average.
+     */
+    CiUtilizationPoint: {
+      /**
+       * Format: double
+       * @description factory-gpu's Linux slots.
+       */
+      linux_busy: number;
+      /**
+       * Format: double
+       * @description factory-mac's Mac minis.
+       */
+      mac_busy: number;
+      /**
+       * Format: double
+       * @description black-mac.
+       */
+      overflow_busy: number;
+      /** Format: int64 */
+      ts_ms: number;
+    };
     CiVariables: components["schemas"]["CiSection"] & {
       /** @default null */
       linux_runner: string | null;
@@ -1480,6 +1851,10 @@ export interface components {
       detail?: string | null;
       /** @description Collector errors this poll, verbatim. */
       errors: string[];
+      /** @description The GitHub-hosted safety net for factory-linux. Always sent; optional for older servers. */
+      fallback?: components["schemas"]["CiFallback"];
+      /** @description The runners as factory machines and slots. Always sent; optional for older servers. */
+      fleet?: components["schemas"]["CiFleet"];
       /**
        * Format: int64
        * @description When GitHub was last read (older than `observed_at_ms` while backing off).
@@ -3604,6 +3979,49 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["CiView"];
+        };
+      };
+    };
+  };
+  ci_capacity: {
+    parameters: {
+      query?: {
+        /** @description 24h, 7d (default) or 30d, ending now */
+        range?: string;
+        /** @description Local time's offset from UTC for hour and day boundaries, -840 to 840 (default 0, UTC) */
+        utc_offset_minutes?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description OK */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CiCapacity"];
+        };
+      };
+      /** @description Invalid request */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Internal error */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApiError"];
         };
       };
     };

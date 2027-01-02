@@ -129,6 +129,14 @@ class GitHub:
                 permissions.update(actions="read", actions_variables="read", administration="read")
             return 201, {}, {"token": TOKEN, "expires_at": iso(NOW + 3_600_000), "permissions": permissions,
                              "repository_selection": "selected"}
+        if path == "/ci-fallback/status":
+            # The Worker's public status: read without any credential.
+            assert "Authorization" not in headers, "the fallback status must never see the token"
+            return 200, {}, {"worker": "factory-ci-fallback", "dry_run": False, "mode": "hosted",
+                             "fallback_active": True, "last_check_at": "2026-12-31T17:15:10.349Z",
+                             "last_check": {"online": 0, "total": 3, "error": None},
+                             "last_flip_at": "2026-12-31T17:05:00Z", "last_flip_to": "hosted",
+                             "repos": {"managed": 9, "pending": 0, "switched_to_hosted": 8, "left_alone": 1}}
         if headers.get("Authorization") != f"Bearer {TOKEN}":
             return 401, {}, {"message": "Bad credentials"}
         if path == f"/orgs/{ORG}/actions/runners":
@@ -229,7 +237,15 @@ class CollectorTest(unittest.TestCase):
         systemctl = self.root / "systemctl"
         systemctl.write_text(
             f"#!{sys.executable}\nimport sys\n"
-            "if 'amp-runner.service' in sys.argv:\n"
+            "if 'list-units' in sys.argv:\n"
+            "    print('factory-linux-runner@2.service loaded active running slot 2')\n"
+            "    print('factory-linux-runner@10.service loaded failed failed slot 10')\n"
+            "    print('factory-linux-runner@1.service loaded active running slot 1')\n"
+            "elif 'factory-linux-runner@10.service' in sys.argv:\n"
+            "    print('LoadState=loaded\\nActiveState=failed\\nSubState=failed\\nActiveEnterTimestamp=\\nNRestarts=5')\n"
+            "elif any(a.startswith('factory-linux-runner@') for a in sys.argv):\n"
+            "    print('LoadState=loaded\\nActiveState=active\\nSubState=running\\nActiveEnterTimestamp=@1798720000\\nNRestarts=0\\nEnvironment=RUNNER_SLOT=1 RUNNER_CPUS=3 RUNNER_MEMORY=6g')\n"
+            "elif 'amp-runner.service' in sys.argv:\n"
             "    print('LoadState=loaded\\nActiveState=active\\nSubState=running\\nActiveEnterTimestamp=@1798730000\\nNRestarts=2')\n"
             "else:\n"
             "    print('LoadState=not-found\\nActiveState=inactive\\nSubState=dead\\nActiveEnterTimestamp=\\nNRestarts=')\n")
@@ -237,6 +253,7 @@ class CollectorTest(unittest.TestCase):
         self.env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "FACTORY_DEVICES_ROOT": str(self.root),
                     "FACTORY_CI_API": self.github.url, "FACTORY_CI_CREDENTIALS": str(credentials),
                     "FACTORY_CI_NOW_MS": str(NOW), "FACTORY_CI_SYSTEMCTL": str(systemctl),
+                    "FACTORY_CI_FALLBACK_URL": f"{self.github.url}/ci-fallback/status",
                     "FACTORY_CI_PODMAN": json.dumps([sys.executable, "-I", str(fake)])}
 
     def tearDown(self):
@@ -339,7 +356,25 @@ class CollectorTest(unittest.TestCase):
         units = {u["unit"]: u for u in local["units"]}
         self.assertEqual(units["amp-runner.service"]["n_restarts"], 2)
         self.assertEqual(units["amp-runner.service"]["since_ms"], 1_798_730_000_000)
-        self.assertEqual(units["factory-linux-runner.service"]["availability"], "unsupported")
+        # The slot units systemd lists, in slot order, then amp-runner; the retired single
+        # factory-linux-runner.service is no longer read.
+        self.assertEqual([u["unit"] for u in local["units"]],
+                         ["factory-linux-runner@1.service", "factory-linux-runner@2.service",
+                          "factory-linux-runner@10.service", "amp-runner.service"])
+        self.assertEqual(units["factory-linux-runner@2.service"]["active_state"], "active")
+        self.assertEqual(units["factory-linux-runner@10.service"]["n_restarts"], 5)
+        self.assertEqual((units["factory-linux-runner@2.service"]["cpus"],
+                          units["factory-linux-runner@2.service"]["memory"]), ("3", "6g"))
+        self.assertIsNone(units["amp-runner.service"]["cpus"])
+        fallback = snapshot["fallback"]
+        self.assertEqual(fallback["url"], f"{self.github.url}/ci-fallback/status")
+        self.assertEqual({k: fallback[k] for k in ("availability", "mode", "fallback_active", "last_check_at_ms",
+                                                   "last_check_online", "last_check_error", "last_flip_at_ms",
+                                                   "managed", "switched_to_hosted")},
+                         {"availability": "available", "mode": "hosted", "fallback_active": True,
+                          "last_check_at_ms": NOW - 5 * MIN + 10_349, "last_check_online": 0,
+                          "last_check_error": None, "last_flip_at_ms": NOW - 15 * MIN, "managed": 9,
+                          "switched_to_hosted": 8})
         self.assertEqual((local["podman"]["containers_total"], local["podman"]["job_containers"],
                           local["podman"]["running"]), (3, 2, 1))
         self.assertEqual(local["podman"]["df"]["images"]["bytes"], 2_000_000_000)
@@ -392,7 +427,9 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(limited["rate"]["backoff_until_ms"], NOW + MIN + 120_000)
         self.github.requests.clear()
         held = self.poll(NOW + 2 * MIN)
-        self.assertEqual(self.github.requests, [])
+        # Backing off GitHub still reads the fallback Worker, which is not GitHub.
+        self.assertEqual([r[1] for r in self.github.requests], ["/ci-fallback/status"])
+        self.assertEqual(held["fallback"]["availability"], "available")
         self.assertIn("rate limit", held["errors"][0])
         self.assertEqual(held["github_observed_at_ms"], NOW + MIN)
         self.assertEqual(held["local"]["podman"]["job_containers"], 2)
@@ -477,7 +514,7 @@ class CollectorTest(unittest.TestCase):
         cache_path.write_text(json.dumps(cache))
         self.github.requests.clear()
         held = self.poll(NOW + 2 * MIN)
-        self.assertEqual(self.github.requests, [])
+        self.assertEqual([r[1] for r in self.github.requests], ["/ci-fallback/status"])
         durations = {r["id"]: r["duration_ms"] for r in held["runs"]}
         # Run 81's stored value cannot be checked against one page of its jobs: cleared, not guessed.
         self.assertEqual((durations[80], durations[90], durations[81], durations[82]), (2 * MIN, 4 * MIN, None, None))
@@ -493,7 +530,11 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(missing["local"]["podman"]["job_containers"], 2)
         self.env["FACTORY_CI_CREDENTIALS"] = str(self.root / "nowhere")
         self.env["FACTORY_CI_API"] = "http://127.0.0.1:9"
-        self.assertEqual(self.poll()["auth"]["availability"], "not_configured")
+        self.env["FACTORY_CI_FALLBACK_URL"] = "http://127.0.0.1:9/status"
+        unreachable = self.poll()
+        self.assertEqual(unreachable["auth"]["availability"], "not_configured")
+        self.assertEqual(unreachable["fallback"]["availability"], "error")
+        self.assertIn("fallback status unreadable", unreachable["fallback"]["detail"])
 
 
 class HelperTest(unittest.TestCase):
@@ -504,6 +545,9 @@ class HelperTest(unittest.TestCase):
         ci = self.ci
         self.assertEqual(ci.local_runner("factory-linux-20261231170000-ab12cd"), "factory-linux")
         self.assertIsNone(ci.local_runner("factory-linux-blue"))
+        self.assertEqual(ci.local_runner("factory-linux-s3-20270101185719-0a07e4"), "factory-linux")
+        self.assertIsNone(ci.local_runner("factory-linux-php"))
+        self.assertEqual(ci.local_runner("mac-mini-2"), "factory-mac")
         self.assertEqual(ci.local_runner("black-mac"), "black-mac")
         self.assertEqual(ci.job_kind({"runner_group_name": "GitHub Actions", "labels": ["ubuntu-latest"]}), "github_hosted")
         self.assertEqual(ci.job_kind({"runner_group_name": "Default", "labels": ["blacksmith-4vcpu-ubuntu-2404"],

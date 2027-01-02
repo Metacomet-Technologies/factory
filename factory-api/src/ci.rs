@@ -332,6 +332,8 @@ pub struct CiRepo {
     pub runners: CiSection,
     pub stats: CiRepoStats,
     pub routing: CiRouting,
+    /// Filled by factory-api from the snapshot's jobs.
+    pub placement: CiPlacement,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -374,6 +376,9 @@ pub struct CiUnit {
     /// Busy, idle, failing, standby or stopped (host monitoring).
     pub status: Option<RunnerStatus>,
     pub detail: Option<String>,
+    /// A factory-gpu slot's job container limits: RUNNER_CPUS and RUNNER_MEMORY (`6g`).
+    pub cpus: Option<String>,
+    pub memory: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -411,6 +416,125 @@ pub struct CiLocal {
     pub mac_runner: Option<crate::macos::GithubRunner>,
 }
 
+/// The factory-ci-fallback Worker's public `/status` (docs/ci-fallback.md), read by the
+/// collector every poll; `state` and `check_failing` are judged by factory-api.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct CiFallback {
+    /// Whether the collector could read `/status` this poll.
+    pub availability: CiAvailability,
+    pub detail: Option<String>,
+    /// When the collector read `/status`.
+    pub observed_at_ms: Option<i64>,
+    /// The status URL the collector read, for links.
+    pub url: Option<String>,
+    /// `standby` (runners healthy, nothing moved), `active` (managed repositories run
+    /// Linux jobs on GitHub-hosted runners), `dry_run` or `unknown` (unreadable or stale).
+    pub state: String,
+    /// The Worker's last check errored or is over 15 min old.
+    pub check_failing: bool,
+    pub dry_run: Option<bool>,
+    /// `self-hosted` or `hosted`.
+    pub mode: Option<String>,
+    pub fallback_active: Option<bool>,
+    pub last_check_at_ms: Option<i64>,
+    /// factory-linux runners online and registered at the last check.
+    pub last_check_online: Option<i64>,
+    pub last_check_total: Option<i64>,
+    pub last_check_error: Option<String>,
+    pub last_flip_at_ms: Option<i64>,
+    pub last_flip_to: Option<String>,
+    /// Repositories whose LINUX_RUNNER the Worker manages.
+    pub managed: Option<i64>,
+    /// Managed repositories it switched to GitHub-hosted runners.
+    pub switched_to_hosted: Option<i64>,
+}
+
+/// One place a job can run: a factory-gpu Linux slot, a Mac mini, or the black-mac overflow.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct CiSlot {
+    /// `1`…`4` for factory-gpu, the runner name for a Mac.
+    pub slot: String,
+    /// `factory-linux`, `factory-mac` or `black-mac`.
+    pub host: String,
+    /// `busy`, `idle`, `offline`, or `standby` (black-mac not registered, its normal state).
+    pub state: String,
+    /// The registration GitHub lists for it now (an ephemeral name changes every job).
+    pub runner_name: Option<String>,
+    /// factory-gpu's systemd unit for the slot.
+    pub unit: Option<String>,
+    pub unit_active_state: Option<String>,
+    pub current_job: Option<CiCurrentJob>,
+    /// Why an offline slot is offline, in words.
+    pub detail: Option<String>,
+}
+
+/// The runners as machines and slots: GitHub's list collapsed by slot, with stale offline
+/// registrations of old ephemeral names left out of every count.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct CiFleet {
+    /// False when the runner list could not be read this poll: every count is unknown.
+    pub known: bool,
+    /// factory-gpu's slots, one per `factory-linux-runner@N` unit.
+    pub linux: Vec<CiSlot>,
+    /// factory-mac's Mac minis.
+    pub mac: Vec<CiSlot>,
+    /// black-mac, registered only while every Mac mini is busy or offline.
+    pub overflow: Vec<CiSlot>,
+    pub linux_online: i64,
+    pub linux_busy: i64,
+    pub mac_online: i64,
+    pub mac_busy: i64,
+    /// Offline registrations of old ephemeral Linux names GitHub has not pruned yet.
+    pub stale_registrations: i64,
+    /// Since when fewer than every Linux slot has been online (alert after 15 min).
+    pub linux_short_since_ms: Option<i64>,
+    /// Since when no Mac mini has been online (alert after 15 min).
+    pub mac_none_since_ms: Option<i64>,
+}
+
+/// A runner a job used, placed on a factory machine when it is one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct CiRunnerRef {
+    pub name: Option<String>,
+    /// `factory-linux`, `factory-mac`, `black-mac`, or null for GitHub-hosted and others.
+    pub host: Option<String>,
+    pub slot: Option<String>,
+    /// `self_hosted`, `github_hosted`, `blacksmith` or `unknown`.
+    pub kind: String,
+}
+
+/// Where a job of the repository's latest run of a workflow ran.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct CiPlacementPart {
+    pub workflow: Option<String>,
+    pub job: Option<String>,
+    /// `linux` (factory-gpu), `mac` (a Mac mini or black-mac), `github` or `other`.
+    pub target: String,
+}
+
+/// Where a repository's jobs run now, from the latest run of each of its workflows.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct CiPlacement {
+    /// `our_linux`, `our_mac`, `ours` (both), `github`, `mixed` or `unknown`.
+    pub runs_on: String,
+    pub parts: Vec<CiPlacementPart>,
+    /// The fallback is active and this repository's LINUX_RUNNER is ubuntu-latest: it moved.
+    pub fallback_switched: bool,
+    pub last_run_id: Option<i64>,
+    pub last_run_workflow: Option<String>,
+    pub last_run_url: Option<String>,
+    pub last_run_status: Option<String>,
+    pub last_run_conclusion: Option<String>,
+    pub last_run_created_ms: Option<i64>,
+    pub last_run_runners: Vec<CiRunnerRef>,
+}
+
 /// What the collector publishes (`ci.json`, schema 1).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -431,6 +555,7 @@ pub struct Snapshot {
     pub repos: Vec<CiRepo>,
     pub billing: CiBilling,
     pub local: CiLocal,
+    pub fallback: CiFallback,
     pub errors: Vec<String>,
 }
 
@@ -496,6 +621,12 @@ pub struct CiView {
     pub usage: Option<CiUsage>,
     pub usage_detail: Option<String>,
     pub local: CiLocal,
+    /// The runners as factory machines and slots. Always sent; optional for older servers.
+    #[schema(required = false)]
+    pub fleet: CiFleet,
+    /// The GitHub-hosted safety net for factory-linux. Always sent; optional for older servers.
+    #[schema(required = false)]
+    pub fallback: CiFallback,
     /// Collector errors this poll, verbatim.
     pub errors: Vec<String>,
 }
@@ -577,11 +708,301 @@ pub fn read_snapshot(root: &Path) -> Read {
     }
 }
 
-/// The latest snapshot in memory, and the last read failure.
+/// Fewer Linux slots online, or no Mac mini online, for this long opens an alert.
+pub const SHORT_MS: i64 = 15 * 60_000;
+/// The fallback Worker checks every 5 min; a check older than this is failing.
+pub const FALLBACK_CHECK_STALE_MS: i64 = 15 * 60_000;
+
+/// The factory machine a runner name belongs to, and its slot: factory-gpu's Linux slots
+/// (`factory-linux-s<N>-<timestamp>-<hex>`; the older `factory-linux` and
+/// `factory-linux-<timestamp>-<hex>` names have no slot), factory-mac's Mac minis
+/// (`mac-mini*`, `factory-mac*`) and the black-mac overflow runner. The collector's
+/// `local_runner` follows the same names.
+pub fn runner_host(name: &str) -> Option<(&'static str, Option<String>)> {
+    if let Some(rest) = name.strip_prefix("factory-linux") {
+        if rest.is_empty() {
+            return Some(("factory-linux", None));
+        }
+        let rest = rest.strip_prefix('-')?;
+        if let Some(numbered) = rest.strip_prefix('s') {
+            let (slot, tail) = numbered.split_once('-')?;
+            if !slot.is_empty() && slot.bytes().all(|b| b.is_ascii_digit()) && ephemeral_tail(tail)
+            {
+                return Some(("factory-linux", Some(slot.trim_start_matches('0').into())));
+            }
+            return None;
+        }
+        return ephemeral_tail(rest).then_some(("factory-linux", None));
+    }
+    if name.starts_with("black-mac") {
+        return Some(("black-mac", Some("black-mac".into())));
+    }
+    if name.starts_with("mac-mini") || name.starts_with("factory-mac") {
+        return Some(("factory-mac", Some(name.into())));
+    }
+    None
+}
+
+/// `<timestamp>-<hex>`: at least six digits, then at least four lowercase hex digits.
+fn ephemeral_tail(tail: &str) -> bool {
+    tail.split_once('-').is_some_and(|(stamp, hex)| {
+        stamp.len() >= 6
+            && stamp.bytes().all(|b| b.is_ascii_digit())
+            && hex.len() >= 4
+            && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn slot_state(runner: &CiRunner) -> &'static str {
+    match (runner.status.as_deref() == Some("online"), runner.busy) {
+        (true, true) => "busy",
+        (true, false) => "idle",
+        _ => "offline",
+    }
+}
+
+/// GitHub's runner list as machines: one entry per factory-gpu slot (its
+/// `factory-linux-runner@N` unit, or a slot number a registration names), the best
+/// registration of each (busy, then idle); Mac minis by name; black-mac always listed, as
+/// standby while unregistered or offline. Offline Linux registrations are stale: a slot's
+/// state comes from its online registration, so they never count as offline runners.
+pub fn fleet(snapshot: &Snapshot) -> CiFleet {
+    let mut fleet = CiFleet {
+        known: matches!(
+            snapshot.runners.section.availability,
+            CiAvailability::Available | CiAvailability::Partial
+        ),
+        ..Default::default()
+    };
+    let unit_slot = |unit: &str| {
+        unit.strip_prefix("factory-linux-runner@")?
+            .strip_suffix(".service")
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .map(|n| n.trim_start_matches('0').to_string())
+    };
+    let mut slots: BTreeMap<(usize, String), CiSlot> = BTreeMap::new();
+    let key = |slot: &str| (slot.len(), slot.to_string());
+    for unit in &snapshot.local.units {
+        if let Some(slot) = unit_slot(&unit.unit) {
+            slots.insert(
+                key(&slot),
+                CiSlot {
+                    slot,
+                    host: "factory-linux".into(),
+                    state: "offline".into(),
+                    unit: Some(unit.unit.clone()),
+                    unit_active_state: unit.active_state.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let rank = |state: &str| match state {
+        "busy" => 2,
+        "idle" => 1,
+        _ => 0,
+    };
+    let mut overflow: Option<CiSlot> = None;
+    for runner in &snapshot.runners.items {
+        let Some((host, slot)) = runner_host(&runner.name) else {
+            continue;
+        };
+        let state = slot_state(runner);
+        let entry = CiSlot {
+            slot: slot.clone().unwrap_or_else(|| runner.name.clone()),
+            host: host.into(),
+            state: state.into(),
+            runner_name: Some(runner.name.clone()),
+            current_job: runner.current_job.clone(),
+            ..Default::default()
+        };
+        match host {
+            "factory-linux" => {
+                if state == "offline" {
+                    fleet.stale_registrations += 1;
+                    continue;
+                }
+                let held = slots.entry(key(&entry.slot)).or_insert_with(|| CiSlot {
+                    slot: entry.slot.clone(),
+                    host: host.into(),
+                    state: "offline".into(),
+                    ..Default::default()
+                });
+                if rank(state) > rank(&held.state) {
+                    held.state = entry.state;
+                    held.runner_name = entry.runner_name;
+                    held.current_job = entry.current_job;
+                }
+            }
+            "black-mac" => {
+                if overflow
+                    .as_ref()
+                    .is_none_or(|held| rank(state) > rank(&held.state))
+                {
+                    overflow = Some(entry);
+                }
+            }
+            _ => fleet.mac.push(entry),
+        }
+    }
+    for slot in slots.values_mut() {
+        if slot.state == "offline" {
+            slot.detail = Some(match slot.unit_active_state.as_deref() {
+                Some("active") => "service running, not registered with GitHub".into(),
+                Some(state) => format!("service {state}"),
+                None => "not registered with GitHub".into(),
+            });
+        }
+    }
+    fleet.linux = slots.into_values().collect();
+    fleet.mac.sort_by(|a, b| a.slot.cmp(&b.slot));
+    let mut overflow = overflow.unwrap_or_else(|| CiSlot {
+        slot: "black-mac".into(),
+        host: "black-mac".into(),
+        ..Default::default()
+    });
+    if overflow.state == "offline" || overflow.state.is_empty() {
+        overflow.state = "standby".into();
+    }
+    fleet.overflow = vec![overflow];
+    let online = |slots: &[CiSlot]| slots.iter().filter(|s| s.state != "offline").count() as i64;
+    let busy = |slots: &[CiSlot]| slots.iter().filter(|s| s.state == "busy").count() as i64;
+    fleet.linux_online = online(&fleet.linux);
+    fleet.linux_busy = busy(&fleet.linux);
+    fleet.mac_online = online(&fleet.mac);
+    fleet.mac_busy = busy(&fleet.mac);
+    fleet
+}
+
+/// The fallback reading judged at `now`: unknown while unreadable or older than three
+/// collector intervals; failing while the Worker's last check errored or is over 15 min old.
+pub fn judge_fallback(read: &CiFallback, now: i64) -> CiFallback {
+    let mut fallback = read.clone();
+    let fresh = read.availability == CiAvailability::Available
+        && read.observed_at_ms.is_some_and(|at| now - at <= STALE_MS);
+    if !fresh {
+        fallback.state = "unknown".into();
+        fallback.check_failing = false;
+        if read.availability == CiAvailability::Available {
+            fallback.availability = CiAvailability::Stale;
+        }
+        return fallback;
+    }
+    fallback.check_failing = read.last_check_error.is_some()
+        || read
+            .last_check_at_ms
+            .is_none_or(|at| now - at > FALLBACK_CHECK_STALE_MS);
+    fallback.state = if read.fallback_active == Some(true) {
+        "active"
+    } else if read.dry_run == Some(true) {
+        "dry_run"
+    } else {
+        "standby"
+    }
+    .into();
+    fallback
+}
+
+fn job_target(runner_name: Option<&str>, kind: &str) -> &'static str {
+    match runner_name.and_then(runner_host) {
+        Some(("factory-linux", _)) => "linux",
+        Some(_) => "mac",
+        None if kind == "github_hosted" => "github",
+        None => "other",
+    }
+}
+
+/// Where a repository's jobs run now: the targets of the jobs in the latest run of each of
+/// its workflows (skipped jobs and jobs never given a runner left out), so jobs from before
+/// a repository moved to factory-linux no longer count.
+fn placement(repo: &CiRepo, runs: &[CiRun], jobs: &[CiJob], fallback_active: bool) -> CiPlacement {
+    let mut placement = CiPlacement {
+        runs_on: "unknown".into(),
+        fallback_switched: fallback_active
+            && repo.variables.linux_runner.as_deref() == Some("ubuntu-latest"),
+        ..Default::default()
+    };
+    let mut runs: Vec<&CiRun> = runs.iter().filter(|r| r.repo == repo.name).collect();
+    runs.sort_by_key(|r| std::cmp::Reverse(r.created_ms.unwrap_or(0)));
+    let ran = |run: &CiRun| {
+        jobs.iter()
+            .filter(move |j| {
+                j.run_id == run.id
+                    && j.runner_name.is_some()
+                    && j.conclusion.as_deref() != Some("skipped")
+            })
+            .collect::<Vec<_>>()
+    };
+    if let Some(last) = runs.first() {
+        placement.last_run_id = Some(last.id);
+        placement.last_run_workflow = last.workflow.clone();
+        placement.last_run_url = last.url.clone();
+        placement.last_run_status = last.status.clone();
+        placement.last_run_conclusion = last.conclusion.clone();
+        placement.last_run_created_ms = last.created_ms;
+        for job in ran(last) {
+            let host = job.runner_name.as_deref().and_then(runner_host);
+            let runner = CiRunnerRef {
+                name: job.runner_name.clone(),
+                host: host.as_ref().map(|(h, _)| h.to_string()),
+                slot: host.and_then(|(_, s)| s),
+                kind: job.runner_kind.clone(),
+            };
+            if !placement.last_run_runners.contains(&runner) {
+                placement.last_run_runners.push(runner);
+            }
+        }
+    }
+    let mut workflows = std::collections::BTreeSet::new();
+    for run in &runs {
+        let jobs = ran(run);
+        if jobs.is_empty() || !workflows.insert(run.workflow.clone()) {
+            continue;
+        }
+        for job in jobs {
+            let part = CiPlacementPart {
+                workflow: run.workflow.clone(),
+                job: job.name.clone(),
+                target: job_target(job.runner_name.as_deref(), &job.runner_kind).into(),
+            };
+            if !placement
+                .parts
+                .iter()
+                .any(|p| p.job == part.job && p.target == part.target)
+            {
+                placement.parts.push(part);
+            }
+        }
+    }
+    let targets: std::collections::BTreeSet<&str> =
+        placement.parts.iter().map(|p| p.target.as_str()).collect();
+    let only =
+        |allowed: &[&str]| !targets.is_empty() && targets.iter().all(|t| allowed.contains(t));
+    placement.runs_on = if targets.is_empty() {
+        "unknown"
+    } else if only(&["linux"]) {
+        "our_linux"
+    } else if only(&["mac"]) {
+        "our_mac"
+    } else if only(&["linux", "mac"]) {
+        "ours"
+    } else if only(&["github"]) {
+        "github"
+    } else {
+        "mixed"
+    }
+    .into();
+    placement
+}
+
+/// The latest snapshot in memory, the last read failure, and since when the Linux slots or
+/// the Mac minis have been short (kept in memory: a restart restarts the 15 min).
 #[derive(Default)]
 pub struct Store {
     latest: Option<Snapshot>,
     failure: Option<(CiAvailability, String)>,
+    linux_short_since: Option<i64>,
+    mac_none_since: Option<i64>,
 }
 
 impl Store {
@@ -596,6 +1017,20 @@ impl Store {
                     .is_some_and(|l| l.observed_at_ms >= snapshot.observed_at_ms)
                 {
                     return None;
+                }
+                // Only a new GitHub reading moves the timers; a republished one holds them.
+                let fresh = snapshot.github_observed_at_ms.filter(|at| {
+                    self.latest
+                        .as_ref()
+                        .is_none_or(|l| l.github_observed_at_ms.is_none_or(|held| *at > held))
+                });
+                let counts = fleet(&snapshot);
+                if let Some(at) = fresh.filter(|_| counts.known) {
+                    let short =
+                        counts.linux_online < counts.linux.len() as i64 || counts.linux.is_empty();
+                    self.linux_short_since = short.then(|| self.linux_short_since.unwrap_or(at));
+                    let none = counts.mac_online == 0;
+                    self.mac_none_since = none.then(|| self.mac_none_since.unwrap_or(at));
                 }
                 self.latest = Some(*snapshot);
                 self.latest.as_ref()
@@ -634,6 +1069,14 @@ impl Store {
             view.billing = snapshot.billing.clone();
             view.local = snapshot.local.clone();
             view.errors = snapshot.errors.clone();
+            view.fleet = fleet(snapshot);
+            view.fleet.linux_short_since_ms = self.linux_short_since;
+            view.fleet.mac_none_since_ms = self.mac_none_since;
+            view.fallback = judge_fallback(&snapshot.fallback, now);
+            let active = view.fallback.state == "active";
+            for repo in &mut view.repos {
+                repo.placement = placement(repo, &snapshot.runs, &snapshot.jobs, active);
+            }
             if now - snapshot.observed_at_ms > STALE_MS {
                 view.availability = CiAvailability::Stale;
                 view.detail = Some(format!(
@@ -674,38 +1117,57 @@ impl Store {
         view
     }
 
-    /// `ci:stuck_queue` input: None (holds the alert) unless a fresh snapshot read the queue.
+    /// The CI alerts' input: None (holds every CI alert) without a fresh snapshot. Within
+    /// it, a part that was not read freshly this poll is None and holds its own alert.
     pub fn alert_input(&self, now: i64) -> Option<AlertInput> {
         let snapshot = self.latest.as_ref().filter(|_| self.failure.is_none())?;
-        if now - snapshot.observed_at_ms > STALE_MS
-            || snapshot
-                .github_observed_at_ms
-                .is_none_or(|at| now - at > STALE_MS)
-            || !matches!(
-                snapshot.queue.section.availability,
-                CiAvailability::Available | CiAvailability::Partial
-            )
-        {
+        if now - snapshot.observed_at_ms > STALE_MS {
             return None;
         }
+        let github = snapshot
+            .github_observed_at_ms
+            .is_some_and(|at| now - at <= STALE_MS);
+        let queue = github
+            && matches!(
+                snapshot.queue.section.availability,
+                CiAvailability::Available | CiAvailability::Partial
+            );
+        let fleet = Some(fleet(snapshot))
+            .filter(|f| github && f.known)
+            .map(|mut f| {
+                f.linux_short_since_ms = self.linux_short_since;
+                f.mac_none_since_ms = self.mac_none_since;
+                f
+            });
+        let fallback =
+            Some(judge_fallback(&snapshot.fallback, now)).filter(|f| f.state != "unknown");
         Some(AlertInput {
             observed_at_ms: snapshot.observed_at_ms,
-            stuck: snapshot
-                .queue
-                .items
-                .iter()
-                .filter(|job| job.stuck && job.status != "in_progress")
-                .cloned()
-                .collect(),
+            stuck: queue.then(|| {
+                snapshot
+                    .queue
+                    .items
+                    .iter()
+                    .filter(|job| job.stuck && job.status != "in_progress")
+                    .cloned()
+                    .collect()
+            }),
+            fleet,
+            fallback,
         })
     }
 }
 
-/// What the alert engine reads: the queued jobs the collector flagged stuck.
+/// What the alert engine reads. A part is None while it was not read freshly, which holds
+/// its alert open or closed.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AlertInput {
     pub observed_at_ms: i64,
-    pub stuck: Vec<CiQueuedJob>,
+    /// The queued jobs the collector flagged stuck.
+    pub stuck: Option<Vec<CiQueuedJob>>,
+    /// Slots and Mac minis with since when they have been short.
+    pub fleet: Option<CiFleet>,
+    pub fallback: Option<CiFallback>,
 }
 
 /// Opens or creates `ci.db`. It holds only CI history, so a fresh file is created at
@@ -1093,6 +1555,222 @@ pub fn daily(
     })
 }
 
+/// Busy factory slots over one bucket: job time divided by the bucket's length, so 1.5
+/// means one and a half slots busy on average.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CiUtilizationPoint {
+    pub ts_ms: i64,
+    /// factory-gpu's Linux slots.
+    pub linux_busy: f64,
+    /// factory-mac's Mac minis.
+    pub mac_busy: f64,
+    /// black-mac.
+    pub overflow_busy: f64,
+}
+
+/// Jobs that started in one hour (24 h) or local day (7 and 30 days), by where they ran,
+/// and how long they waited from created to started.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CiPeriod {
+    pub start_ms: i64,
+    pub jobs_self_hosted: i64,
+    pub jobs_github_hosted: i64,
+    /// Blacksmith and jobs whose runner is unknown.
+    pub jobs_other: i64,
+    /// Self-hosted jobs' wait, median and 95th percentile (nearest rank).
+    pub wait_median_ms: Option<i64>,
+    pub wait_p95_ms: Option<i64>,
+    /// GitHub-hosted jobs' median wait.
+    pub hosted_wait_median_ms: Option<i64>,
+}
+
+/// `GET /v1/ci/capacity`: how busy the factory's runners were and how long jobs waited,
+/// computed from `ci.db`'s jobs (kept 400 days), so it survives restarts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CiCapacity {
+    pub range: String,
+    pub since_ms: i64,
+    pub utc_offset_minutes: i64,
+    /// The earliest job start `ci.db` holds; nothing before it is known.
+    pub history_since_ms: Option<i64>,
+    pub bucket_ms: i64,
+    /// One point per bucket from the window's start (or history's), at most 360.
+    pub utilization: Vec<CiUtilizationPoint>,
+    /// 3 600 000 (hours) for 24h, 86 400 000 (local days) otherwise.
+    pub period_ms: i64,
+    pub periods: Vec<CiPeriod>,
+    /// The whole window, `start_ms` at `since_ms`.
+    pub totals: CiPeriod,
+}
+
+pub const CAPACITY_SQL: &str = "SELECT runner_name, runner_kind, status, conclusion, created_ms, started_ms, completed_ms, seen_ms FROM ci_jobs INDEXED BY ci_jobs_started WHERE started_ms >= ?1 AND started_ms < ?2";
+
+fn median(sorted: &[i64]) -> Option<i64> {
+    let n = sorted.len();
+    (n > 0).then(|| {
+        if n % 2 == 1 {
+            sorted[n / 2]
+        } else {
+            (sorted[n / 2 - 1] + sorted[n / 2]) / 2
+        }
+    })
+}
+
+fn p95(sorted: &[i64]) -> Option<i64> {
+    let n = sorted.len();
+    (n > 0).then(|| sorted[(n * 95).div_ceil(100) - 1])
+}
+
+#[derive(Default)]
+struct PeriodJobs {
+    start_ms: i64,
+    self_hosted: i64,
+    github_hosted: i64,
+    other: i64,
+    waits: Vec<i64>,
+    hosted_waits: Vec<i64>,
+}
+
+impl PeriodJobs {
+    fn finish(mut self) -> CiPeriod {
+        self.waits.sort_unstable();
+        self.hosted_waits.sort_unstable();
+        CiPeriod {
+            start_ms: self.start_ms,
+            jobs_self_hosted: self.self_hosted,
+            jobs_github_hosted: self.github_hosted,
+            jobs_other: self.other,
+            wait_median_ms: median(&self.waits),
+            wait_p95_ms: p95(&self.waits),
+            hosted_wait_median_ms: median(&self.hosted_waits),
+        }
+    }
+}
+
+/// Slot utilization, queue wait and jobs by where they ran since `since`, from `ci.db`'s
+/// jobs: jobs given a runner (skipped ones left out) count in the hour or local day at
+/// `offset_minutes` they started; a job still running is busy up to `now`, or until three
+/// collector intervals after it was last seen if it left every list unfinished. One indexed
+/// range read.
+pub fn capacity(
+    db: &Connection,
+    range: &str,
+    since: i64,
+    now: i64,
+    offset_minutes: i64,
+) -> Result<CiCapacity> {
+    let history_since_ms: Option<i64> =
+        db.query_row("SELECT min(started_ms) FROM ci_jobs", [], |r| r.get(0))?;
+    let start = history_since_ms.map_or(now, |h| h.max(since)).min(now);
+    let span = (now - since).max(1);
+    let bucket = (span / 360).max(INTERVAL_MS);
+    let first_bucket = start.div_euclid(bucket) * bucket;
+    let buckets = ((now - first_bucket) / bucket + 1).max(0) as usize;
+    let mut busy = vec![[0_i64; 3]; buckets];
+    let offset = offset_minutes * 60_000;
+    let period = if range == "24h" { 3_600_000 } else { DAY_MS };
+    let align = |ms: i64| (ms + offset).div_euclid(period) * period - offset;
+    let first_period = align(start);
+    let mut periods: Vec<PeriodJobs> = (0..)
+        .map(|i| first_period + i * period)
+        .take_while(|p| *p <= now)
+        .map(|start_ms| PeriodJobs {
+            start_ms,
+            ..Default::default()
+        })
+        .collect();
+    let mut totals = PeriodJobs {
+        start_ms: since,
+        ..Default::default()
+    };
+    let mut statement = db.prepare_cached(CAPACITY_SQL)?;
+    let rows = statement.query_map(params![since - DAY_MS, now], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<i64>>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, Option<i64>>(6)?,
+            r.get::<_, i64>(7)?,
+        ))
+    })?;
+    for row in rows {
+        let (runner, kind, status, conclusion, created, started, completed, seen) = row?;
+        let Some(runner) = runner.filter(|_| conclusion.as_deref() != Some("skipped")) else {
+            continue;
+        };
+        if started >= since {
+            let index = (started - first_period).div_euclid(period);
+            let wait = created.filter(|c| *c <= started).map(|c| started - c);
+            let slot = periods.get_mut(index as usize).filter(|_| index >= 0);
+            for target in slot.into_iter().chain([&mut totals]) {
+                match kind.as_str() {
+                    "self_hosted" => {
+                        target.self_hosted += 1;
+                        target.waits.extend(wait);
+                    }
+                    "github_hosted" => {
+                        target.github_hosted += 1;
+                        target.hosted_waits.extend(wait);
+                    }
+                    _ => target.other += 1,
+                }
+            }
+        }
+        let host = match runner_host(&runner) {
+            Some(("factory-linux", _)) => 0,
+            Some(("factory-mac", _)) => 1,
+            Some(_) => 2,
+            None => continue,
+        };
+        let end = match completed {
+            Some(end) => end,
+            None if status == "completed" => continue,
+            None => (seen + STALE_MS).min(now),
+        };
+        let (from, to) = (started.max(first_bucket), end.min(now));
+        let mut at = from;
+        while at < to {
+            let index = ((at - first_bucket) / bucket) as usize;
+            let bucket_end = first_bucket + (index as i64 + 1) * bucket;
+            let until = bucket_end.min(to);
+            if let Some(cell) = busy.get_mut(index) {
+                cell[host] += until - at;
+            }
+            at = until;
+        }
+    }
+    let round = |ms: i64, length: i64| (ms as f64 / length.max(1) as f64 * 1000.0).round() / 1000.0;
+    let utilization = busy
+        .iter()
+        .enumerate()
+        .map(|(i, cell)| {
+            let ts_ms = first_bucket + i as i64 * bucket;
+            let length = (ts_ms + bucket).min(now) - ts_ms;
+            CiUtilizationPoint {
+                ts_ms,
+                linux_busy: round(cell[0], length),
+                mac_busy: round(cell[1], length),
+                overflow_busy: round(cell[2], length),
+            }
+        })
+        .filter(|point| point.ts_ms < now)
+        .collect();
+    Ok(CiCapacity {
+        range: range.into(),
+        since_ms: since,
+        utc_offset_minutes: offset_minutes,
+        history_since_ms,
+        bucket_ms: bucket,
+        utilization,
+        period_ms: period,
+        periods: periods.into_iter().map(PeriodJobs::finish).collect(),
+        totals: totals.finish(),
+    })
+}
+
 /// Bounded deletes: jobs past 400 days, samples past 30 days. Returns rows removed.
 pub fn retain(db: &mut Connection, now: i64) -> Result<u64> {
     let jobs = db.execute(
@@ -1375,6 +2053,357 @@ mod tests {
     }
 
     #[test]
+    fn runner_names_map_to_machines_and_slots() {
+        let host = runner_host;
+        assert_eq!(
+            host("factory-linux-s3-20270101185719-0a07e4"),
+            Some(("factory-linux", Some("3".into())))
+        );
+        assert_eq!(
+            host("factory-linux-20261231170000-ab12cd"),
+            Some(("factory-linux", None))
+        );
+        assert_eq!(
+            host("mac-mini-2"),
+            Some(("factory-mac", Some("mac-mini-2".into())))
+        );
+        assert_eq!(
+            host("black-mac"),
+            Some(("black-mac", Some("black-mac".into())))
+        );
+        // A label-shaped or truncated name is no factory runner.
+        assert_eq!(host("factory-linux-php"), None);
+        assert_eq!(host("factory-linux-s2-2027-ab12"), None);
+        assert_eq!(host("ubuntu-latest"), None);
+    }
+
+    #[test]
+    fn fleet_collapses_registrations_by_slot() {
+        let runner = |name: &str, status: &str, busy: bool| CiRunner {
+            name: name.into(),
+            status: Some(status.into()),
+            busy,
+            current_job: busy.then(|| CiCurrentJob {
+                repo: Some("ad-engine".into()),
+                job: Some("ci".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut snap = snapshot(T0, vec![]);
+        snap.runners.section.availability = CiAvailability::Available;
+        snap.runners.items = vec![
+            runner("factory-linux-s1-20270101185719-0a07e4", "online", false),
+            // Slot 2 re-registered while its old registration still lists as busy.
+            runner("factory-linux-s2-20270101185713-ad7774", "online", false),
+            runner("factory-linux-s2-20270101165028-13b2f1", "online", true),
+            runner("factory-linux-s3-20270101120000-deadbe", "offline", false),
+            runner("factory-linux-20270101150205-cb4fb3", "offline", false),
+            runner("mac-mini-2", "offline", false),
+            runner("mac-mini", "online", true),
+            runner("black-mac", "online", false),
+            runner("someone-elses-runner", "offline", false),
+        ];
+        snap.local.units = [
+            "factory-linux-runner@1.service",
+            "factory-linux-runner@2.service",
+            "factory-linux-runner@3.service",
+            "factory-linux-runner@4.service",
+            "amp-runner.service",
+        ]
+        .into_iter()
+        .map(|unit| CiUnit {
+            unit: unit.into(),
+            active_state: Some(
+                if unit.contains("@4") {
+                    "failed"
+                } else {
+                    "active"
+                }
+                .into(),
+            ),
+            ..Default::default()
+        })
+        .collect();
+        let fleet = fleet(&snap);
+        fn states(slots: &[CiSlot]) -> Vec<(&str, &str)> {
+            slots
+                .iter()
+                .map(|s| (s.slot.as_str(), s.state.as_str()))
+                .collect()
+        }
+        assert_eq!(
+            states(&fleet.linux),
+            [
+                ("1", "idle"),
+                ("2", "busy"),
+                ("3", "offline"),
+                ("4", "offline")
+            ]
+        );
+        assert_eq!(
+            fleet.linux[1]
+                .current_job
+                .as_ref()
+                .and_then(|j| j.repo.as_deref()),
+            Some("ad-engine")
+        );
+        assert_eq!(
+            fleet.linux[2].detail.as_deref(),
+            Some("service running, not registered with GitHub")
+        );
+        assert_eq!(fleet.linux[3].detail.as_deref(), Some("service failed"));
+        assert_eq!(
+            states(&fleet.mac),
+            [("mac-mini", "busy"), ("mac-mini-2", "offline")]
+        );
+        assert_eq!(states(&fleet.overflow), [("black-mac", "idle")]);
+        assert_eq!(
+            (
+                fleet.linux_online,
+                fleet.linux_busy,
+                fleet.mac_online,
+                fleet.stale_registrations
+            ),
+            (2, 1, 1, 2)
+        );
+        // Unregistered black-mac is standby, not offline.
+        snap.runners.items.retain(|r| r.name != "black-mac");
+        assert_eq!(
+            states(&super::fleet(&snap).overflow),
+            [("black-mac", "standby")]
+        );
+    }
+
+    #[test]
+    fn fallback_is_judged_by_its_check_and_freshness() {
+        let read = CiFallback {
+            availability: CiAvailability::Available,
+            observed_at_ms: Some(T0),
+            dry_run: Some(false),
+            fallback_active: Some(false),
+            last_check_at_ms: Some(T0 - 4 * MIN),
+            ..Default::default()
+        };
+        let judged = |read: &CiFallback, at: i64| {
+            let f = judge_fallback(read, at);
+            (f.state, f.check_failing)
+        };
+        assert_eq!(judged(&read, T0), ("standby".into(), false));
+        assert_eq!(judged(&read, T0 + 4 * MIN), ("unknown".into(), false));
+        let mut stale = read.clone();
+        stale.last_check_at_ms = Some(T0 - 16 * MIN);
+        assert_eq!(judged(&stale, T0), ("standby".into(), true));
+        let mut active = read.clone();
+        active.fallback_active = Some(true);
+        active.last_check_error = Some("GitHub 502".into());
+        assert_eq!(judged(&active, T0), ("active".into(), true));
+    }
+
+    #[test]
+    fn placement_reads_the_latest_run_of_each_workflow() {
+        let run = |id: i64, workflow: &str, at: i64| CiRun {
+            id,
+            repo: "neon".into(),
+            workflow: Some(workflow.into()),
+            status: Some("completed".into()),
+            conclusion: Some("success".into()),
+            created_ms: Some(at),
+            ..Default::default()
+        };
+        let job = |run_id: i64, name: &str, runner: &str, kind: &str| CiJob {
+            id: run_id * 10 + name.len() as i64,
+            run_id,
+            repo: "neon".into(),
+            name: Some(name.into()),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            runner_name: Some(runner.into()),
+            runner_kind: kind.into(),
+            ..Default::default()
+        };
+        let repo = CiRepo {
+            name: "neon".into(),
+            variables: CiVariables {
+                linux_runner: Some("factory-linux".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Yesterday every job ran on GitHub; today ci runs on slot 2 and deploy stays hosted.
+        let runs = vec![
+            run(1, "CI", T0 - DAY_MS),
+            run(2, "CI", T0 - MIN),
+            run(3, "Deploy", T0 - 2 * MIN),
+        ];
+        let mut jobs = vec![
+            job(1, "ci", "GitHub Actions 12", "github_hosted"),
+            job(
+                2,
+                "ci",
+                "factory-linux-s2-20270101185713-ad7774",
+                "self_hosted",
+            ),
+            job(3, "deploy", "GitHub Actions 40", "github_hosted"),
+        ];
+        let mixed = placement(&repo, &runs, &jobs, false);
+        assert_eq!(mixed.runs_on, "mixed");
+        assert_eq!(mixed.last_run_id, Some(2));
+        assert_eq!(
+            mixed.last_run_runners,
+            [CiRunnerRef {
+                name: Some("factory-linux-s2-20270101185713-ad7774".into()),
+                host: Some("factory-linux".into()),
+                slot: Some("2".into()),
+                kind: "self_hosted".into(),
+            }]
+        );
+        // Without the hosted deploy, only today's CI counts: our Linux, not yesterday's GitHub.
+        jobs.pop();
+        let linux = placement(&repo, &runs[..2], &jobs, false);
+        assert_eq!(linux.runs_on, "our_linux");
+        assert!(!linux.fallback_switched);
+        // The fallback moved the variable to ubuntu-latest.
+        let mut moved = repo.clone();
+        moved.variables.linux_runner = Some("ubuntu-latest".into());
+        assert!(placement(&moved, &runs, &jobs, true).fallback_switched);
+    }
+
+    #[test]
+    fn capacity_measures_busy_slots_waits_and_where_jobs_ran() {
+        let mut db = db();
+        let at = |name: &str,
+                  kind: &str,
+                  id: i64,
+                  created: i64,
+                  started: i64,
+                  completed: Option<i64>| CiJob {
+            id,
+            run_id: id,
+            repo: "ad-engine".into(),
+            name: Some("ci".into()),
+            status: if completed.is_some() {
+                "completed"
+            } else {
+                "in_progress"
+            }
+            .into(),
+            conclusion: completed.map(|_| "success".into()),
+            runner_name: Some(name.into()),
+            runner_kind: kind.into(),
+            created_ms: Some(created),
+            started_ms: Some(started),
+            completed_ms: completed,
+            ..Default::default()
+        };
+        let now = T0;
+        let s1 = "factory-linux-s1-20270101185719-0a07e4";
+        let s2 = "factory-linux-s2-20270101185713-ad7774";
+        let jobs = vec![
+            // 20 min on slot 1 after a 1 min wait; 10 min on slot 2 after 3 min, still running.
+            at(
+                s1,
+                "self_hosted",
+                1,
+                now - 31 * MIN,
+                now - 30 * MIN,
+                Some(now - 10 * MIN),
+            ),
+            at(s2, "self_hosted", 2, now - 13 * MIN, now - 10 * MIN, None),
+            // 6 min on a Mac mini after 5 min; a GitHub-hosted job after 2 min.
+            at(
+                "mac-mini",
+                "self_hosted",
+                3,
+                now - 25 * MIN,
+                now - 20 * MIN,
+                Some(now - 14 * MIN),
+            ),
+            at(
+                "GitHub Actions 7",
+                "github_hosted",
+                4,
+                now - 12 * MIN,
+                now - 10 * MIN,
+                Some(now - 5 * MIN),
+            ),
+        ];
+        record(&mut db, &snapshot(now, jobs)).unwrap();
+        // A job that left every list unfinished two hours ago is busy only until 3 min after
+        // it was last seen, and a skipped job counts nowhere.
+        let mut lost = snapshot(
+            now - 2 * 3_600_000,
+            vec![at(
+                s1,
+                "self_hosted",
+                5,
+                now - 3 * 3_600_000,
+                now - 3 * 3_600_000,
+                None,
+            )],
+        );
+        let mut skipped = at(
+            s2,
+            "self_hosted",
+            6,
+            now - 50 * MIN,
+            now - 50 * MIN,
+            Some(now - 50 * MIN),
+        );
+        skipped.conclusion = Some("skipped".into());
+        lost.jobs.push(skipped);
+        record(&mut db, &lost).unwrap();
+
+        let day = capacity(&db, "24h", now - DAY_MS, now, 0).unwrap();
+        assert_eq!(day.bucket_ms, 4 * MIN);
+        assert_eq!(day.period_ms, 3_600_000);
+        let busy = |f: fn(&CiUtilizationPoint) -> f64| {
+            day.utilization
+                .iter()
+                .map(|p| f(p) * ((p.ts_ms + day.bucket_ms).min(now) - p.ts_ms) as f64)
+                .sum::<f64>()
+                / MIN as f64
+        };
+        // 20 + 10 Linux minutes now, plus the lost job's 1 h + 3 min.
+        assert!(
+            (busy(|p| p.linux_busy) - 93.0).abs() < 0.1,
+            "{}",
+            busy(|p| p.linux_busy)
+        );
+        assert!((busy(|p| p.mac_busy) - 6.0).abs() < 0.1);
+        let t = &day.totals;
+        assert_eq!(
+            (t.jobs_self_hosted, t.jobs_github_hosted, t.jobs_other),
+            (4, 1, 0)
+        );
+        // Self-hosted waits 0 (lost job), 1, 3, 5 min: median 2 min, p95 5 min.
+        assert_eq!(
+            (t.wait_median_ms, t.wait_p95_ms),
+            (Some(2 * MIN), Some(5 * MIN))
+        );
+        assert_eq!(t.hosted_wait_median_ms, Some(2 * MIN));
+        assert_eq!(
+            day.periods.iter().map(|p| p.jobs_self_hosted).sum::<i64>(),
+            4
+        );
+        // 7 days: local days at UTC-5, everything today.
+        let week = capacity(&db, "7d", now - 7 * DAY_MS, now, -300).unwrap();
+        assert_eq!(week.period_ms, DAY_MS);
+        assert_eq!(week.periods.last().unwrap().jobs_self_hosted, 4);
+        let plan =
+            factory_db::explain::query_plan(&db, CAPACITY_SQL, params![now - DAY_MS, now]).unwrap();
+        factory_db::explain::validate(
+            &plan,
+            &[factory_db::explain::RequiredSearch {
+                table: "ci_jobs",
+                index: Some("ci_jobs_started"),
+            }],
+            &[],
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn retention_keeps_recent_rows() {
         let mut db = db();
         record(
@@ -1469,7 +2498,15 @@ mod tests {
             (Some(RunnerStatus::Busy), Some(2), Some(0))
         );
         let input = store.alert_input(T0 + MIN).unwrap();
-        assert_eq!(input.stuck.iter().map(|j| j.id).collect::<Vec<_>>(), [1]);
+        assert_eq!(
+            input
+                .stuck
+                .unwrap()
+                .iter()
+                .map(|j| j.id)
+                .collect::<Vec<_>>(),
+            [1]
+        );
         // An older file never replaces the newer one held.
         assert!(
             store
@@ -1486,14 +2523,14 @@ mod tests {
         let mut republished = snap.clone();
         republished.observed_at_ms = T0 + 5 * MIN;
         store.apply(Read::Snapshot(Box::new(republished)));
-        assert!(store.alert_input(T0 + 5 * MIN).is_none());
+        assert!(store.alert_input(T0 + 5 * MIN).unwrap().stuck.is_none());
         // A blocked queue holds too.
         let mut blocked = snap;
         blocked.observed_at_ms = T0 + 6 * MIN;
         blocked.github_observed_at_ms = Some(T0 + 6 * MIN);
         blocked.queue.section.availability = CiAvailability::Blocked;
         store.apply(Read::Snapshot(Box::new(blocked)));
-        assert!(store.alert_input(T0 + 6 * MIN).is_none());
+        assert!(store.alert_input(T0 + 6 * MIN).unwrap().stuck.is_none());
         store.apply(Read::Failed(CiAvailability::PermissionDenied, "no".into()));
         assert_eq!(
             store.view(T0 + 6 * MIN, &[], None).availability,
