@@ -57,6 +57,13 @@ async fn main() -> Result<()> {
         nut_addr: args.nut_addr,
         tracking_timeout: Duration::from_secs(10),
         trusted_peer_uid: args.trusted_peer_uid,
+        // Effective UID: the owner of the sockets this process's user opens.
+        service_uid: std::fs::read_to_string("/proc/self/status")?
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .and_then(|ids| ids.split_whitespace().nth(1))
+            .context("missing effective UID")?
+            .parse()?,
         allowed_logins: args.allowed_logins,
         hostname: std::fs::read_to_string("/proc/sys/kernel/hostname")?
             .trim()

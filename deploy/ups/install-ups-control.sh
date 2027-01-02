@@ -85,6 +85,7 @@ systemctl daemon-reload
 systemctl enable factory-ups-control.service
 systemctl restart factory-ups-control.service
 # No health bypass: an untrusted local socket with forged identity must be denied.
+# ups-control audits this service-UID denial as a self-check and never alerts.
 code=$(runuser -u factory-ups-control -- curl --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 --max-time 5 --noproxy '*' -o /dev/null -w '%{http_code}' -H "Tailscale-User-Login: ${3%%,*}" http://127.0.0.1:8090/control)
 [[ $code == 403 ]] || fail "Forged local identity was not rejected (HTTP $code); rollback required: $snapshot"
 systemctl is-active --quiet factory-ups-control.service

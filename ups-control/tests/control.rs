@@ -152,6 +152,11 @@ impl Harness {
     }
 
     async fn with_hostname(trusted: u32, hostname: &str) -> Self {
+        // No test client runs as UID u32::MAX, the kernel's invalid UID.
+        Self::build(trusted, hostname, u32::MAX).await
+    }
+
+    async fn build(trusted: u32, hostname: &str, service_uid: u32) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::write(root.join("ups-status"), "OL").unwrap();
@@ -197,6 +202,7 @@ impl Harness {
             nut_addr: format!("127.0.0.1:{nut}").parse().unwrap(),
             tracking_timeout: TRACKING_TIMEOUT,
             trusted_peer_uid: trusted,
+            service_uid,
             allowed_logins: vec!["DGarbs51@github".into(), "metacometdave@github".into()],
             hostname: hostname.into(),
             boot_id: "test-boot".into(),
@@ -516,6 +522,66 @@ async fn real_socket_guard_and_notification_throttle() {
     ] {
         assert_eq!(h.request(path, Some("DGarbs51@github"), body).await.0, 429);
     }
+}
+
+#[tokio::test]
+async fn service_self_check_is_audited_but_never_notifies() {
+    // The installer and deploy probe send an allowed login as the service user.
+    let h = Harness::build(uid() + 1, "synthetic-host", uid()).await;
+    // Ten exceeds the eight-row budget, so a summary row could also alert.
+    for _ in 0..10 {
+        assert_eq!(
+            h.request("/v1/state", Some("DGarbs51@github"), None)
+                .await
+                .0,
+            403
+        );
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    h.flush_notifications().await.unwrap();
+    h.flush_notifications().await.unwrap();
+    let rows = h.control.store.rows(100, i64::MAX).await.unwrap();
+    assert_eq!(rows.len(), 8);
+    assert!(rows.iter().all(|r| r.event == "guard-deny"
+        && r.login.as_deref() == Some("DGarbs51@github")
+        && r.result == "untrusted peer or identity (service self-check)"));
+    let queued: i64 = Connection::open(h.dir.path().join("audit.db"))
+        .unwrap()
+        .query_row("SELECT count(*) FROM audit WHERE notify>0", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(queued, 0);
+    assert!(
+        fs::read_to_string(h.dir.path().join("slack-posts.jsonl"))
+            .unwrap_or_default()
+            .is_empty()
+    );
+    assert!(h.received().is_empty());
+
+    // Any other untrusted peer claiming the same login is still an alert.
+    let real = Harness::new(uid() + 1).await;
+    assert_eq!(
+        real.request("/v1/state", Some("DGarbs51@github"), None)
+            .await
+            .0,
+        403
+    );
+    real.flush_notifications().await.unwrap();
+    let posts = real.posts();
+    assert_eq!(posts.len(), 1);
+    let post = posts[0].to_string();
+    assert!(
+        post.contains("UPS control blocked an untrusted request"),
+        "{post}"
+    );
+    assert!(post.contains("*Login*\\nDGarbs51@github"), "{post}");
+    assert!(
+        post.contains("*Result*\\nuntrusted peer or identity\""),
+        "{post}"
+    );
 }
 
 #[tokio::test]

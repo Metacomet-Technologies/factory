@@ -156,7 +156,9 @@ Durations read "under 1 min", "12 min", "1 h" or "1 h 5 min", never "0 min", and
 run from when the alert opened to the confirmed recovery (from the start of a UPS
 outage). Info alerts have no reply: a satellite's notice is edited to Healthy, and a
 pricing notice to `:information_source: *Info · Confirmed: <model>*`. UPS control
-audit notices and the unclean-shutdown notice are one-shot and never edited.
+audit notices and the unclean-shutdown notice are one-shot and never edited. A deploy's
+own forged-identity check of UPS control is audited but never posted
+([UPS control identity](ups.md#control-identity-is-checked-independently-of-factory-api)).
 
 The reply and the update are separate persisted deliveries; a failed update does not
 replay an accepted reply. A parent is never deleted or replaced, and the same open key

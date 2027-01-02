@@ -149,6 +149,11 @@ UID or header can substitute for a unique live match.
 The default users are `DGarbs51@github,metacometdave@github`, case-sensitive.
 Denials always return 403. The bounded audit samples retain the claimed,
 untrusted login; excess denials are counted in aggregate as described below.
+A denied allowlisted login whose socket belongs to the control service's own UID
+is the installer's or deploy probe's forged-identity check. Only that service user
+or root can own such a socket, and root is the trusted peer, so no outside caller
+can claim it. Its audit row says `untrusted peer or identity (service self-check)`
+and is never queued for Slack or counted in a summary; every other denial alerts.
 
 The current [Serve documentation, Identity headers](https://tailscale.com/kb/1312/serve#identity-headers)
 explicitly says: “These identity headers are not populated for traffic originating
@@ -283,7 +288,8 @@ with no login and the suppressed count, then renews the budget. This happens eve
 if the flood stops; empty summaries are omitted. Windows can extend while the
 worker is busy. Restart resets the budget and loses any unflushed suppressed count.
 Sample and summary guard alerts share the existing at-most-one-per-minute Slack
-selection rule. Failed Slack delivery remains queued for retry.
+selection rule. Service self-checks are audited with nothing queued, so they never
+use that allowance or hide a real denial. Failed Slack delivery remains queued for retry.
 Delivery is at-least-once: a crash after posting but before acknowledgement can
 duplicate a post. Unknown dispatches are reported after 30 seconds.
 
@@ -333,8 +339,9 @@ and never changes it. No missed monthly tests catch up.
 The control installer takes `PREBUILT_BINARY TRUSTED_UID ALLOWED_LOGINS_CSV`,
 supports read-only `--dry-run`/`--preflight`, snapshots binary/units/enabled and
 active state, then starts the daemon and timer. Its HTTP check is a forged allowed
-header from the untrusted service UID, which must return 403. It never runs a test
-or a power action. Reruns converge on the same files, preserve the database and
+header from the untrusted service UID, which must return 403. The deploy health
+probe sends the same request. Both are audited as service self-checks without a
+Slack alert. It never runs a test or a power action. Reruns converge on the same files, preserve the database and
 take a fresh snapshot; they restart the service. Rollback restores files/service
 state and leaves the user, audit DB and verified snapshots intact. It does not
 automatically downgrade a database for an older binary.

@@ -38,11 +38,12 @@ healthy_at() {
             fi
         elif [[ $component == ups-control ]]; then
             # No unauthenticated health bypass. Check the executing inode's SHA
-            # and that a forged local identity still receives 403.
+            # and that a forged allowed identity from the service user still
+            # receives 403. ups-control audits that denial without a Slack alert.
             pid=$(systemctl show factory-ups-control.service -p MainPID --value)
             [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
             cmp -s "/proc/$pid/exe" target/release/factory-ups-control || return 1
-            [[ $(runuser -u factory-ups-control -- curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/control) == 403 ]] || return 1
+            [[ $(runuser -u factory-ups-control -- curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Tailscale-User-Login: ${logins%%,*}" http://127.0.0.1:8090/control) == 403 ]] || return 1
         fi
     done
     if [[ $component == kiosk ]]; then

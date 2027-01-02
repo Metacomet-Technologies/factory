@@ -58,6 +58,10 @@ pub struct Config {
     /// uses 10 s, which the PENDING audit and response texts state.
     pub tracking_timeout: Duration,
     pub trusted_peer_uid: u32,
+    /// This service's own UID. Only it or root can own a loopback socket with
+    /// this UID, so a denied request from it is the installer's or deploy
+    /// probe's forged-identity check: audited, never posted to Slack.
+    pub service_uid: u32,
     pub allowed_logins: Vec<String>,
     pub hostname: String,
     pub boot_id: String,
@@ -396,24 +400,25 @@ impl Control {
             .await
     }
 
-    async fn guard_denial(&self, login: Option<&str>) -> Result<()> {
+    async fn guard_denial(&self, login: Option<&str>, self_check: bool) -> Result<()> {
         // Hold this lock through the write: denied callers can occupy at most
         // one pool slot, independently of the allowed-login request budget.
         let mut denials = self.guard_denials.lock().await;
         if denials.recorded >= 8 {
-            denials.suppressed = denials.suppressed.saturating_add(1);
+            // The summary row notifies, so it counts only real denials.
+            if !self_check {
+                denials.suppressed = denials.suppressed.saturating_add(1);
+            }
             return Ok(());
         }
         denials.recorded += 1;
-        self.audit(
-            "guard-deny",
-            login,
-            None,
-            "untrusted peer or identity",
-            None,
-            true,
-        )
-        .await?;
+        let result = if self_check {
+            "untrusted peer or identity (service self-check)"
+        } else {
+            "untrusted peer or identity"
+        };
+        self.audit("guard-deny", login, None, result, None, !self_check)
+            .await?;
         Ok(())
     }
 
@@ -922,7 +927,8 @@ async fn handle(
         &control.config.allowed_logins,
     ) {
         // An untrusted header is an assertion, not an authenticated identity.
-        if control.guard_denial(login).await.is_err() {
+        let self_check = uid == Some(control.config.service_uid);
+        if control.guard_denial(login, self_check).await.is_err() {
             eprintln!("guard denial audit write failed");
         }
         return reply(StatusCode::FORBIDDEN, "identity guard denied");
