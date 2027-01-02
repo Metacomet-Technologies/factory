@@ -5,6 +5,7 @@
 //! lives in a small JSON file (never SQLite) so restarts do not repost. A source
 //! that cannot be read holds its open alerts until readable again. UPS alone
 //! alerts on communication loss after 60 s. Never log the Slack token.
+use crate::alert_messages::{self as messages, Message, Style};
 use crate::network::Layer;
 use crate::network_diagnosis::LinkState;
 use crate::network_history::{
@@ -27,7 +28,7 @@ pub const DEFAULT_SLACK_URL: &str = "https://slack.com/api";
 pub const DEFAULT_BACKUP_STATUS: &str = "/var/lib/factory-backup-status/status.json";
 /// Written by deploy/autodeploy.sh on factory-gpu.
 pub const DEFAULT_DEPLOY_STATUS: &str = "/var/lib/factory-autodeploy/status.json";
-pub const DASHBOARD_URL: &str = "https://factory-gpu.bearded-pompano.ts.net";
+pub const DASHBOARD_URL: &str = messages::DASHBOARD_URL;
 /// systemd credential name; the unit loads it with `LoadCredential=`.
 pub const TOKEN_CREDENTIAL: &str = "slack-bot-token";
 pub const INTERVAL: Duration = Duration::from_secs(30);
@@ -77,17 +78,6 @@ const KVM_THROTTLING: &str = "devices:factory-kvm:kvmd:throttling";
 /// satellite CI host that charts everything else, and whose being off is the fleet's
 /// info notice.
 const MAC_LOW_DISK: &str = "devices:factory-mac:disk:low_free";
-/// Console platform alerts (docs/alerts.md, "Console platform"). Each key is
-/// `devices:{device_id}:{suffix}`; satellites only warn. All of them hold while the
-/// device is offline or its live sample is stale, and never read backfilled samples.
-const PLATFORM_ALERTS: [&str; 6] = [
-    "battery:health_drop",
-    "t2:drivers",
-    "cooling:fan_stopped",
-    "kernel:oom",
-    "systemd:failed:",
-    "kiosk:liveness",
-];
 /// Battery health (full ÷ design) at least 5 points under the baseline for 30 min of
 /// live samples opens; 30 min within 3 points clears. The baseline rises with any
 /// higher reading and re-anchors after 30 days without an open alert, so slow aging
@@ -115,6 +105,8 @@ const RETENTION_SKIP_MS: i64 = 24 * 3_600_000;
 const BACKUP_RUN_MS: i64 = 2 * 3_600_000;
 /// The auto-deploy timer checks main every 2 minutes.
 const DEPLOY_STALE_MS: i64 = 15 * 60_000;
+/// main must stay red this long before deploy:main_red opens.
+const DEPLOY_RED_MS: i64 = 30 * 60_000;
 const MAX_BACKOFF_MS: i64 = 15 * 60_000;
 const MAX_RECOVERY_ATTEMPTS: u32 = 12;
 const SOURCES: [&str; 15] = [
@@ -339,6 +331,14 @@ struct Open {
     next_post_ms: i64,
     #[serde(default)]
     ups: Option<UpsOutage>,
+    /// (label, URL) buttons only the opening signal knows, such as the stuck job or
+    /// the failed commit's checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    links: Vec<(String, String)>,
+    /// Titles of child alerts this one covered (docs/alerts.md, "Grouped alerts"); they
+    /// were not posted on their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    children: Vec<String>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct UpsOutage {
@@ -490,15 +490,6 @@ pub struct Engine {
     dirty: bool,
 }
 
-/// (device id, suffix) of a console platform alert key.
-fn platform_alert(key: &str) -> Option<(&str, &str)> {
-    let (device, rest) = key.strip_prefix("devices:")?.split_once(':')?;
-    PLATFORM_ALERTS
-        .iter()
-        .any(|suffix| rest.starts_with(suffix))
-        .then_some((device, rest))
-}
-
 fn one_line(text: &str, limit: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.chars().count() <= limit {
@@ -567,312 +558,161 @@ impl UpsOutage {
         };
     }
 }
-fn escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+/// The opening post for an open alert: the catalog message, when it began, the child
+/// alerts it covers, and the run, job or commit links saved when it opened.
+fn opening(config: &Config, open: &Open, children: &[String]) -> serde_json::Value {
+    let mut message = messages::describe(&open.key, &open.summary);
+    decorate(&mut message, open, children);
+    message.payload(
+        &config.channel,
+        messages::node_of(&open.key),
+        &open.key,
+        open.opened_at_ms,
+        Style::of(open.severity),
+        None,
+    )
 }
-
-struct Message {
-    title: String,
-    fields: Vec<(String, String)>,
+fn decorate(message: &mut Message, open: &Open, children: &[String]) {
+    message.first_date_field(
+        "Since",
+        open.opened_at_ms - messages::debounce_ms(&open.key),
+    );
+    if !children.is_empty() {
+        message.field("Also affected", children.join(", "));
+    }
+    message.lead_buttons(&open.links);
 }
-
-impl Message {
-    fn new(title: impl Into<String>) -> Self {
-        Self {
-            title: title.into(),
-            fields: vec![],
-        }
-    }
-
-    fn field(&mut self, label: &str, value: impl Into<String>) {
-        self.fields.push((label.into(), value.into()));
-    }
-
-    fn notice(config: &Config, key: &str, text: &str, at: i64) -> serde_json::Value {
-        let mut message = Self::new("factory-gpu unclean shutdown recorded");
-        message.field(
-            "Counter transition",
-            text.strip_prefix("factory-gpu: unclean shutdown recorded on ")
-                .unwrap_or(text),
+/// The one-shot unclean shutdown notice; its fallback text stays the exact transition.
+fn notice(config: &Config, key: &str, text: &str, at: i64) -> serde_json::Value {
+    let message = messages::describe(key, text);
+    let mut payload = message.payload(
+        &config.channel,
+        "factory-gpu",
+        key,
+        at,
+        Style::Warning,
+        None,
+    );
+    payload["text"] = text.into();
+    payload
+}
+/// The threaded recovery reply (none for info alerts, which only update the parent) and
+/// the resolved parent update, for an alert that cleared at `cleared_at`.
+fn resolution(
+    config: &Config,
+    open: &Open,
+    cleared_at: i64,
+    elapsed: &str,
+    facts: &[(&str, String)],
+    ts: &str,
+) -> (Option<serde_json::Value>, serde_json::Value) {
+    let node = messages::node_of(&open.key);
+    let info = open.severity == AlertSeverity::Info;
+    let confirmed = info && open.key.starts_with("pricing:");
+    let mut parent = messages::describe(&open.key, &open.summary);
+    decorate(&mut parent, open, &open.children);
+    let reply = (!info).then(|| {
+        let mut reply = Message::recovery(&parent, elapsed);
+        reply.date_field(
+            "Started",
+            open.opened_at_ms - messages::debounce_ms(&open.key),
         );
-        let mut payload = message.payload(config, key, at, "warning", None);
-        payload["text"] = text.into();
+        for (label, value) in facts {
+            reply.field(label, value);
+        }
+        if !open.children.is_empty() {
+            reply.field("Also affected", open.children.join(", "));
+        }
+        let mut payload = reply.payload(
+            &config.channel,
+            node,
+            &open.key,
+            cleared_at,
+            Style::Resolved,
+            None,
+        );
+        payload["thread_ts"] = ts.into();
         payload
-    }
-
-    // Summaries remain the API/state contract, including alerts saved by older binaries.
-    fn alert(key: &str, summary: &str) -> Self {
-        let mut message = Self::new(summary);
-        if let Some(node) = key.strip_prefix("node:") {
-            message.title = format!("{node} offline");
-            message.field("Duration", "more than 5 min");
-        } else if let Some(service) = key.strip_prefix("service:") {
-            message.title = format!("{service} failing");
-            if let Some((checks, error)) = summary
-                .split_once(" failing for ")
-                .and_then(|(_, s)| s.split_once(": "))
-            {
-                message.field("Checks", checks);
-                message.field("Error", error);
-            } else {
-                message.field("Details", summary);
-            }
-        } else if key == "gpu:temperature" {
-            message.title = "GPU temperature high".into();
-            if let Some((value, threshold)) = summary
-                .strip_prefix("GPU temperature ")
-                .and_then(|s| s.split_once(", "))
-            {
-                message.field("Temperature", value);
-                message.field("Threshold", threshold);
-            }
-        } else if key.starts_with("ups:") {
-            let (title, detail) = summary.split_once(": ").unwrap_or((summary, ""));
-            message.title = title.into();
-            let readings = if key == "ups:comms_lost" || key.starts_with("ups:self_test:") {
-                let (reason, rest) = detail.split_once("; ").unwrap_or((detail, ""));
-                message.field(
-                    if key == "ups:comms_lost" {
-                        "Last read"
-                    } else {
-                        "Result"
-                    },
-                    reason,
-                );
-                rest
-            } else {
-                detail
-            };
-            let (readings, rest) = readings.split_once("; ").unwrap_or((readings, ""));
-            for (label, value) in ["charge", "runtime", "load", "input"]
-                .into_iter()
-                .zip(readings.split(", "))
-            {
-                message.field(label, value.strip_prefix(label).unwrap_or(value).trim());
-            }
-            if let Some(thresholds) = rest.strip_prefix("shutdown thresholds: ") {
-                for (label, value) in ["charge", "runtime"]
-                    .into_iter()
-                    .zip(thresholds.split(", "))
-                {
-                    message.field(
-                        &format!("Shutdown {label}"),
-                        value.strip_prefix(label).unwrap_or(value).trim(),
-                    );
-                }
-            } else if !rest.is_empty() {
-                message.field("Note", rest);
-            }
-        } else if key.starts_with("network:") && key.ends_with("_down") {
-            let (title, detail) = summary.split_once(" for ").unwrap_or((summary, ""));
-            message.title = title.into();
-            if let Some((elapsed, rest)) = detail.split_once(": ") {
-                message.field("Duration", elapsed);
-                let (cause, peaks) = rest.split_once("; ").unwrap_or((rest, ""));
-                message.field("Cause", cause);
-                for peak in peaks.split(", ").filter(|s| !s.is_empty()) {
-                    if let Some((label, value)) =
-                        peak.strip_prefix("peak ").and_then(|s| s.split_once(' '))
-                    {
-                        message.field(&format!("Peak {label}"), value);
-                    }
-                }
-            }
-        } else if key == "network:throughput_low" {
-            message.title = "Network throughput low".into();
-            if let Some((threshold, rates)) = summary.split_once(": ") {
-                message.field(
-                    "Threshold",
-                    threshold
-                        .strip_prefix("network throughput ")
-                        .unwrap_or(threshold),
-                );
-                if let Some((download, upload)) = rates.split_once("; ") {
-                    message.field("Download", download.trim_start_matches("download "));
-                    message.field("Upload", upload.trim_start_matches("upload "));
-                }
-            }
+    });
+    let mut update = parent.resolved(elapsed, confirmed).payload(
+        &config.channel,
+        node,
+        &open.key,
+        open.opened_at_ms,
+        if confirmed {
+            Style::Neutral
         } else {
-            let platform_title;
-            let (title, details) = match key {
-                "meter:sync" => (
-                    "Meter sync gap",
-                    summary.strip_prefix("meter sync gap: ").unwrap_or(summary),
-                ),
-                "backup:status" => (
-                    "Backup needs attention",
-                    summary.strip_prefix("backup: ").unwrap_or(summary),
-                ),
-                "deploy:stale" => ("Auto-deploy stale", summary),
-                "gpu:xid" => ("NVIDIA Xid error", summary),
-                "gpu:unavailable" => ("GPU unavailable", summary),
-                "gpu:hw_slowdown" => ("GPU hardware slowdown", summary),
-                "kernel:oom" => ("OOM kill on factory-gpu", summary),
-                "kernel:hardware" => ("Kernel hardware error on factory-gpu", summary),
-                _ if key.starts_with("systemd:failed:") => ("systemd unit failed", summary),
-                _ if key.starts_with("systemd:restart_loop:") => {
-                    ("systemd unit restart loop", summary)
-                }
-                _ if key.starts_with("devices:fan:") => ("Fan stopped", summary),
-                _ if platform_alert(key).is_some() => {
-                    let (device, rest) = platform_alert(key).unwrap_or_default();
-                    platform_title = match rest {
-                        "battery:health_drop" => format!("Battery health dropped on {device}"),
-                        "t2:drivers" => format!("T2 drivers missing on {device}"),
-                        "cooling:fan_stopped" => {
-                            format!("Chassis fan stopped while hot on {device}")
-                        }
-                        "kernel:oom" => format!("OOM kill on {device}"),
-                        "kiosk:liveness" => format!("Kiosk not live on {device}"),
-                        _ => format!("systemd unit failed on {device}"),
-                    };
-                    (platform_title.as_str(), summary)
-                }
-                CI_STUCK => ("CI job stuck in queue", summary),
-                KVM_TEMPERATURE => ("factory-kvm over temperature", summary),
-                KVM_THROTTLING => ("factory-kvm throttling", summary),
-                MAC_LOW_DISK => (
-                    "factory-mac low on disk space",
-                    summary.strip_prefix("factory-mac: ").unwrap_or(summary),
-                ),
-                _ if key.starts_with("devices:fs:") && key.ends_with(":filling") => {
-                    ("Filesystem filling fast", summary)
-                }
-                "deploy:main_red" => ("main failed CI", summary),
-                "deploy:failed" => ("Auto-deploy rolled back", summary),
-                "clock:ntp" => (
-                    "factory-gpu clock not NTP-synchronized",
-                    summary.split_once("; ").map_or(summary, |(_, s)| s),
-                ),
-                "network:speedtest_failing" => (
-                    "Network speed test failing",
-                    summary
-                        .strip_prefix("network speed test failing: ")
-                        .unwrap_or(summary),
-                ),
-                _ if key.starts_with("pricing:") => (
-                    "Pricing reference change pending",
-                    summary.strip_prefix("pricing.changed: ").unwrap_or(summary),
-                ),
-                _ => ("Factory alert", summary),
-            };
-            message.title = title.into();
-            message.field("Details", details);
-        }
-        message
-    }
-
-    fn payload(
-        &self,
-        config: &Config,
-        key: &str,
-        at: i64,
-        style: &str,
-        suffix: Option<&str>,
-    ) -> serde_json::Value {
-        use serde_json::json;
-        let node = key
-            .strip_prefix("node:")
-            .or_else(|| {
-                key.strip_prefix("service:")
-                    .and_then(|s| s.split_once('/').map(|(n, _)| n))
+            Style::Resolved
+        },
+        Some(&format!("resolved after {elapsed}")),
+    );
+    update["ts"] = ts.into();
+    (reply, update)
+}
+/// Links that need the signal itself (a job, run or commit), saved when the alert opens
+/// because the summary does not carry them.
+fn opening_links(key: &str, signals: &Signals) -> Vec<(String, String)> {
+    let repo = messages::REPO_URL;
+    match key {
+        CI_STUCK => signals
+            .ci
+            .as_ref()
+            .and_then(|input| input.stuck.first())
+            .map(|job| {
+                vec![
+                    (
+                        "Open stuck job".to_string(),
+                        format!(
+                            "{}/{}/actions/runs/{}/job/{}",
+                            messages::ORG_URL,
+                            job.repo,
+                            job.run_id,
+                            job.id
+                        ),
+                    ),
+                    (
+                        "Repository Actions".to_string(),
+                        format!("{}/{}/actions", messages::ORG_URL, job.repo),
+                    ),
+                ]
             })
-            .or_else(|| {
-                key.starts_with("devices:factory-kvm:kvmd:")
-                    .then_some(crate::kvm::DEVICE_ID)
+            .unwrap_or_default(),
+        "deploy:main_red" => signals
+            .deploy
+            .as_ref()
+            .map(|status| {
+                vec![
+                    (
+                        "Open CI run".to_string(),
+                        format!("{repo}/commit/{}/checks", status.main_sha),
+                    ),
+                    (
+                        "Open commit".to_string(),
+                        format!("{repo}/commit/{}", status.main_sha),
+                    ),
+                ]
             })
-            .or_else(|| platform_alert(key).map(|(device, _)| device))
-            .or_else(|| (key == MAC_LOW_DISK).then_some(crate::macos::DEVICE_ID))
-            .unwrap_or("factory-gpu");
-        let (path, page) = if key.starts_with("node:")
-            || key.starts_with("devices:factory-kvm:kvmd:")
-            || key == MAC_LOW_DISK
-            || platform_alert(key).is_some()
-            || key.starts_with("gpu:")
-            || key.starts_with("kernel:")
-            || key.starts_with("systemd:")
-            || key.starts_with("devices:fan:")
-            || (key.starts_with("devices:fs:") && key.ends_with(":filling"))
-            || key.starts_with("devices:unsafe_shutdowns:")
-        {
-            let segment: String = node
-                .bytes()
-                .map(|b| {
-                    if b.is_ascii_alphanumeric() || b"-_.".contains(&b) {
-                        (b as char).to_string()
-                    } else {
-                        format!("%{b:02X}")
-                    }
-                })
-                .collect();
-            (format!("/devices/{segment}"), "devices page")
-        } else if key.starts_with("ups:") {
-            ("/ups".into(), "UPS page")
-        } else if key.starts_with("network:") {
-            ("/network".into(), "network page")
-        } else if key.starts_with("ci:") {
-            ("/ci".into(), "CI page")
-        } else if key == "meter:sync" || key.starts_with("pricing:") {
-            ("/llm".into(), "LLM page")
-        } else {
-            ("/".into(), "dashboard")
-        };
-        let link = format!("<{DASHBOARD_URL}{path}|Open {page}>");
-        let (icon, color) = match style {
-            "critical" => (":rotating_light:", "#ff6a4f"),
-            "warning" => (":warning:", "#ffd447"),
-            "resolved" => (":white_check_mark:", "#7ee081"),
-            _ => (":information_source:", "#728894"),
-        };
-        let title = escape(&self.title);
-        let mut body = json!({"channel":config.channel,"text":format!("{icon} {title}"),"unfurl_links":false,"unfurl_media":false});
-        if style == "info" {
-            let details = self
-                .fields
-                .iter()
-                .map(|(_, v)| escape(v))
-                .collect::<Vec<_>>()
-                .join(" · ");
-            body["blocks"] = json!([{"type":"context","elements":[{"type":"mrkdwn","verbatim":true,"text":format!(":information_source: {title} · {details} · {link}")}]}]);
-            return body;
-        }
-        let utc = chrono::DateTime::from_timestamp_millis(at)
-            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
-            .unwrap_or_else(|| "unknown UTC time".into());
-        let mut context = format!(
-            "{} · {} · <!date^{}^{{date_short_pretty}} {{time}}|{utc}> · {link}",
-            escape(node),
-            escape(key),
-            at / 1000
-        );
-        if let Some(suffix) = suffix {
-            context.push_str(&format!(" · {}", escape(suffix)));
-        }
-        let mut blocks = vec![
-            json!({"type":"section","text":{"type":"mrkdwn","verbatim":true,"text":format!("*{title}*")}}),
-        ];
-        if !self.fields.is_empty() {
-            blocks.push(json!({"type":"section","fields":self.fields.iter().take(10).map(|(label, value)| json!({"type":"mrkdwn","verbatim":true,"text":format!("*{}*\n{}",escape(label),escape(value))})).collect::<Vec<_>>()}));
-        }
-        blocks.push(
-            json!({"type":"context","elements":[{"type":"mrkdwn","verbatim":true,"text":context}]}),
-        );
-        body["attachments"] = json!([{"color":color,"blocks":blocks}]);
-        body
+            .unwrap_or_default(),
+        "deploy:failed" => signals
+            .deploy
+            .as_ref()
+            .and_then(|status| status.failure.as_ref())
+            .map(|failure| {
+                vec![
+                    (
+                        "Open commit".to_string(),
+                        format!("{repo}/commit/{}", failure.sha),
+                    ),
+                    (
+                        "Open CI run".to_string(),
+                        format!("{repo}/commit/{}/checks", failure.sha),
+                    ),
+                ]
+            })
+            .unwrap_or_default(),
+        _ => vec![],
     }
 }
-
-fn style(severity: AlertSeverity) -> &'static str {
-    match severity {
-        AlertSeverity::Critical => "critical",
-        AlertSeverity::Warning => "warning",
-        AlertSeverity::Info => "info",
-    }
-}
-
 async fn send(
     client: &reqwest::Client,
     config: &Config,
@@ -1011,32 +851,46 @@ impl Engine {
                     .find(|a| a.key == item.key && a.summary == summary);
                 let opened_at = recent.map_or(item.next_post_ms, |a| a.opened_at_ms);
                 let cleared_at = recent.map_or(item.next_post_ms, |a| a.cleared_at_ms);
-                let mut parent = Message::alert(&item.key, summary);
-                let mut reply = Message::new(format!("Resolved after {elapsed}: {}", parent.title));
+                let mut facts = vec![];
                 if let Some((charge, rest)) = minima.split_once(", minimum runtime ") {
-                    reply.field("Minimum charge", charge);
+                    facts.push(("Lowest charge", charge.to_string()));
                     let (runtime, reason) = rest.split_once("; ").unwrap_or((rest, ""));
-                    reply.field("Minimum runtime", runtime);
+                    facts.push(("Lowest runtime", runtime.to_string()));
                     if !reason.is_empty() {
-                        reply.field("Outage end reason", reason);
+                        facts.push(("Outage ended by", reason.to_string()));
                     }
                 }
-                parent.title = format!("Resolved: {}", parent.title);
-                let mut update = parent.payload(
-                    &self.config,
-                    &item.key,
-                    opened_at,
-                    "resolved",
-                    Some(&format!("resolved after {elapsed}")),
-                );
-                update["ts"] = ts.clone().into();
+                let open = Open {
+                    key: item.key.clone(),
+                    severity: recent.map_or(AlertSeverity::Warning, |a| a.severity),
+                    summary: summary.into(),
+                    opened_at_ms: opened_at,
+                    slack_ts: Some(ts.clone()),
+                    attempts: 0,
+                    next_post_ms: 0,
+                    ups: None,
+                    links: vec![],
+                    children: vec![],
+                };
+                let (reply, update) =
+                    resolution(&self.config, &open, cleared_at, elapsed, &facts, ts);
                 self.queue(&item.key, ts, update, true, item.next_post_ms);
-                let mut payload =
-                    reply.payload(&self.config, &item.key, cleared_at, "resolved", None);
-                payload["thread_ts"] = ts.clone().into();
-                payload
+                reply.unwrap_or_else(|| {
+                    let mut message = messages::describe(&item.key, summary);
+                    message.title = format!("Back to normal after {elapsed}");
+                    let mut payload = message.payload(
+                        &self.config.channel,
+                        messages::node_of(&item.key),
+                        &item.key,
+                        cleared_at,
+                        Style::Resolved,
+                        None,
+                    );
+                    payload["thread_ts"] = ts.clone().into();
+                    payload
+                })
             } else {
-                Message::notice(&self.config, &item.key, &item.text, item.next_post_ms)
+                notice(&self.config, &item.key, &item.text, item.next_post_ms)
             };
             self.stored.outbox[index].payload = Some(payload);
             self.dirty = true;
@@ -1085,7 +939,7 @@ impl Engine {
                         "factory-gpu: unclean shutdown recorded on {} ({previous} → {count})",
                         one_line(drive, 160)
                     );
-                    let payload = Message::notice(&self.config, &key, &text, now);
+                    let payload = notice(&self.config, &key, &text, now);
                     self.stored.outbox.push(Recovery {
                         key,
                         thread_ts: None,
@@ -1142,7 +996,32 @@ impl Engine {
         for open in retired {
             self.clear(open, now);
         }
+        self.group();
         newly
+    }
+    /// A child alert is not posted while an open parent covers it; the parent lists its
+    /// title instead (docs/alerts.md, "Grouped alerts"). A child that is already posted
+    /// stays as it is, and one still open when its parent clears is posted then.
+    fn group(&mut self) {
+        let keys: BTreeSet<String> = self.stored.active.iter().map(|o| o.key.clone()).collect();
+        let covered: Vec<(String, String)> = self
+            .stored
+            .active
+            .iter()
+            .filter(|open| open.slack_ts.is_none())
+            .filter_map(|open| {
+                let parent = messages::parent_of(&open.key, |key| keys.contains(key))?;
+                Some((parent, messages::describe(&open.key, &open.summary).title))
+            })
+            .collect();
+        for (parent, title) in covered {
+            if let Some(parent) = self.stored.active.iter_mut().find(|o| o.key == parent)
+                && !parent.children.contains(&title)
+            {
+                parent.children.push(title);
+                self.dirty = true;
+            }
+        }
     }
     /// The (boot, cursor) the next Xid read continues after, once one line was read.
     pub fn xid_cursor(&self) -> Option<(String, String)> {
@@ -2023,7 +1902,7 @@ impl Engine {
         out
     }
 
-    /// The console platform alerts for one remote device (PLATFORM_ALERTS). `input` is
+    /// The console platform alerts for one remote device (`messages::platform_alert`). `input` is
     /// None while the device is offline or its live sample is stale or lacks the block;
     /// every alert then holds as it is.
     fn platform_findings(
@@ -2798,7 +2677,11 @@ impl Engine {
                         ),
                     );
                 }
-                if status.ci == DeployCi::Failure {
+                // Whoever pushed usually fixes a red main within minutes; only one that
+                // stays red for 30 min is worth Devon's attention.
+                if status.ci != DeployCi::Failure {
+                    self.pending_since.remove("deploy:main_red");
+                } else if self.held("deploy:main_red", now, DEPLOY_RED_MS) {
                     out.insert(
                         "deploy:main_red".into(),
                         Verdict::Fire(
@@ -2809,6 +2692,8 @@ impl Engine {
                             ),
                         ),
                     );
+                } else {
+                    out.insert("deploy:main_red".into(), Verdict::Hold);
                 }
                 if let Some(failure) = &status.failure {
                     let action = if failure.components.is_empty() {
@@ -2870,6 +2755,8 @@ impl Engine {
                 });
                 self.stored.active.push(Open {
                     ups,
+                    links: opening_links(&key, signals),
+                    children: vec![],
                     key,
                     severity,
                     summary,
@@ -2885,42 +2772,27 @@ impl Engine {
     fn clear(&mut self, open: Open, now: i64) {
         tracing::info!(key = %open.key, summary = %open.summary, "alert cleared");
         if let Some(ts) = &open.slack_ts {
-            let mut parent = Message::alert(&open.key, &open.summary);
             let elapsed = open.ups.as_ref().map_or_else(
                 || duration(now - open.opened_at_ms),
                 |outage| format!("{} s", (now - outage.started_ms).max(0) / 1000),
             );
-            if open.severity != AlertSeverity::Info {
-                let mut reply = Message::new(format!("Resolved after {elapsed}: {}", parent.title));
-                if let Some(outage) = &open.ups {
-                    reply.field("Minimum charge", reading(outage.min_charge, "%"));
-                    reply.field("Minimum runtime", reading(outage.min_runtime, " s"));
-                    if outage.restarted {
-                        reply.field(
-                            "Outage end reason",
-                            "factory shut down during the outage (UPS history end_reason=restart)",
-                        );
-                    }
+            let mut facts = vec![];
+            if let Some(outage) = &open.ups {
+                facts.push(("Lowest charge", reading(outage.min_charge, "%")));
+                facts.push(("Lowest runtime", reading(outage.min_runtime, " s")));
+                if outage.restarted {
+                    facts.push((
+                        "Outage ended by",
+                        "the factory shutting down during the outage (UPS history end_reason=restart)"
+                            .into(),
+                    ));
                 }
-                let mut payload = reply.payload(&self.config, &open.key, now, "resolved", None);
-                payload["thread_ts"] = ts.clone().into();
-                self.queue(&open.key, ts, payload, false, now);
             }
-            let info = open.severity == AlertSeverity::Info;
-            parent.title = format!(
-                "{} {}",
-                if info { "Confirmed:" } else { "Resolved:" },
-                parent.title
-            );
-            let mut payload = parent.payload(
-                &self.config,
-                &open.key,
-                open.opened_at_ms,
-                if info { "info" } else { "resolved" },
-                Some(&format!("resolved after {elapsed}")),
-            );
-            payload["ts"] = ts.clone().into();
-            self.queue(&open.key, ts, payload, true, now);
+            let (reply, update) = resolution(&self.config, &open, now, &elapsed, &facts, ts);
+            if let Some(reply) = reply {
+                self.queue(&open.key, ts, reply, false, now);
+            }
+            self.queue(&open.key, ts, update, true, now);
         }
         self.stored.recent.insert(
             0,
@@ -2956,18 +2828,16 @@ impl Engine {
         let Some(token) = self.config.token.clone() else {
             return;
         };
+        let keys: BTreeSet<String> = self.stored.active.iter().map(|o| o.key.clone()).collect();
         for index in 0..self.stored.active.len() {
             let open = &self.stored.active[index];
-            if open.slack_ts.is_some() || open.next_post_ms > now {
+            if open.slack_ts.is_some()
+                || open.next_post_ms > now
+                || messages::parent_of(&open.key, |key| keys.contains(key)).is_some()
+            {
                 continue;
             }
-            let payload = Message::alert(&open.key, &open.summary).payload(
-                &self.config,
-                &open.key,
-                open.opened_at_ms,
-                style(open.severity),
-                None,
-            );
+            let payload = opening(&self.config, open, &open.children);
             let result = send(&self.client, &self.config, &token, false, &payload).await;
             let open = &mut self.stored.active[index];
             match result {
@@ -3366,20 +3236,36 @@ pub async fn send_test(config: &Config) -> Result<String> {
         .timeout(Duration::from_secs(10))
         .build()?;
     let now = now_ms();
-    let mut message = Message::new("factory-api alert test");
-    message.field("Details", "from factory-gpu (no action needed)");
-    let payload = message.payload(config, "test", now, "neutral", None);
-    let ts = send(&client, config, token, false, &payload).await?;
-    let mut reply = Message::new("Resolved after 0 min: factory-api alert test")
-        .payload(config, "test", now, "resolved", None);
-    reply["thread_ts"] = ts.clone().into();
-    send(&client, config, token, false, &reply).await?;
-    message.title = "Resolved: factory-api alert test".into();
-    let mut update = message.payload(
-        config,
+    let mut message = Message::new(
+        "factory-api alert test",
+        "A test from factory-gpu; nothing is wrong.",
+    );
+    message.field("Sent from", "factory-gpu");
+    let payload = message.payload(
+        &config.channel,
+        "factory-gpu",
         "test",
         now,
-        "resolved",
+        Style::Neutral,
+        None,
+    );
+    let ts = send(&client, config, token, false, &payload).await?;
+    let mut reply = Message::recovery(&message, "0 min").payload(
+        &config.channel,
+        "factory-gpu",
+        "test",
+        now,
+        Style::Resolved,
+        None,
+    );
+    reply["thread_ts"] = ts.clone().into();
+    send(&client, config, token, false, &reply).await?;
+    let mut update = message.resolved("0 min", false).payload(
+        &config.channel,
+        "factory-gpu",
+        "test",
+        now,
+        Style::Resolved,
         Some("resolved after 0 min"),
     );
     update["ts"] = ts.clone().into();
@@ -3521,24 +3407,66 @@ mod tests {
     const T0: i64 = 1_791_900_000_000;
     const MIN: i64 = 60_000;
 
-    fn snapshot(title: &str, color: &str, fields: &[(&str, &str)], context: &str) -> Value {
-        let icon = match color {
-            "#ff6a4f" => ":rotating_light:",
-            "#ffd447" => ":warning:",
-            "#7ee081" => ":white_check_mark:",
-            "#728894" => ":information_source:",
-            _ => panic!("unknown snapshot color"),
-        };
-        let mut blocks = vec![
-            json!({"type":"section","text":{"type":"mrkdwn","verbatim":true,"text":format!("*{title}*")}}),
-        ];
-        if !fields.is_empty() {
-            blocks.push(json!({"type":"section","fields":fields.iter().map(|(k,v)|json!({"type":"mrkdwn","verbatim":true,"text":format!("*{k}*\n{v}")})).collect::<Vec<_>>()}));
-        }
-        blocks.push(
-            json!({"type":"context","elements":[{"type":"mrkdwn","verbatim":true,"text":context}]}),
-        );
-        json!({"channel":"C-test","text":format!("{icon} {title}"),"attachments":[{"color":color,"blocks":blocks}],"unfurl_links":false,"unfurl_media":false})
+    /// The parts of a posted payload a lifecycle test checks: color, fallback text, lead
+    /// section, fields as "Label: value", buttons as "Label url" and the context line.
+    /// The golden file (`slack_payloads_match_the_golden_file`) checks the full layout.
+    fn shape(post: &Value) -> Value {
+        let blocks = post["attachments"][0]["blocks"].as_array().unwrap();
+        let find = |kind: &str| blocks.iter().find(|b| b["type"] == kind);
+        let fields: Vec<String> = blocks
+            .iter()
+            .find(|b| b["fields"].is_array())
+            .map(|b| {
+                b["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|f| {
+                        let text = f["text"].as_str().unwrap();
+                        let (label, value) = text.split_once('\n').unwrap();
+                        format!("{}: {value}", label.trim_matches('*'))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let buttons: Vec<String> = find("actions")
+            .map(|b| {
+                b["elements"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "{} {}",
+                            e["text"]["text"].as_str().unwrap(),
+                            e["url"].as_str().unwrap()
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        json!({
+            "color": post["attachments"][0]["color"],
+            "text": post["text"],
+            "lead": blocks[0]["text"]["text"],
+            "fields": fields,
+            "buttons": buttons,
+            "context": find("context").unwrap()["elements"][0]["text"],
+        })
+    }
+    const UPS_PAGE: &str = "Open UPS page https://factory-gpu.bearded-pompano.ts.net/ups";
+    fn unclean_notice(seconds: &str, utc: &str) -> Value {
+        json!({
+            "color": "#ffd447",
+            "text": "factory-gpu: unclean shutdown recorded on wwn-a (129 → 130)",
+            "lead": "*GPU server shut down uncleanly*\nPower was cut or it crashed; disks and databases are checked on the next boot.\n*Next:* Look for a UPS or power event around this time; repeated ones point at the PSU.",
+            "fields": ["Drive: wwn-a", "Unclean shutdowns: 129 → 130"],
+            "buttons": [
+                "Open GPU server https://factory-gpu.bearded-pompano.ts.net/devices/factory-gpu",
+                UPS_PAGE
+            ],
+            "context": format!("factory-gpu · devices:unsafe_shutdowns:wwn-a:130 · <!date^{seconds}^{{date_short_pretty}} {{time}}|{utc} UTC>"),
+        })
     }
 
     fn ups(at: i64, status: &str, charge: f64, runtime: i64, result: &str) -> Signals {
@@ -3588,21 +3516,24 @@ mod tests {
             .tick(at, &ups(at, "OB DISCHRG", 48.0, 600, "Done and passed"))
             .await;
         assert_eq!(engine.view().active[0].key, "ups:on_battery");
+        let opening_fields = json!([
+            "Since: <!date^1791900021^{date_short_pretty} {time}|2026-10-13 14:00:21 UTC>",
+            "Charge: 48%",
+            "Runtime: 600 s",
+            "Load: 144 W",
+            "Input: 121 V",
+            "Shuts down at: 10% or 120 s"
+        ]);
         assert_eq!(
-            slack.posts.lock().unwrap()[0],
-            snapshot(
-                "UPS on battery",
-                "#ffd447",
-                &[
-                    ("charge", "48%"),
-                    ("runtime", "600 s"),
-                    ("load", "144 W"),
-                    ("input", "121 V"),
-                    ("Shutdown charge", "10%"),
-                    ("Shutdown runtime", "120 s")
-                ],
-                "factory-gpu · ups:on_battery · <!date^1791900051^{date_short_pretty} {time}|2026-10-13 14:00:51 UTC> · <https://factory-gpu.bearded-pompano.ts.net/ups|Open UPS page>"
-            )
+            shape(&slack.posts.lock().unwrap()[0]),
+            json!({
+                "color": "#ffd447",
+                "text": ":warning: Power is out: UPS is on battery. The factory runs on battery and shuts down cleanly when the charge or runtime reaches its limit.",
+                "lead": "*Power is out: UPS is on battery*\nThe factory runs on battery and shuts down cleanly when the charge or runtime reaches its limit.\n*Next:* Nothing to do if power returns soon. If only the factory lost power, check the breaker.",
+                "fields": opening_fields,
+                "buttons": [UPS_PAGE],
+                "context": "factory-gpu · ups:on_battery · <!date^1791900051^{date_short_pretty} {time}|2026-10-13 14:00:51 UTC>"
+            })
         );
         engine
             .tick(
@@ -3634,36 +3565,35 @@ mod tests {
         restarted.tick(T0 + 111_000, &recovered).await;
         let posts = slack.posts.lock().unwrap().clone();
         assert_eq!(posts.len(), 3);
-        let mut reply = snapshot(
-            "Resolved after 91 s: UPS on battery",
-            "#7ee081",
-            &[
-                ("Minimum charge", "32%"),
-                ("Minimum runtime", "390 s"),
-                (
-                    "Outage end reason",
-                    "factory shut down during the outage (UPS history end_reason=restart)",
-                ),
-            ],
-            "factory-gpu · ups:on_battery · <!date^1791900111^{date_short_pretty} {time}|2026-10-13 14:01:51 UTC> · <https://factory-gpu.bearded-pompano.ts.net/ups|Open UPS page>",
+        assert_eq!(posts[1]["thread_ts"], posts_ts(1));
+        assert_eq!(
+            shape(&posts[1]),
+            json!({
+                "color": "#7ee081",
+                "text": ":white_check_mark: Back to normal after 91 s. Cleared: Power is out: UPS is on battery.",
+                "lead": "*Back to normal after 91 s*\nCleared: Power is out: UPS is on battery.",
+                "fields": [
+                    "Started: <!date^1791900021^{date_short_pretty} {time}|2026-10-13 14:00:21 UTC>",
+                    "Lowest charge: 32%",
+                    "Lowest runtime: 390 s",
+                    "Outage ended by: the factory shutting down during the outage (UPS history end_reason=restart)"
+                ],
+                "buttons": [UPS_PAGE],
+                "context": "factory-gpu · ups:on_battery · <!date^1791900111^{date_short_pretty} {time}|2026-10-13 14:01:51 UTC>"
+            })
         );
-        reply["thread_ts"] = posts_ts(1).into();
-        assert_eq!(posts[1], reply);
-        let mut update = snapshot(
-            "Resolved: UPS on battery",
-            "#7ee081",
-            &[
-                ("charge", "48%"),
-                ("runtime", "600 s"),
-                ("load", "144 W"),
-                ("input", "121 V"),
-                ("Shutdown charge", "10%"),
-                ("Shutdown runtime", "120 s"),
-            ],
-            "factory-gpu · ups:on_battery · <!date^1791900051^{date_short_pretty} {time}|2026-10-13 14:00:51 UTC> · <https://factory-gpu.bearded-pompano.ts.net/ups|Open UPS page> · resolved after 91 s",
+        assert_eq!(posts[2]["ts"], posts_ts(1));
+        assert_eq!(
+            shape(&posts[2]),
+            json!({
+                "color": "#7ee081",
+                "text": ":white_check_mark: Resolved: Power is out: UPS is on battery. Back to normal after 91 s.",
+                "lead": "*Resolved: Power is out: UPS is on battery*\nBack to normal after 91 s.",
+                "fields": opening_fields,
+                "buttons": [UPS_PAGE],
+                "context": "factory-gpu · ups:on_battery · <!date^1791900051^{date_short_pretty} {time}|2026-10-13 14:00:51 UTC> · resolved after 91 s"
+            })
         );
-        update["ts"] = posts_ts(1).into();
-        assert_eq!(posts[2], update);
         let reloaded = Engine::load(config(&url, Some(path), true));
         assert!(reloaded.view().active.is_empty());
         assert_eq!(reloaded.view().recent[0].key, "ups:on_battery");
@@ -3802,7 +3732,7 @@ mod tests {
             posts[1]["text"]
                 .as_str()
                 .unwrap()
-                .starts_with(":white_check_mark: Resolved after")
+                .starts_with(":white_check_mark: Back to normal after")
         );
         assert!(engine.view().active.is_empty());
         for result in [
@@ -3853,14 +3783,23 @@ mod tests {
         }
         let posts = slack.posts.lock().unwrap().clone();
         assert_eq!(posts.len(), 1, "{posts:?}");
+        let buttons = json!([
+            "Open console https://factory-gpu.bearded-pompano.ts.net/devices/factory-console",
+            "Tailscale machines https://login.tailscale.com/admin/machines"
+        ]);
         assert_eq!(
-            posts[0],
-            snapshot(
-                "factory-console offline",
-                "#ff6a4f",
-                &[("Duration", "more than 5 min")],
-                "factory-console · node:factory-console · <!date^1791900300^{date_short_pretty} {time}|2026-10-13 14:05:00 UTC> · <https://factory-gpu.bearded-pompano.ts.net/devices/factory-console|Open devices page>"
-            )
+            shape(&posts[0]),
+            json!({
+                "color": "#ff6a4f",
+                "text": ":rotating_light: Console is offline. The wall dashboard is dark and nothing watches the GPU server from outside, so a GPU server outage would go unreported.",
+                "lead": "*Console is offline*\nThe wall dashboard is dark and nothing watches the GPU server from outside, so a GPU server outage would go unreported.\n*Next:* Check it's plugged in and awake; the rest of the factory keeps running.",
+                "fields": [
+                    "Since: <!date^1791900000^{date_short_pretty} {time}|2026-10-13 14:00:00 UTC>",
+                    "Offline for: more than 5 min"
+                ],
+                "buttons": buttons,
+                "context": "factory-console · node:factory-console · <!date^1791900300^{date_short_pretty} {time}|2026-10-13 14:05:00 UTC>"
+            })
         );
         let view = engine.view();
         assert_eq!(view.active.len(), 1);
@@ -3877,14 +3816,22 @@ mod tests {
         assert_eq!(posts.len(), 3);
         assert_eq!(posts[1]["thread_ts"], "1791900000.000001");
         assert_eq!(posts[1]["channel"], "C-test");
-        let mut reply = snapshot(
-            "Resolved after 22 min: factory-console offline",
-            "#7ee081",
-            &[],
-            "factory-console · node:factory-console · <!date^1791901620^{date_short_pretty} {time}|2026-10-13 14:27:00 UTC> · <https://factory-gpu.bearded-pompano.ts.net/devices/factory-console|Open devices page>",
+        assert_eq!(
+            shape(&posts[1]),
+            json!({
+                "color": "#7ee081",
+                "text": ":white_check_mark: Back to normal after 22 min. Cleared: Console is offline.",
+                "lead": "*Back to normal after 22 min*\nCleared: Console is offline.",
+                "fields": ["Started: <!date^1791900000^{date_short_pretty} {time}|2026-10-13 14:00:00 UTC>"],
+                "buttons": buttons,
+                "context": "factory-console · node:factory-console · <!date^1791901620^{date_short_pretty} {time}|2026-10-13 14:27:00 UTC>"
+            })
         );
-        reply["thread_ts"] = posts_ts(1).into();
-        assert_eq!(posts[1], reply);
+        assert_eq!(posts[2]["ts"], posts_ts(1));
+        assert_eq!(
+            posts[2]["text"],
+            ":white_check_mark: Resolved: Console is offline. Back to normal after 22 min."
+        );
         let view = engine.view();
         assert!(view.active.is_empty());
         assert_eq!(view.recent.len(), 1);
@@ -3904,6 +3851,8 @@ mod tests {
             slack_ts: None,
             attempts: 0,
             next_post_ms: T0,
+            links: vec![],
+            children: vec![],
         };
         engine.stored.active = vec![open("dispatch:timer"), open("clock:ntp")];
         engine.evaluate(T0 + MIN, &Signals::default());
@@ -3994,14 +3943,10 @@ mod tests {
             .await;
         let posts = slack.posts.lock().unwrap().clone();
         assert_eq!(posts.len(), 1);
-        let mut notice = snapshot(
-            "factory-gpu unclean shutdown recorded",
-            "#ffd447",
-            &[("Counter transition", "wwn-a (129 → 130)")],
-            "factory-gpu · devices:unsafe_shutdowns:wwn-a:130 · <!date^1791900300^{date_short_pretty} {time}|2026-10-13 14:05:00 UTC> · <https://factory-gpu.bearded-pompano.ts.net/devices/factory-gpu|Open devices page>",
+        assert_eq!(
+            shape(&posts[0]),
+            unclean_notice("1791900300", "2026-10-13 14:05:00")
         );
-        notice["text"] = "factory-gpu: unclean shutdown recorded on wwn-a (129 → 130)".into();
-        assert_eq!(posts[0], notice);
     }
 
     #[tokio::test]
@@ -4028,14 +3973,11 @@ mod tests {
         engine.tick(T0 + 2, &signals(130, 4)).await;
         engine.tick(T0 + 3, &signals(130, 4)).await;
         let posts = slack.posts.lock().unwrap().clone();
-        let mut notice = snapshot(
-            "factory-gpu unclean shutdown recorded",
-            "#ffd447",
-            &[("Counter transition", "wwn-a (129 → 130)")],
-            "factory-gpu · devices:unsafe_shutdowns:wwn-a:130 · <!date^1791900000^{date_short_pretty} {time}|2026-10-13 14:00:00 UTC> · <https://factory-gpu.bearded-pompano.ts.net/devices/factory-gpu|Open devices page>",
+        assert_eq!(
+            shape(&posts[0]),
+            unclean_notice("1791900000", "2026-10-13 14:00:00")
         );
-        notice["text"] = "factory-gpu: unclean shutdown recorded on wwn-a (129 → 130)".into();
-        assert_eq!(posts, vec![notice]);
+        assert_eq!(posts.len(), 1);
         drop(engine);
         let mut engine = Engine::load(cfg.clone());
         engine.tick(T0 + 4, &signals(130, 4)).await;
@@ -4136,7 +4078,7 @@ mod tests {
         let engine = Engine::load(config(&url, Some(path.clone()), true));
         interrupted_tick(&slack, engine, T0, firing.clone()).await;
         assert_eq!(slack.posts.lock().unwrap().len(), 1);
-        assert!(texts_containing(&slack, "clock not NTP-synchronized") == 1);
+        assert!(texts_containing(&slack, "GPU server clock isn't synced") == 1);
 
         let mut restarted = Engine::load(config(&url, Some(path.clone()), true));
         let stored: Vec<_> = restarted
@@ -4154,17 +4096,27 @@ mod tests {
         );
         restarted.tick(T0 + MIN, &firing).await;
         restarted.tick(T0 + 2 * MIN, &firing).await;
-        assert_eq!(texts_containing(&slack, "clock not NTP-synchronized"), 1);
-        assert_eq!(texts_containing(&slack, "Factory alert"), 1);
+        assert_eq!(texts_containing(&slack, "GPU server clock isn't synced"), 1);
+        assert_eq!(texts_containing(&slack, "Old API request data"), 1);
         restarted
             .tick(T0 + 3 * MIN, &clock_and_retention(true, true))
             .await;
         let posts = slack.posts.lock().unwrap().clone();
         assert_eq!(posts.len(), 6, "{posts:?}");
         assert_eq!(posts[2]["thread_ts"], posts_ts(1));
-        assert!(posts[2]["text"].as_str().unwrap().contains("clock not NTP"));
+        assert!(
+            posts[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("clock isn't synced")
+        );
         assert_eq!(posts[3]["thread_ts"], posts_ts(2));
-        assert!(posts[3]["text"].as_str().unwrap().contains("Factory alert"));
+        assert!(
+            posts[3]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Old API request data")
+        );
     }
 
     #[tokio::test]
@@ -4193,7 +4145,10 @@ mod tests {
         assert_eq!(posts[3]["thread_ts"], posts_ts(2));
         assert_eq!(posts[4]["ts"], posts_ts(1));
         assert_eq!(posts[5]["ts"], posts_ts(2));
-        assert_eq!(texts_containing(&slack, "Resolved after"), 2);
+        assert_eq!(
+            texts_containing(&slack, ":white_check_mark: Back to normal after"),
+            2
+        );
         assert_eq!(restarted.view().recent.len(), 2);
     }
 
@@ -4214,16 +4169,22 @@ mod tests {
         let posts = slack.posts.lock().unwrap().clone();
         assert_eq!(posts.len(), 1);
         assert_eq!(
-            posts[0],
-            snapshot(
-                "factory-gpu/ollama-http failing",
-                "#ffd447",
-                &[
-                    ("Checks", "3 consecutive checks"),
-                    ("Error", "HTTP 503 Service Unavailable")
+            shape(&posts[0]),
+            json!({
+                "color": "#ffd447",
+                "text": ":warning: Ollama is down on the GPU server. Local LLM requests fail until it's back.",
+                "lead": "*Ollama is down on the GPU server*\nLocal LLM requests fail until it's back.\n*Next:* It usually recovers by itself. If not in 10 min, run `factory-ctl status` and check its logs.",
+                "fields": [
+                    "Since: <!date^1791900150^{date_short_pretty} {time}|2026-10-13 14:02:30 UTC>",
+                    "Failed checks: 3",
+                    "Error: HTTP 503 Service Unavailable"
                 ],
-                "factory-gpu · service:factory-gpu/ollama-http · <!date^1791900150^{date_short_pretty} {time}|2026-10-13 14:02:30 UTC> · <https://factory-gpu.bearded-pompano.ts.net/|Open dashboard>"
-            )
+                "buttons": [
+                    "Open LLM page https://factory-gpu.bearded-pompano.ts.net/llm",
+                    "Open GPU server https://factory-gpu.bearded-pompano.ts.net/devices/factory-gpu"
+                ],
+                "context": "factory-gpu · service:factory-gpu/ollama-http · <!date^1791900150^{date_short_pretty} {time}|2026-10-13 14:02:30 UTC>"
+            })
         );
         // Services on an offline node defer to the node alert.
         let mut engine = Engine::load(config(&url, None, false));
@@ -4283,210 +4244,106 @@ mod tests {
     #[tokio::test]
     async fn legacy_alerts_have_full_open_reply_and_update_payloads() {
         // Literal old-format state: no new fields, and the API summaries remain unchanged.
-        type Case<'a> = (
-            &'a str,
-            &'a str,
-            &'a str,
-            &'a str,
-            &'a str,
-            &'a [(&'a str, &'a str)],
-        );
-        let cases: &[Case<'_>] = &[
+        // The golden file checks each layout; this checks the lifecycle renders them.
+        let cases: &[(&str, &str, &str, &str)] = &[
             (
                 "node:factory-console",
                 "critical",
                 "factory-console offline for more than 5 min",
-                "factory-console offline",
-                "/devices/factory-console|Open devices page",
-                &[("Duration", "more than 5 min")],
+                "Console is offline",
             ),
             (
                 "service:factory-gpu/ollama-http",
                 "warning",
                 "factory-gpu/ollama-http failing for 3 consecutive checks: <!channel> & <http://x|y> http://x @here",
-                "factory-gpu/ollama-http failing",
-                "/|Open dashboard",
-                &[
-                    ("Checks", "3 consecutive checks"),
-                    (
-                        "Error",
-                        "&lt;!channel&gt; &amp; &lt;http://x|y&gt; http://x @here",
-                    ),
-                ],
+                "Ollama is down on the GPU server",
             ),
             (
                 "gpu:temperature",
                 "critical",
                 "GPU temperature 89 °C, above 85 °C for 2 min",
-                "GPU temperature high",
-                "/devices/factory-gpu|Open devices page",
-                &[
-                    ("Temperature", "89 °C"),
-                    ("Threshold", "above 85 °C for 2 min"),
-                ],
+                "GPU is overheating",
             ),
             (
                 "meter:sync",
                 "warning",
                 "meter sync gap: no successful sync for 6 min",
-                "Meter sync gap",
-                "/llm|Open LLM page",
-                &[("Details", "no successful sync for 6 min")],
+                "LLM usage isn't syncing",
             ),
             (
                 "backup:status",
                 "warning",
                 "backup: meter failed: disk full",
-                "Backup needs attention",
-                "/|Open dashboard",
-                &[("Details", "meter failed: disk full")],
+                "Backups need attention",
             ),
             (
                 "clock:ntp",
                 "warning",
                 "factory-gpu clock not NTP-synchronized; pricing refreshes and data writes paused",
-                "factory-gpu clock not NTP-synchronized",
-                "/|Open dashboard",
-                &[("Details", "pricing refreshes and data writes paused")],
+                "GPU server clock isn't synced",
             ),
             (
                 "network:lan_down",
                 "critical",
                 "network lan down for 2 min: gateway unreachable; peak loss 100%, peak RTT 10.2 ms, peak jitter 3.4 ms",
-                "network lan down",
-                "/network|Open network page",
-                &[
-                    ("Duration", "2 min"),
-                    ("Cause", "gateway unreachable"),
-                    ("Peak loss", "100%"),
-                    ("Peak RTT", "10.2 ms"),
-                    ("Peak jitter", "3.4 ms"),
-                ],
+                "Local network is down",
             ),
             (
                 "network:wan_down",
                 "critical",
                 "network wan down for 2 min: ISP outage, every wan target lost; peak loss 100%",
-                "network wan down",
-                "/network|Open network page",
-                &[
-                    ("Duration", "2 min"),
-                    ("Cause", "ISP outage, every wan target lost"),
-                    ("Peak loss", "100%"),
-                ],
+                "Internet is down",
             ),
             (
                 "network:dns_down",
                 "critical",
                 "network dns down for 2 min: name resolution failing; peak loss unknown",
-                "network dns down",
-                "/network|Open network page",
-                &[
-                    ("Duration", "2 min"),
-                    ("Cause", "name resolution failing"),
-                    ("Peak loss", "unknown"),
-                ],
+                "DNS isn't resolving",
             ),
             (
                 "network:throughput_low",
                 "warning",
                 "network throughput below 250 Mb/s in the last 3 ok speed tests: download 80, 90, 100 Mb/s; upload 10, 20, 30 Mb/s",
-                "Network throughput low",
-                "/network|Open network page",
-                &[
-                    ("Threshold", "below 250 Mb/s in the last 3 ok speed tests"),
-                    ("Download", "80, 90, 100 Mb/s"),
-                    ("Upload", "10, 20, 30 Mb/s"),
-                ],
+                "Internet is slower than usual",
             ),
             (
                 "network:speedtest_failing",
                 "warning",
                 "network speed test failing: the last 3 tests did not finish: failed: HTTP 503; timeout; failed: no route",
-                "Network speed test failing",
-                "/network|Open network page",
-                &[(
-                    "Details",
-                    "the last 3 tests did not finish: failed: HTTP 503; timeout; failed: no route",
-                )],
+                "Internet speed tests keep failing",
             ),
             (
                 "ups:on_battery",
                 "warning",
                 "UPS on battery: charge 48%, runtime 600 s, load 144 W, input 121 V; shutdown thresholds: charge 10%, runtime 120 s",
-                "UPS on battery",
-                "/ups|Open UPS page",
-                &[
-                    ("charge", "48%"),
-                    ("runtime", "600 s"),
-                    ("load", "144 W"),
-                    ("input", "121 V"),
-                    ("Shutdown charge", "10%"),
-                    ("Shutdown runtime", "120 s"),
-                ],
+                "Power is out: UPS is on battery",
             ),
             (
                 "ups:low_battery",
                 "critical",
                 "UPS low battery: charge 20%, runtime 800 s, load 144 W, input 121 V; shutdown thresholds: charge 10%, runtime 120 s",
-                "UPS low battery",
-                "/ups|Open UPS page",
-                &[
-                    ("charge", "20%"),
-                    ("runtime", "800 s"),
-                    ("load", "144 W"),
-                    ("input", "121 V"),
-                    ("Shutdown charge", "10%"),
-                    ("Shutdown runtime", "120 s"),
-                ],
+                "UPS battery is low",
             ),
             (
                 "ups:replace_battery",
                 "warning",
                 "UPS replace battery: charge 80%, runtime 900 s, load 144 W, input 121 V",
-                "UPS replace battery",
-                "/ups|Open UPS page",
-                &[
-                    ("charge", "80%"),
-                    ("runtime", "900 s"),
-                    ("load", "144 W"),
-                    ("input", "121 V"),
-                ],
+                "UPS battery needs replacing",
             ),
             (
                 "ups:comms_lost",
                 "warning",
                 "UPS comms lost: no successful read for 60 s; charge unknown, runtime unknown, load unknown, input unknown",
-                "UPS comms lost",
-                "/ups|Open UPS page",
-                &[
-                    ("Last read", "no successful read for 60 s"),
-                    ("charge", "unknown"),
-                    ("runtime", "unknown"),
-                    ("load", "unknown"),
-                    ("input", "unknown"),
-                ],
+                "Can't read the UPS",
             ),
             (
                 "ups:self_test:Done and warning",
                 "warning",
                 "UPS self-test failed: Done and warning; charge 80%, runtime 900 s, load 144 W, input 121 V; this is the replace-battery signal on NUT 2.8.4 (CyberPower RB reporting requires NUT >= 2.8.5)",
                 "UPS self-test failed",
-                "/ups|Open UPS page",
-                &[
-                    ("Result", "Done and warning"),
-                    ("charge", "80%"),
-                    ("runtime", "900 s"),
-                    ("load", "144 W"),
-                    ("input", "121 V"),
-                    (
-                        "Note",
-                        "this is the replace-battery signal on NUT 2.8.4 (CyberPower RB reporting requires NUT &gt;= 2.8.5)",
-                    ),
-                ],
             ),
         ];
-        for &(key, severity, summary, title, page, fields) in cases {
+        for &(key, severity, summary, title) in cases {
             let (slack, url) = fake_slack().await;
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("alerts.json");
@@ -4517,43 +4374,35 @@ mod tests {
             let mut engine = Engine::load(cfg);
             engine.tick(now + MIN, &Signals::default()).await;
             assert!(engine.view().active.is_empty(), "{key}");
-            let node = if key == "node:factory-console" {
-                "factory-console"
+            let posts = slack.posts.lock().unwrap().clone();
+            assert_eq!(posts.len(), 3, "{key}");
+            let icon = if severity == "critical" {
+                ":rotating_light:"
             } else {
-                "factory-gpu"
+                ":warning:"
             };
-            let context = format!(
-                "{node} · {key} · <!date^1791900000^{{date_short_pretty}} {{time}}|2026-10-13 14:00:00 UTC> · <https://factory-gpu.bearded-pompano.ts.net{page}>"
+            let text = |post: &Value| post["text"].as_str().unwrap().to_string();
+            assert!(
+                text(&posts[0]).starts_with(&format!("{icon} {title}. ")),
+                "{key}: {}",
+                text(&posts[0])
             );
-            let open = snapshot(
-                title,
-                if severity == "critical" {
-                    "#ff6a4f"
-                } else {
-                    "#ffd447"
-                },
-                fields,
-                &context,
-            );
-            let mut reply = snapshot(
-                &format!("Resolved after 1 min: {title}"),
-                "#7ee081",
-                &[],
-                &context
-                    .replace("1791900000", "1791900060")
-                    .replace("14:00:00", "14:01:00"),
-            );
-            reply["thread_ts"] = posts_ts(1).into();
-            let mut update = snapshot(
-                &format!("Resolved: {title}"),
-                "#7ee081",
-                fields,
-                &format!("{context} · resolved after 1 min"),
-            );
-            update["ts"] = posts_ts(1).into();
+            assert_eq!(posts[1]["thread_ts"], posts_ts(1), "{key}");
             assert_eq!(
-                *slack.posts.lock().unwrap(),
-                vec![open, reply, update],
+                text(&posts[1]),
+                format!(":white_check_mark: Back to normal after 1 min. Cleared: {title}."),
+                "{key}"
+            );
+            assert_eq!(posts[2]["ts"], posts_ts(1), "{key}");
+            assert_eq!(
+                text(&posts[2]),
+                format!(":white_check_mark: Resolved: {title}. Back to normal after 1 min."),
+                "{key}"
+            );
+            // The resolved parent keeps the opening facts.
+            assert_eq!(
+                shape(&posts[2])["fields"],
+                shape(&posts[0])["fields"],
                 "{key}"
             );
         }
@@ -4592,31 +4441,36 @@ mod tests {
         let mut engine = Engine::load(cfg.clone());
         *slack.fail.lock().unwrap() = 1;
         engine.tick(T0 + MIN, &Signals::default()).await;
-        let context = "factory-console · node:factory-console · <!date^1791900000^{date_short_pretty} {time}|2026-10-13 14:00:00 UTC> · <https://factory-gpu.bearded-pompano.ts.net/devices/factory-console|Open devices page>";
-        let mut update = snapshot(
-            "Resolved: factory-console offline",
-            "#7ee081",
-            &[("Duration", "more than 5 min")],
-            &format!("{context} · resolved after 1 min"),
+        let posts = slack.posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 1);
+        let update = posts[0].clone();
+        assert_eq!(update["ts"], "original-ts");
+        assert_eq!(
+            shape(&update)["lead"],
+            "*Resolved: Console is offline*\nBack to normal after 1 min."
         );
-        update["ts"] = "original-ts".into();
-        assert_eq!(*slack.posts.lock().unwrap(), vec![update.clone()]);
+        assert_eq!(
+            shape(&update)["context"],
+            "factory-console · node:factory-console · <!date^1791900000^{date_short_pretty} {time}|2026-10-13 14:00:00 UTC> · resolved after 1 min"
+        );
         drop(engine);
         let mut engine = Engine::load(cfg);
         engine.tick(T0 + 3 * MIN - 1, &Signals::default()).await;
         assert_eq!(slack.posts.lock().unwrap().len(), 1);
         engine.tick(T0 + 3 * MIN, &Signals::default()).await;
         engine.tick(T0 + 4 * MIN, &Signals::default()).await;
-        let mut reply = snapshot(
-            "Resolved after 1 min: factory-console offline",
-            "#7ee081",
-            &[],
-            &context
-                .replace("1791900000", "1791900060")
-                .replace("14:00:00", "14:01:00"),
+        let posts = slack.posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0], update);
+        assert_eq!(posts[1]["thread_ts"], "original-ts");
+        assert_eq!(
+            shape(&posts[1])["lead"],
+            "*Back to normal after 1 min*\nCleared: Console is offline."
         );
-        reply["thread_ts"] = "original-ts".into();
-        assert_eq!(*slack.posts.lock().unwrap(), vec![update, reply]);
+        assert_eq!(
+            shape(&posts[1])["context"],
+            "factory-console · node:factory-console · <!date^1791900060^{date_short_pretty} {time}|2026-10-13 14:01:00 UTC>"
+        );
         assert_eq!(engine.view().recent.len(), 1);
     }
 
@@ -4626,22 +4480,22 @@ mod tests {
         let ts = send_test(&config(&url, None, true)).await.unwrap();
         let posts = slack.posts.lock().unwrap();
         assert_eq!(posts.len(), 3);
-        assert_eq!(posts[0]["attachments"][0]["color"], "#728894");
+        assert_eq!(posts[0]["attachments"][0]["color"], "#3154d5");
         assert_eq!(posts[1]["thread_ts"], ts);
         assert_eq!(posts[2]["ts"], ts);
         assert_eq!(posts[1]["attachments"][0]["color"], "#7ee081");
         assert_eq!(posts[2]["attachments"][0]["color"], "#7ee081");
         assert_eq!(
             posts[0]["text"],
-            ":information_source: factory-api alert test"
+            ":information_source: factory-api alert test. A test from factory-gpu; nothing is wrong."
         );
         assert_eq!(
             posts[1]["text"],
-            ":white_check_mark: Resolved after 0 min: factory-api alert test"
+            ":white_check_mark: Back to normal after 0 min. Cleared: factory-api alert test."
         );
         assert_eq!(
             posts[2]["text"],
-            ":white_check_mark: Resolved: factory-api alert test"
+            ":white_check_mark: Resolved: factory-api alert test. Back to normal after 0 min."
         );
         for post in posts.iter() {
             assert_eq!(post["unfurl_links"], false);
@@ -4725,16 +4579,30 @@ mod tests {
         engine.tick(T0 + 30_000, &signals).await;
         let posts = slack.posts.lock().unwrap().clone();
         assert_eq!(posts.len(), 1);
+        let llm = "Open LLM page https://factory-gpu.bearded-pompano.ts.net/llm";
         assert_eq!(
-            posts[0],
-            json!({"channel":"C-test","text":":information_source: Pricing reference change pending","blocks":[{"type":"context","elements":[{"type":"mrkdwn","verbatim":true,"text":":information_source: Pricing reference change pending · new Claude Sonnet reference model pending: anthropic/claude-sonnet-5 (confirm on the dashboard) · <https://factory-gpu.bearded-pompano.ts.net/llm|Open LLM page>"}]}],"unfurl_links":false,"unfurl_media":false})
+            shape(&posts[0]),
+            json!({
+                "color": "#3154d5",
+                "text": ":information_source: New Claude Sonnet pricing model needs confirming. Claude Sonnet costs use the old reference model until you confirm the new one.",
+                "lead": "*New Claude Sonnet pricing model needs confirming*\nClaude Sonnet costs use the old reference model until you confirm the new one.\n*Next:* Confirm it on the LLM page.",
+                "fields": [
+                    "Since: <!date^1791900000^{date_short_pretty} {time}|2026-10-13 14:00:00 UTC>",
+                    "Family: Claude Sonnet",
+                    "Pending model: anthropic/claude-sonnet-5"
+                ],
+                "buttons": [llm],
+                "context": "factory-gpu · pricing:Claude Sonnet:anthropic/claude-sonnet-5 · <!date^1791900000^{date_short_pretty} {time}|2026-10-13 14:00:00 UTC>"
+            })
         );
         engine.tick(T0 + 60_000, &pending(vec![])).await;
         let posts = slack.posts.lock().unwrap().clone();
         assert_eq!(posts.len(), 2);
+        assert_eq!(posts[1]["ts"], posts_ts(1));
+        assert_eq!(posts[1]["attachments"][0]["color"], "#3154d5");
         assert_eq!(
-            posts[1],
-            json!({"channel":"C-test","ts":posts_ts(1),"text":":information_source: Confirmed: Pricing reference change pending","blocks":[{"type":"context","elements":[{"type":"mrkdwn","verbatim":true,"text":":information_source: Confirmed: Pricing reference change pending · new Claude Sonnet reference model pending: anthropic/claude-sonnet-5 (confirm on the dashboard) · <https://factory-gpu.bearded-pompano.ts.net/llm|Open LLM page>"}]}],"unfurl_links":false,"unfurl_media":false})
+            posts[1]["text"],
+            ":information_source: Confirmed: New Claude Sonnet pricing model needs confirming. Confirmed; nothing else to do."
         );
         assert_eq!(engine.view().recent[0].severity, AlertSeverity::Info);
     }
@@ -5352,9 +5220,26 @@ mod tests {
                 .await
                 .is_empty()
         );
+        // A red main alerts only once it has stayed red for 30 min.
+        assert!(
+            step(
+                T0 + 15 * MIN,
+                Some(status(T0 + 15 * MIN, "failure", Value::Null))
+            )
+            .await
+            .is_empty()
+        );
+        assert!(
+            step(
+                T0 + 44 * MIN,
+                Some(status(T0 + 44 * MIN, "failure", Value::Null))
+            )
+            .await
+            .is_empty()
+        );
         let active = step(
-            T0 + 15 * MIN,
-            Some(status(T0 + 15 * MIN, "failure", Value::Null)),
+            T0 + 45 * MIN,
+            Some(status(T0 + 45 * MIN, "failure", Value::Null)),
         )
         .await;
         assert_eq!(
@@ -5366,15 +5251,15 @@ mod tests {
         );
         assert!(
             step(
-                T0 + 16 * MIN,
-                Some(status(T0 + 16 * MIN, "success", Value::Null))
+                T0 + 46 * MIN,
+                Some(status(T0 + 46 * MIN, "success", Value::Null))
             )
             .await
             .is_empty()
         );
         let active = step(
-            T0 + 17 * MIN,
-            Some(status(T0 + 17 * MIN, "success", failure.clone())),
+            T0 + 47 * MIN,
+            Some(status(T0 + 47 * MIN, "success", failure.clone())),
         )
         .await;
         assert_eq!(
@@ -5384,52 +5269,76 @@ mod tests {
                 "auto-deploy of def5678 rolled back factory-api, kiosk: health check failed".into()
             )]
         );
+        // A green check resets the 30 min: red again from 48 min.
         assert!(
             step(
-                T0 + 18 * MIN,
-                Some(status(T0 + 18 * MIN, "pending", Value::Null))
+                T0 + 48 * MIN,
+                Some(status(T0 + 48 * MIN, "failure", Value::Null))
             )
             .await
             .is_empty()
         );
         let active = step(
-            T0 + 40 * MIN,
-            Some(status(T0 + 18 * MIN, "failure", failure.clone())),
+            T0 + 80 * MIN,
+            Some(status(T0 + 48 * MIN, "failure", failure.clone())),
         )
         .await;
         assert_eq!(
             keys(&active),
             ["deploy:failed", "deploy:main_red", "deploy:stale"]
         );
-        assert_eq!(active[2].1, "auto-deploy has not checked main for 22 min");
+        assert_eq!(active[2].1, "auto-deploy has not checked main for 32 min");
+        // Each deploy alert links the exact commit and its checks.
+        let opened = slack.posts.lock().unwrap().clone();
+        let failed = opened
+            .iter()
+            .rev()
+            .find(|p| {
+                p["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Deploy failed and was rolled back")
+            })
+            .unwrap();
+        assert_eq!(
+            shape(failed)["buttons"],
+            json!([
+                format!("Open commit {}/commit/{bad}", messages::REPO_URL),
+                format!("Open CI run {}/commit/{bad}/checks", messages::REPO_URL),
+                format!(
+                    "GitHub Actions {}/actions?query=branch%3Amain",
+                    messages::REPO_URL
+                ),
+            ])
+        );
         let posts = slack.posts.lock().unwrap().len();
 
         // Unreadable or malformed files hold every open deploy alert without reposting.
         let short_sha = status(T0, "success", Value::Null).replace(&main, "abc1234");
         let unknown_component =
-            json!({"checked_at_ms": T0 + 41 * MIN, "main_sha": main, "ci": "success",
+            json!({"checked_at_ms": T0 + 81 * MIN, "main_sha": main, "ci": "success",
             "deploy_failure": {"sha": bad, "components": ["database"], "detail": "x"}})
             .to_string();
         let missing_field =
-            json!({"checked_at_ms": T0 + 41 * MIN, "main_sha": main, "ci": "success"}).to_string();
+            json!({"checked_at_ms": T0 + 81 * MIN, "main_sha": main, "ci": "success"}).to_string();
         for contents in [
             None,
             Some("not json".into()),
-            Some(status(T0 + 41 * MIN, "red", Value::Null)),
-            Some(status(T0 + 41 * MIN, "SUCCESS", Value::Null)),
+            Some(status(T0 + 81 * MIN, "red", Value::Null)),
+            Some(status(T0 + 81 * MIN, "SUCCESS", Value::Null)),
             Some(short_sha),
             Some(unknown_component),
             Some(missing_field),
             Some(" ".repeat(1_000_001)),
         ] {
-            let held = step(T0 + 41 * MIN, contents.clone()).await;
+            let held = step(T0 + 81 * MIN, contents.clone()).await;
             assert_eq!(keys(&held), keys(&active), "{contents:?}");
         }
         assert_eq!(slack.posts.lock().unwrap().len(), posts);
         assert!(
             step(
-                T0 + 42 * MIN,
-                Some(status(T0 + 42 * MIN, "success", Value::Null))
+                T0 + 82 * MIN,
+                Some(status(T0 + 82 * MIN, "success", Value::Null))
             )
             .await
             .is_empty()
@@ -6547,42 +6456,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn new_gpu_alerts_have_titles_and_link_to_the_gpu_device_page() {
-        for (key, title) in [
-            ("gpu:xid", "NVIDIA Xid error"),
-            ("gpu:unavailable", "GPU unavailable"),
-            ("gpu:hw_slowdown", "GPU hardware slowdown"),
-            ("kernel:oom", "OOM kill on factory-gpu"),
-            ("kernel:hardware", "Kernel hardware error on factory-gpu"),
-            ("systemd:failed:apt-daily.service", "systemd unit failed"),
-            (
-                "systemd:restart_loop:meter.service",
-                "systemd unit restart loop",
-            ),
-            ("devices:fan:nct6687 fan2", "Fan stopped"),
-            (
-                "devices:fs:/dev/nvme0n1p2\t/:filling",
-                "Filesystem filling fast",
-            ),
-        ] {
-            let message = Message::alert(key, "summary <x>");
-            assert_eq!(message.title, title);
-            assert_eq!(
-                message.fields,
-                [("Details".to_string(), "summary <x>".to_string())]
-            );
-            let payload = message
-                .payload(&Config::default(), key, T0, "critical", None)
-                .to_string();
-            assert!(
-                payload.contains("/devices/factory-gpu|Open devices page"),
-                "{payload}"
-            );
-            assert!(payload.contains("summary &lt;x&gt;"), "{payload}");
-        }
-    }
-
     fn kernel(boot: &str, lines: &[(u32, i64, &str)]) -> Signals {
         Signals {
             kernel: Some(crate::host::KernelRead {
@@ -7039,10 +6912,7 @@ mod tests {
         assert!(keys(&engine).is_empty());
         assert_eq!(kvm_posts(&slack), (1, 1));
         let opening = slack.posts.lock().unwrap()[0].to_string();
-        assert!(
-            opening.contains("factory-kvm over temperature"),
-            "{opening}"
-        );
+        assert!(opening.contains("PiKVM is overheating"), "{opening}");
         assert!(opening.contains("/devices/factory-kvm"), "{opening}");
     }
 
@@ -7213,7 +7083,7 @@ mod tests {
             .view()
             .active
             .iter()
-            .filter(|a| platform_alert(&a.key).is_some())
+            .filter(|a| messages::platform_alert(&a.key).is_some())
             .map(|a| (a.key.clone(), a.summary.clone()))
             .collect()
     }
@@ -7551,34 +7421,6 @@ mod tests {
         assert_eq!(platform_open(&engine).len(), 1);
     }
 
-    #[test]
-    fn platform_alerts_name_the_console_and_link_its_device_page() {
-        let message = Message::alert(
-            "devices:factory-console:t2:drivers",
-            "factory-console: T2 drivers missing on kernel 7.3.0: applesmc (module not loaded)",
-        );
-        assert_eq!(message.title, "T2 drivers missing on factory-console");
-        let payload = message.payload(
-            &Config::default(),
-            "devices:factory-console:t2:drivers",
-            T0,
-            "warning",
-            None,
-        );
-        let context = payload.to_string();
-        assert!(
-            context.contains("factory-console · devices:factory-console:t2:drivers"),
-            "{context}"
-        );
-        assert!(
-            context.contains("/devices/factory-console|Open devices page"),
-            "{context}"
-        );
-        // The phase-1 console keys keep their messages.
-        assert_eq!(platform_alert("devices:factory-console:telemetry"), None);
-        assert_eq!(platform_alert("devices:fan:applesmc fan1"), None);
-    }
-
     /// A CI snapshot with an offline runner, a failed run and a job no runner can take:
     /// all display only. `stuck` adds a job queued 20 min beside an idle matching runner.
     fn ci_snapshot(at: i64, stuck: bool) -> crate::ci::Snapshot {
@@ -7675,8 +7517,19 @@ mod tests {
             "{summary}"
         );
         let opening = slack.posts.lock().unwrap()[0].to_string();
-        assert!(opening.contains("CI job stuck in queue"), "{opening}");
-        assert!(opening.contains("/ci|Open CI page"), "{opening}");
+        assert!(
+            opening.contains("CI job is stuck in the queue"),
+            "{opening}"
+        );
+        assert!(
+            opening
+                .contains("https://github.com/Metacomet-Technologies/factory/actions/runs/2/job/2"),
+            "{opening}"
+        );
+        assert!(
+            opening.contains("https://factory-gpu.bearded-pompano.ts.net/ci\""),
+            "{opening}"
+        );
         // No fresh snapshot (collector stopped): the alert holds, nothing is posted.
         let at = T0 + 9 * MIN;
         let signals = tick(at, None);
@@ -7692,5 +7545,817 @@ mod tests {
         let posts = slack.posts.lock().unwrap();
         assert!(posts.iter().any(|p| p.get("thread_ts").is_some()));
         assert!(posts.iter().all(|p| !p.to_string().contains("factory-mac")));
+    }
+
+    type GoldenCase = (
+        &'static str,
+        AlertSeverity,
+        &'static str,
+        Vec<(String, String)>,
+    );
+    /// Every alert key the engine posts, with a summary in the engine's own format and,
+    /// where the opening signal has them, its saved links: (key, severity, summary, links).
+    fn golden_cases() -> Vec<GoldenCase> {
+        use AlertSeverity::{Critical, Info, Warning};
+        let repo = messages::REPO_URL;
+        let sha = "def5678ffffffffffffffffffffffffffffffffff";
+        let links = |pairs: &[(&str, String)]| {
+            pairs
+                .iter()
+                .map(|(label, url)| (label.to_string(), url.clone()))
+                .collect::<Vec<_>>()
+        };
+        vec![
+            (
+                "node:factory-gpu",
+                Critical,
+                "factory-gpu offline for more than 5 min",
+                vec![],
+            ),
+            (
+                "node:factory-console",
+                Info,
+                "factory-console offline for more than 5 min",
+                vec![],
+            ),
+            (
+                "node:factory-mac",
+                Info,
+                "factory-mac offline for more than 5 min",
+                vec![],
+            ),
+            (
+                "node:factory-kvm",
+                Info,
+                "factory-kvm offline for more than 5 min",
+                vec![],
+            ),
+            (
+                "node:factory-nas",
+                Critical,
+                "factory-nas offline for more than 5 min",
+                vec![],
+            ),
+            (
+                "service:factory-gpu/meter-http",
+                Warning,
+                "factory-gpu/meter-http failing for 3 consecutive checks: connection refused",
+                vec![],
+            ),
+            (
+                "service:factory-gpu/ollama-http",
+                Warning,
+                "factory-gpu/ollama-http failing for 3 consecutive checks: <!channel> & <http://x|y> http://x @here",
+                vec![],
+            ),
+            (
+                "service:factory-gpu/tailscaled",
+                Warning,
+                "factory-gpu/tailscaled failing for 3 consecutive checks: inactive",
+                vec![],
+            ),
+            (
+                "service:factory-gpu/amp-runner",
+                Warning,
+                "factory-gpu/amp-runner failing for 3 consecutive checks: failed",
+                vec![],
+            ),
+            (
+                "service:factory-gpu/factory-api",
+                Warning,
+                "factory-gpu/factory-api failing for 3 consecutive checks: HTTP 500",
+                vec![],
+            ),
+            (
+                "service:factory-gpu/kiosk-static",
+                Warning,
+                "factory-gpu/kiosk-static failing for 3 consecutive checks: HTTP 404",
+                vec![],
+            ),
+            (
+                "service:factory-gpu/backup-timer",
+                Warning,
+                "factory-gpu/backup-timer failing for 3 consecutive checks: inactive",
+                vec![],
+            ),
+            (
+                "service:factory-gpu/rdp",
+                Warning,
+                "factory-gpu/rdp failing for 3 consecutive checks: connection timed out",
+                vec![],
+            ),
+            (
+                "gpu:temperature",
+                Critical,
+                "GPU temperature 89 °C, above 85 °C for 2 min",
+                vec![],
+            ),
+            (
+                "gpu:unavailable",
+                Critical,
+                "GPU not present on PCI (no NVIDIA display device in /sys/bus/pci/devices); nvidia-smi failing for 3 min (12 samples): No devices were found",
+                vec![],
+            ),
+            (
+                "gpu:unavailable",
+                Critical,
+                "nvidia-smi failing for 2 min (8 samples): Unable to determine the device handle; GPU still present on PCI at 0000:01:00.0",
+                vec![],
+            ),
+            (
+                "gpu:hw_slowdown",
+                Warning,
+                "GPU hardware slowdown (hw_thermal_slowdown) active for 6 min",
+                vec![],
+            ),
+            (
+                "gpu:xid",
+                Warning,
+                "NVIDIA Xid 79 (2 new kernel log lines): NVRM: Xid (PCI:0000:01:00): 79, pid=1234, GPU has fallen off the bus.",
+                vec![],
+            ),
+            (
+                "kernel:oom",
+                Warning,
+                "OOM killer killed ollama (1 kill in the kernel log): Out of memory: Killed process 4242 (ollama) total-vm:1234kB",
+                vec![],
+            ),
+            (
+                "kernel:hardware",
+                Critical,
+                "kernel hardware errors (disk I/O): 3 new kernel log lines; newest: I/O error, dev nvme0n1, sector 1234",
+                vec![],
+            ),
+            (
+                "systemd:failed:apt-daily.service",
+                Warning,
+                "systemd unit apt-daily.service failed",
+                vec![],
+            ),
+            (
+                "systemd:restart_loop:meter.service",
+                Warning,
+                "systemd unit meter.service restarted 4 times in 15 min",
+                vec![],
+            ),
+            (
+                "devices:telemetry",
+                Warning,
+                "device telemetry stale: no fast sample for 3 min",
+                vec![],
+            ),
+            (
+                "devices:cpu:temperature:warning",
+                Warning,
+                "CPU temperature 82.5 C (warning 80 C)",
+                vec![],
+            ),
+            (
+                "devices:cpu:temperature:critical",
+                Critical,
+                "CPU temperature 96 C (critical 95 C)",
+                vec![],
+            ),
+            (
+                "devices:cpu:temperature:sustained",
+                Critical,
+                "CPU temperature at or above 85 C for 15 min",
+                vec![],
+            ),
+            (
+                "devices:fs:/:space:warning",
+                Warning,
+                "filesystem / space 87.2% (warning 85%)",
+                vec![],
+            ),
+            (
+                "devices:fs:/:space:critical",
+                Critical,
+                "filesystem / space 96% (critical 95%)",
+                vec![],
+            ),
+            (
+                "devices:fs:/:inodes:warning",
+                Warning,
+                "filesystem / inodes 88% (warning 85%)",
+                vec![],
+            ),
+            (
+                "devices:fs:/:filling",
+                Warning,
+                "filesystem / filling fast: 4.2 GiB/h, full in about 9 h (18% free)",
+                vec![],
+            ),
+            (
+                "devices:smart:nvme-Samsung_990_PRO_S7xxx",
+                Critical,
+                "SMART unhealthy for nvme-Samsung_990_PRO_S7xxx",
+                vec![],
+            ),
+            (
+                "devices:fan:nct6687 fan2",
+                Warning,
+                "fan nct6687 fan2 stopped: 0 rpm in 2 consecutive samples; it reported 1180 rpm before",
+                vec![],
+            ),
+            (
+                "devices:factory-console:telemetry",
+                Warning,
+                "factory-console: device telemetry stale: no fast sample for 4 min",
+                vec![],
+            ),
+            (
+                "devices:factory-console:cpu:temperature:sustained",
+                Critical,
+                "factory-console: CPU temperature at or above 85 C for 15 min",
+                vec![],
+            ),
+            (
+                "devices:factory-console:power:discharging-on-mains",
+                Warning,
+                "factory-console: battery discharging on mains for 10 min",
+                vec![],
+            ),
+            (
+                "devices:factory-console:power:battery-low",
+                Critical,
+                "factory-console: battery below 30% while discharging",
+                vec![],
+            ),
+            (
+                "devices:factory-console:battery:health_drop",
+                Warning,
+                "factory-console: battery health 78.0% of design, 6.0 points under its 84.0% baseline (cycles 310 then, 322 now); alerts at 5 points for 30 min",
+                vec![],
+            ),
+            (
+                "devices:factory-console:t2:drivers",
+                Warning,
+                "factory-console: T2 drivers missing on kernel 7.3.0: applesmc (module not loaded)",
+                vec![],
+            ),
+            (
+                "devices:factory-console:cooling:fan_stopped",
+                Warning,
+                "factory-console: applesmc fan1 at 0 rpm with the CPU package at 74 C (at or above 70 C for 4 samples); clears when every fan spins",
+                vec![],
+            ),
+            (
+                "devices:factory-console:kernel:oom",
+                Warning,
+                "factory-console: kernel OOM killer killed a process (2 OOM kills this boot); clears after 30 min without another",
+                vec![],
+            ),
+            (
+                "devices:factory-console:systemd:failed:cage.service",
+                Warning,
+                "factory-console: systemd unit cage.service failed",
+                vec![],
+            ),
+            (
+                "devices:factory-console:kiosk:liveness",
+                Warning,
+                "factory-console: kiosk not live for 2 min: internal panel off (DPMS Off)",
+                vec![],
+            ),
+            (
+                "devices:factory-kvm:kvmd:temperature",
+                Warning,
+                "factory-kvm: kvmd CPU temperature 81.5 C, at or above 80 C in 3 consecutive samples; clears below 75 C",
+                vec![],
+            ),
+            (
+                "devices:factory-kvm:kvmd:throttling",
+                Warning,
+                "factory-kvm: kvmd reports undervoltage, freq_capped now in 3 consecutive samples",
+                vec![],
+            ),
+            (
+                "devices:factory-mac:disk:low_free",
+                Warning,
+                "factory-mac: data volume low on free space: 7.5% free (12.0 GiB of 160.0 GiB), under 10% for 10 min",
+                vec![],
+            ),
+            (
+                "ci:stuck_queue",
+                Warning,
+                "1 CI job queued over 15 min while a matching self-hosted runner is online and idle: factory · CI / rust (22 min; idle: factory-linux-s2-20261231170000-ab12cd)",
+                links(&[
+                    (
+                        "Open stuck job",
+                        format!("{}/factory/actions/runs/9001/job/77001", messages::ORG_URL),
+                    ),
+                    (
+                        "Repository Actions",
+                        format!("{}/factory/actions", messages::ORG_URL),
+                    ),
+                ]),
+            ),
+            (
+                "ci:linux_slots",
+                Warning,
+                "2 of 4 Linux runner slots online on factory-gpu for 15 min (offline: slot 3, slot 4)",
+                vec![],
+            ),
+            (
+                "ci:mac_offline",
+                Warning,
+                "No Mac mini CI runner online for 15 min (mac-mini, mac-mini-2 offline); iPhone jobs wait for black-mac or queue",
+                vec![],
+            ),
+            (
+                "ci:fallback_active",
+                Warning,
+                "CI fallback active: no factory-linux runner was online, so 3 managed repositories run Linux jobs on GitHub-hosted runners until factory-gpu's runners return",
+                vec![],
+            ),
+            (
+                "ci:fallback_check",
+                Warning,
+                "CI fallback check failing: GitHub API 502 Bad Gateway",
+                vec![],
+            ),
+            (
+                "deploy:stale",
+                Warning,
+                "auto-deploy has not checked main for 22 min",
+                vec![],
+            ),
+            (
+                "deploy:main_red",
+                Warning,
+                "main abc1234 failed CI; auto-deploy is holding the running build",
+                links(&[
+                    (
+                        "Open CI run",
+                        format!("{repo}/commit/abc1234000000000000000000000000000000000/checks"),
+                    ),
+                    (
+                        "Open commit",
+                        format!("{repo}/commit/abc1234000000000000000000000000000000000"),
+                    ),
+                ]),
+            ),
+            (
+                "deploy:failed",
+                Warning,
+                "auto-deploy of def5678 rolled back factory-api, kiosk: health check failed",
+                links(&[
+                    ("Open commit", format!("{repo}/commit/{sha}")),
+                    ("Open CI run", format!("{repo}/commit/{sha}/checks")),
+                ]),
+            ),
+            (
+                "meter:sync",
+                Warning,
+                "meter sync gap: no successful sync for 6 min",
+                vec![],
+            ),
+            (
+                "pricing:Claude Sonnet:anthropic/claude-sonnet-5",
+                Info,
+                "pricing.changed: new Claude Sonnet reference model pending: anthropic/claude-sonnet-5 (confirm on the dashboard)",
+                vec![],
+            ),
+            (
+                "backup:status",
+                Warning,
+                "backup: meter failed: disk full; r2 recovery point 30 h ago (last successful push 29 h ago)",
+                vec![],
+            ),
+            (
+                "clock:ntp",
+                Warning,
+                "factory-gpu clock not NTP-synchronized; pricing refreshes and data writes paused",
+                vec![],
+            ),
+            (
+                "network:lan_down",
+                Critical,
+                "network lan down for 2 min: gateway unreachable; peak loss 100%, peak RTT 10.2 ms, peak jitter 3.4 ms",
+                vec![],
+            ),
+            (
+                "network:wan_down",
+                Critical,
+                "network wan down for 2 min: ISP outage, every wan target lost; peak loss 100%",
+                vec![],
+            ),
+            (
+                "network:dns_down",
+                Critical,
+                "network dns down for 2 min: name resolution failing; peak loss unknown",
+                vec![],
+            ),
+            (
+                "network:throughput_low",
+                Warning,
+                "network throughput below 250 Mb/s in the last 3 ok speed tests: download 80, 90, 100 Mb/s; upload 10, 20, 30 Mb/s",
+                vec![],
+            ),
+            (
+                "network:speedtest_failing",
+                Warning,
+                "network speed test failing: the last 3 tests did not finish: failed: HTTP 503; timeout; failed: no route",
+                vec![],
+            ),
+            (
+                "retention:api",
+                Warning,
+                "api request retention not pruning for 25 h (skipped): rollups behind by 3 days",
+                vec![],
+            ),
+            (
+                "retention:meter",
+                Warning,
+                "meter request retention not pruning for 2 days (failed): database is locked",
+                vec![],
+            ),
+            (
+                "ups:on_battery",
+                Warning,
+                "UPS on battery: charge 48%, runtime 600 s, load 144 W, input 121 V; shutdown thresholds: charge 10%, runtime 120 s",
+                vec![],
+            ),
+            (
+                "ups:low_battery",
+                Critical,
+                "UPS low battery: charge 20%, runtime 800 s, load 144 W, input 0 V; shutdown thresholds: charge 10%, runtime 120 s",
+                vec![],
+            ),
+            (
+                "ups:replace_battery",
+                Warning,
+                "UPS replace battery: charge 80%, runtime 900 s, load 144 W, input 121 V",
+                vec![],
+            ),
+            (
+                "ups:comms_lost",
+                Warning,
+                "UPS comms lost: no successful read for 60 s; charge unknown, runtime unknown, load unknown, input unknown",
+                vec![],
+            ),
+            (
+                "ups:self_test:Done and warning",
+                Warning,
+                "UPS self-test failed: Done and warning; charge 80%, runtime 900 s, load 144 W, input 121 V; this is the replace-battery signal on NUT 2.8.4 (CyberPower RB reporting requires NUT >= 2.8.5)",
+                vec![],
+            ),
+        ]
+    }
+
+    /// The opening post, threaded reply and resolved parent update for every case, plus
+    /// a grouped parent and the unclean shutdown notice, one JSON object per line.
+    fn golden_payloads() -> Vec<(String, Value)> {
+        let config = config("http://127.0.0.1:9", None, false);
+        let cleared = T0 + 12 * MIN;
+        let mut out = vec![];
+        for (key, severity, summary, links) in golden_cases() {
+            let mut open = Open {
+                key: key.into(),
+                severity,
+                summary: summary.into(),
+                opened_at_ms: T0,
+                slack_ts: Some("1791900000.000001".into()),
+                attempts: 0,
+                next_post_ms: T0,
+                ups: None,
+                links,
+                children: vec![],
+            };
+            let facts: Vec<(&str, String)> = if key == "ups:on_battery" {
+                vec![
+                    ("Lowest charge", "32%".into()),
+                    ("Lowest runtime", "390 s".into()),
+                ]
+            } else {
+                vec![]
+            };
+            let case = format!("{key} | {}", one_line(summary, 40));
+            out.push((format!("{case} | open"), opening(&config, &open, &[])));
+            let (reply, update) = resolution(
+                &config,
+                &open,
+                cleared,
+                "12 min",
+                &facts,
+                "1791900000.000001",
+            );
+            if let Some(reply) = reply {
+                out.push((format!("{case} | reply"), reply));
+            }
+            out.push((format!("{case} | update"), update));
+            if key == "service:factory-gpu/meter-http" {
+                open.children = vec!["LLM usage isn't syncing".into()];
+                out.push((
+                    format!("{case} | open with a grouped child"),
+                    opening(&config, &open, &open.children),
+                ));
+            }
+        }
+        out.push((
+            "devices:unsafe_shutdowns | notice".into(),
+            notice(
+                &config,
+                "devices:unsafe_shutdowns:wwn-a:130",
+                "factory-gpu: unclean shutdown recorded on wwn-a (129 → 130)",
+                T0,
+            ),
+        ));
+        out
+    }
+
+    #[test]
+    fn slack_payloads_match_the_golden_file() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/alerts/slack-payloads.jsonl");
+        let rendered: String = golden_payloads()
+            .into_iter()
+            .map(|(case, payload)| format!("{}\n", json!({"case": case, "payload": payload})))
+            .collect();
+        if std::env::var("UPDATE_SLACK_SNAPSHOTS").as_deref() == Ok("1") {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &rendered).unwrap();
+        }
+        let expected = std::fs::read_to_string(&path).unwrap_or_default();
+        for (line, (want, got)) in expected.lines().zip(rendered.lines()).enumerate() {
+            assert_eq!(
+                want,
+                got,
+                "slack-payloads.jsonl line {}; rerun with UPDATE_SLACK_SNAPSHOTS=1 after checking the change",
+                line + 1
+            );
+        }
+        assert_eq!(expected.lines().count(), rendered.lines().count());
+    }
+
+    /// Contract checks every payload must meet, whatever its copy says.
+    #[test]
+    fn every_payload_keeps_the_block_kit_contract() {
+        let payloads = golden_payloads();
+        assert!(payloads.len() > 150, "{}", payloads.len());
+        for (case, post) in &payloads {
+            assert_eq!(post["unfurl_links"], false, "{case}");
+            assert_eq!(post["unfurl_media"], false, "{case}");
+            let text = post["text"].as_str().unwrap();
+            assert!(
+                !text.contains("http"),
+                "{case}: fallback text has a URL: {text}"
+            );
+            let attachments = post["attachments"].as_array().unwrap();
+            assert_eq!(attachments.len(), 1, "{case}");
+            let color = attachments[0]["color"].as_str().unwrap();
+            let icon = match color {
+                "#ff6a4f" => ":rotating_light:",
+                "#ffd447" => ":warning:",
+                "#7ee081" => ":white_check_mark:",
+                "#3154d5" => ":information_source:",
+                _ => panic!("{case}: unknown color {color}"),
+            };
+            let title = post["attachments"][0]["blocks"][0]["text"]["text"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .trim_matches('*')
+                .to_string();
+            if !case.ends_with("notice") {
+                // The fallback is the icon, the title and the impact sentence.
+                assert!(
+                    text.starts_with(&format!("{icon} {title}. ")),
+                    "{case}: {text}"
+                );
+            }
+            let blocks = attachments[0]["blocks"].as_array().unwrap();
+            let kinds: Vec<_> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
+            assert_eq!(kinds.first(), Some(&"section"), "{case}");
+            assert_eq!(kinds.last(), Some(&"context"), "{case}");
+            for block in blocks {
+                for object in block["fields"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(block["elements"].as_array().into_iter().flatten())
+                    .chain(block.get("text"))
+                {
+                    if object["type"] == "mrkdwn" {
+                        assert_eq!(object["verbatim"], true, "{case}");
+                        let text = object["text"].as_str().unwrap();
+                        // Only our own dates may use Slack's <…> syntax.
+                        for token in text.split('<').skip(1) {
+                            assert!(token.starts_with("!date^"), "{case}: unescaped <{token}");
+                        }
+                    }
+                }
+                if let Some(fields) = block["fields"].as_array() {
+                    assert!((1..=messages::MAX_FIELDS).contains(&fields.len()), "{case}");
+                }
+                if block["type"] == "actions" {
+                    let buttons = block["elements"].as_array().unwrap();
+                    assert!(
+                        (1..=messages::MAX_BUTTONS).contains(&buttons.len()),
+                        "{case}"
+                    );
+                    for button in buttons {
+                        assert_eq!(button["type"], "button", "{case}");
+                        assert!(
+                            button["url"].as_str().unwrap().starts_with("https://"),
+                            "{case}"
+                        );
+                        assert!(button.get("value").is_none(), "{case}");
+                    }
+                }
+            }
+            assert!(kinds.contains(&"actions"), "{case}: no link button");
+        }
+    }
+
+    #[test]
+    fn buttons_cap_at_three_with_the_most_specific_first() {
+        let payloads = golden_payloads();
+        let buttons = |case: &str| {
+            let (_, post) = payloads.iter().find(|(c, _)| c.starts_with(case)).unwrap();
+            shape(post)["buttons"].clone()
+        };
+        // factory-gpu offline has four candidates: the Tailscale page is dropped.
+        assert_eq!(
+            buttons("node:factory-gpu |"),
+            json!([
+                "Open GPU server https://factory-gpu.bearded-pompano.ts.net/devices/factory-gpu",
+                "Open PiKVM https://factory-kvm.bearded-pompano.ts.net",
+                "CI fallback status https://factory-ci-fallback.metacomet.workers.dev/status"
+            ])
+        );
+        // The saved job links go ahead of the page buttons.
+        assert_eq!(
+            buttons("ci:stuck_queue |"),
+            json!([
+                "Open stuck job https://github.com/Metacomet-Technologies/factory/actions/runs/9001/job/77001",
+                "Repository Actions https://github.com/Metacomet-Technologies/factory/actions",
+                "Open CI page https://factory-gpu.bearded-pompano.ts.net/ci"
+            ])
+        );
+        assert_eq!(
+            buttons("ci:fallback_active |"),
+            json!([
+                "Fallback status https://factory-ci-fallback.metacomet.workers.dev/status",
+                "Open CI page https://factory-gpu.bearded-pompano.ts.net/ci",
+                "GitHub runners https://github.com/organizations/Metacomet-Technologies/settings/actions/runners"
+            ])
+        );
+    }
+
+    #[test]
+    fn dynamic_text_is_escaped_and_the_fallback_is_plain() {
+        let payloads = golden_payloads();
+        let (_, post) = payloads
+            .iter()
+            .find(|(c, _)| {
+                c.starts_with("service:factory-gpu/ollama-http |") && c.ends_with("open")
+            })
+            .unwrap();
+        assert_eq!(
+            shape(post)["fields"][2],
+            "Error: &lt;!channel&gt; &amp; &lt;http://x|y&gt; http://x @here"
+        );
+        assert_eq!(
+            post["text"],
+            ":warning: Ollama is down on the GPU server. Local LLM requests fail until it's back."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_parent_alert_covers_its_children_instead_of_posting_them() {
+        let (slack, url) = fake_slack().await;
+        let mut engine = Engine::load(config(&url, None, true));
+        // meter-http fails every check from T0; meter last synced at T0.
+        let meter_down = |now: i64, meter_ok: bool, synced: i64| {
+            let mut signals = fleet(now, true, true);
+            let gpu = &mut signals.fleet.as_mut().unwrap().nodes[0];
+            gpu.services[1].ok = meter_ok;
+            signals.meter_synced_at_ms = Some(synced);
+            signals
+        };
+        for check in 0..3 {
+            let now = T0 + check * 30_000;
+            engine.tick(now, &meter_down(now, false, T0)).await;
+        }
+        assert_eq!(slack.posts.lock().unwrap().len(), 1);
+        // The sync gap opens at 5 min but is not posted while the meter alert is open.
+        for minute in 2..=8 {
+            let now = T0 + minute * MIN;
+            engine.tick(now, &meter_down(now, false, T0)).await;
+        }
+        let keys: Vec<_> = engine.view().active.into_iter().map(|a| a.key).collect();
+        assert_eq!(keys, ["service:factory-gpu/meter-http", "meter:sync"]);
+        assert_eq!(slack.posts.lock().unwrap().len(), 1);
+        // The meter comes back but the sync gap outlives it: the gap posts then.
+        let back = T0 + 9 * MIN;
+        engine.tick(back, &meter_down(back, true, T0)).await;
+        engine
+            .tick(back + MIN, &meter_down(back + MIN, true, T0))
+            .await;
+        let posts = slack.posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 4, "{posts:?}");
+        // The gap posts on its own (openings go before recoveries), then the recovery
+        // reply and resolved parent name the child they covered.
+        assert!(
+            posts[1]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with(":warning: LLM usage isn't syncing. "),
+            "{}",
+            posts[1]
+        );
+        assert!(posts[1].get("thread_ts").is_none() && posts[1].get("ts").is_none());
+        assert_eq!(posts[2]["thread_ts"], posts_ts(1));
+        assert_eq!(posts[3]["ts"], posts_ts(1));
+        for post in &posts[2..] {
+            assert!(
+                shape(post)["fields"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("Also affected: LLM usage isn't syncing")),
+                "{post}"
+            );
+        }
+        // A child that clears while covered never posts.
+        let mut engine = Engine::load(config(&url, None, true));
+        let before = slack.posts.lock().unwrap().len();
+        for check in 0..=16 {
+            let now = T0 + check * 30_000;
+            engine.tick(now, &meter_down(now, false, T0)).await;
+        }
+        let now = T0 + 9 * MIN;
+        engine.tick(now, &meter_down(now, false, now)).await;
+        engine
+            .tick(now + MIN, &meter_down(now + MIN, true, now))
+            .await;
+        engine
+            .tick(
+                now + 2 * MIN,
+                &meter_down(now + 2 * MIN, true, now + 2 * MIN),
+            )
+            .await;
+        let posts = slack.posts.lock().unwrap().clone();
+        assert_eq!(
+            posts.len() - before,
+            3,
+            "opening, reply and parent update only"
+        );
+        assert!(posts[before..].iter().all(|p| {
+            !p["text"]
+                .as_str()
+                .unwrap()
+                .starts_with(":warning: LLM usage")
+        }));
+    }
+
+    #[test]
+    fn children_name_the_parent_that_covers_them() {
+        let open = |keys: &'static [&'static str]| move |key: &str| keys.contains(&key);
+        use messages::parent_of;
+        assert_eq!(
+            parent_of("meter:sync", open(&["service:factory-gpu/meter-http"])),
+            Some("service:factory-gpu/meter-http".into())
+        );
+        assert_eq!(parent_of("meter:sync", open(&[])), None);
+        assert_eq!(
+            parent_of(
+                "service:factory-console/rdp",
+                open(&["node:factory-console"])
+            ),
+            Some("node:factory-console".into())
+        );
+        assert_eq!(
+            parent_of(
+                "devices:factory-mac:disk:low_free",
+                open(&["node:factory-mac"])
+            ),
+            Some("node:factory-mac".into())
+        );
+        assert_eq!(
+            parent_of("ci:mac_offline", open(&["node:factory-mac"])),
+            Some("node:factory-mac".into())
+        );
+        assert_eq!(
+            parent_of("ci:linux_slots", open(&["ci:fallback_active"])),
+            Some("ci:fallback_active".into())
+        );
+        assert_eq!(
+            parent_of("network:speedtest_failing", open(&["network:dns_down"])),
+            Some("network:dns_down".into())
+        );
+        assert_eq!(
+            parent_of("ci:fallback_check", open(&["network:wan_down"])),
+            Some("network:wan_down".into())
+        );
+        // factory-gpu's own device keys and unrelated alerts have no parent.
+        assert_eq!(
+            parent_of("devices:fs:/:space:warning", open(&["node:fs"])),
+            None
+        );
+        assert_eq!(parent_of("gpu:unavailable", open(&["gpu:xid"])), None);
     }
 }

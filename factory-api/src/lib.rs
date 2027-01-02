@@ -1,3 +1,4 @@
+mod alert_messages;
 pub mod alerts;
 mod api;
 pub mod ci;
