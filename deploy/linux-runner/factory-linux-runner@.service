@@ -1,0 +1,44 @@
+[Unit]
+Description=factory-gpu GitHub Actions runner slot %i (ephemeral, rootless, label factory-linux)
+Documentation=file:///usr/local/lib/factory-linux-runner/README
+Wants=network-online.target
+After=network-online.target factory-linux-runner-firewall.service
+Requires=factory-linux-runner-firewall.service
+
+[Service]
+Type=simple
+# Runs as root only to read the root-only GitHub App credential and to drop to gha-runner.
+# Job containers themselves run rootless as gha-runner.
+User=root
+Environment=RUNNER_SLOT=%i
+Environment=RUNNER_CPUS=3
+Environment=RUNNER_MEMORY=6g
+Environment=RUNNER_PIDS=4096
+Environment=RUNNER_LABELS=factory-linux,factory-linux-php
+ExecStart=/usr/local/lib/factory-linux-runner/factory-linux-runner-supervisor --slot %i
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=1
+Nice=10
+CPUWeight=20
+IOSchedulingClass=idle
+TimeoutStopSec=90
+KillMode=mixed
+RuntimeDirectory=factory-linux-runner/slot-%i
+RuntimeDirectoryMode=0700
+StateDirectory=factory-linux-runner factory-linux-runner/jobs/slot-%i
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=no
+ProtectSystem=strict
+ReadWritePaths=/var/lib/gha-runner /run/user/976
+ProtectHome=no
+PrivateTmp=no
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=no
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

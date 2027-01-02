@@ -1,0 +1,15 @@
+[Unit]
+Description=factory-linux-runner egress firewall (nft table inet factory_linux_runner)
+After=nftables.service ufw.service
+Wants=network-pre.target
+Before=network-pre.target factory-linux-runner.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/factory-linux-runner.nft
+ExecReload=/usr/sbin/nft -f /etc/factory-linux-runner.nft
+ExecStop=/usr/sbin/nft delete table inet factory_linux_runner
+
+[Install]
+WantedBy=multi-user.target

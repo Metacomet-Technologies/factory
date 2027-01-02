@@ -1,0 +1,49 @@
+#!/usr/sbin/nft -f
+# factory-linux-runner: egress filter for rootless job containers run by user gha-runner.
+# Only packets whose socket owner is gha-runner (uid 976) are affected.
+# Does not modify UFW, Tailscale, or any other table.
+#
+# 2026-12-30: Devon approved full outbound to the PUBLIC internet on all TCP/UDP ports
+# (like GitHub-hosted runners). Host, localhost, LAN, tailnet, link-local, ULA and
+# multicast stay blocked. Previous ruleset: /etc/factory-linux-runner.nft.bak-20261230
+
+table inet factory_linux_runner
+delete table inet factory_linux_runner
+
+table inet factory_linux_runner {
+    chain output {
+        type filter hook output priority -10; policy accept;
+
+        meta skuid != 976 accept
+    oifname "enp42s0" meta l4proto ipv6-icmp ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } counter accept
+
+        # Replies to inbound connections are not expected (no inbound), but keep established flows working.
+        ct state established,related accept
+
+        # Any address assigned to this host (incl. its public IPv6 addresses).
+        fib daddr type local counter drop
+
+        # Host loopback and localhost (incl. 8090/8080/11434 on the host).
+        oifname "lo" counter drop
+        ip daddr 127.0.0.0/8 counter drop
+        ip6 daddr ::1 counter drop
+
+        # Link-local / metadata, CGNAT / Tailscale IPv4, RFC1918 LAN.
+        ip daddr 169.254.0.0/16 counter drop
+        ip daddr 100.64.0.0/10 counter drop
+        ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } counter drop
+        ip daddr { 0.0.0.0/8, 192.0.0.0/24, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } counter drop
+        ip daddr 255.255.255.255 counter drop
+
+        # Tailscale IPv6, IPv6 ULA, link-local, multicast.
+        ip6 daddr fd7a:115c:a1e0::/48 counter drop
+        ip6 daddr fc00::/7 counter drop
+        ip6 daddr fe80::/10 counter drop
+        ip6 daddr ff00::/8 counter drop
+
+        # Public internet: all TCP and UDP ports (DNS to any public resolver, HTTP 80, HTTPS 443, git+ssh 22, ...).
+        meta l4proto { tcp, udp } counter accept
+
+        counter drop
+    }
+}

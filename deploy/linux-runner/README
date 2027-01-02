@@ -1,0 +1,14 @@
+factory-linux-runner (standby)
+- Group: Metacomet-Technologies linux-private (id 6), selected repos, public repos not allowed.
+- Supervisor: /usr/local/lib/factory-linux-runner/factory-linux-runner-supervisor
+- Service: factory-linux-runner.service (installed disabled + stopped)
+- Firewall: /etc/factory-linux-runner.nft via factory-linux-runner-firewall.service
+- Job user: gha-runner (rootless podman). Supervisor account: gha-supervisor (reserved).
+- Credential (later, root-owned mode 0600):
+    /etc/factory-linux-runner/github-app-id
+    /etc/factory-linux-runner/github-app-installation-id
+    /etc/factory-linux-runner/github-app.pem
+  Without it the supervisor stays idle and registers nothing.
+- Drain: touch /var/lib/factory-linux-runner/drain  (stops new registrations between jobs)
+- Image: localhost/factory-linux-runner:ubuntu24.04-r2.339.1
+  digest sha256:c6b0a3dbe3fa6cb7b7d3eb54a9d96cebb20eea710d2928038dd207ff0f2d3db2

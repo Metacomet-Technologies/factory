@@ -1,0 +1,392 @@
+#!/usr/bin/python3
+"""factory-linux-runner multi-slot supervisor.
+
+Runs one ephemeral GitHub Actions JIT runner per cycle inside a fresh rootless
+Podman container owned by the unprivileged user gha-runner. Supports multiple
+concurrent slots via --slot <N> or RUNNER_SLOT=<N>, with per-slot runtime dirs,
+job dirs, container labels, and slot-scoped orphan/staged-file cleanup.
+Never falls back to another runner group. Never logs the JIT config.
+"""
+import argparse
+import base64
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+ORG = "Metacomet-Technologies"
+GROUP_NAME = "linux-private"
+GROUP_ID = 6
+PRIMARY_LABEL = "factory-linux"
+FORBIDDEN_GROUP_IDS = {1, 3, 4, 5}
+API = "https://api.github.com"
+
+CRED_DIR = "/etc/factory-linux-runner"
+APP_ID_FILE = os.path.join(CRED_DIR, "github-app-id")
+INSTALL_ID_FILE = os.path.join(CRED_DIR, "github-app-installation-id")
+KEY_FILE = os.path.join(CRED_DIR, "github-app.pem")
+DRAIN_FILE = "/var/lib/factory-linux-runner/drain"
+
+RUNNER_USER = "gha-runner"
+IMAGE = os.environ.get("RUNNER_IMAGE", "localhost/factory-linux-runner@sha256:c935e9c22f94027a95aad5a6778af3bd27a2cdc4924a9b634da7aca83f9b8d34")
+
+CPUS = os.environ.get("RUNNER_CPUS", "3")
+MEMORY = os.environ.get("RUNNER_MEMORY", "6g")
+PIDS = os.environ.get("RUNNER_PIDS", "4096")
+DNS = os.environ.get("RUNNER_DNS", "1.1.1.1")
+NICE = os.environ.get("RUNNER_NICE", "10")
+
+MAX_AUTH_FAILURES = 3
+BACKOFF_START = 30
+BACKOFF_MAX = 900
+IDLE_RECHECK = 300
+
+SLOT = "1"
+LABELS = [PRIMARY_LABEL, "factory-linux-php"]
+RUNTIME_DIR = "/run/factory-linux-runner/slot-1"
+JOB_ROOT = "/var/lib/factory-linux-runner/jobs/slot-1"
+SLOT_DRAIN_FILE = "/var/lib/factory-linux-runner/drain-slot-1"
+SLOT_LABEL = "factory-linux-slot=1"
+STAGED_PREFIX = "factory-linux-jit-s1-"
+
+stop_requested = False
+current_container = None
+
+
+def log(msg):
+    print(f"[slot-{SLOT}] {msg}", flush=True)
+
+
+def handle_stop(signum, frame):
+    global stop_requested
+    stop_requested = True
+    log(f"signal {signum} received; stopping after cleanup")
+    if current_container:
+        runner_podman(["stop", "-t", "30", current_container], check=False)
+
+
+signal.signal(signal.SIGTERM, handle_stop)
+signal.signal(signal.SIGINT, handle_stop)
+
+
+def runner_uid():
+    import pwd
+    return pwd.getpwnam(RUNNER_USER).pw_uid
+
+
+def runner_gid():
+    import pwd
+    return pwd.getpwnam(RUNNER_USER).pw_gid
+
+
+def runner_env():
+    import pwd
+    pw = pwd.getpwnam(RUNNER_USER)
+    return {
+        "HOME": pw.pw_dir,
+        "USER": RUNNER_USER,
+        "LOGNAME": RUNNER_USER,
+        "XDG_RUNTIME_DIR": f"/run/user/{pw.pw_uid}",
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    }
+
+
+def runner_podman(args, check=True, input_bytes=None, timeout=None):
+    cmd = ["runuser", "-u", RUNNER_USER, "--", "nice", "-n", NICE, "podman"] + args
+    return subprocess.run(cmd, env=runner_env(), cwd="/tmp", check=check,
+                          input=input_bytes, capture_output=True, timeout=timeout)
+
+
+class AuthError(Exception):
+    pass
+
+
+class GroupError(Exception):
+    pass
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def read_credential():
+    paths = (APP_ID_FILE, INSTALL_ID_FILE, KEY_FILE)
+    if not all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in paths):
+        return None
+    for p in paths:
+        st = os.stat(p)
+        if st.st_uid != 0 or (st.st_mode & 0o077):
+            raise AuthError(f"credential file {p} must be root-owned and mode 0600")
+    with open(APP_ID_FILE) as f:
+        app_id = f.read().strip()
+    with open(INSTALL_ID_FILE) as f:
+        inst_id = f.read().strip()
+    if not app_id.isdigit() or not inst_id.isdigit():
+        raise AuthError("app id / installation id must be numeric")
+    return app_id, inst_id
+
+
+def app_jwt(app_id):
+    now = int(time.time())
+    header = b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    payload = b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": app_id}, separators=(",", ":")).encode())
+    signing_input = f"{header}.{payload}".encode()
+    sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", KEY_FILE],
+                         input=signing_input, capture_output=True, check=True).stdout
+    return f"{header}.{payload}.{b64url(sig)}"
+
+
+def api(method, path, token, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(API + path, data=data, method=method)
+    req.add_header("Accept", "application/vnd.github+json")
+    req.add_header("X-GitHub-Api-Version", "2022-11-28")
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("User-Agent", f"factory-linux-runner-supervisor-s{SLOT}")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise AuthError(f"{method} {path}: HTTP {e.code}")
+        raise RuntimeError(f"{method} {path}: HTTP {e.code}")
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"{method} {path}: {e.reason}")
+
+
+def installation_token(app_id, inst_id):
+    jwt = app_jwt(app_id)
+    body = {"permissions": {"organization_self_hosted_runners": "write"}}
+    try:
+        res = api("POST", f"/app/installations/{inst_id}/access_tokens", jwt, body)
+    except RuntimeError:
+        res = api("POST", f"/app/installations/{inst_id}/access_tokens", jwt)
+    tok = res.get("token")
+    if not tok:
+        raise AuthError("installation token response had no token")
+    return tok
+
+
+def verify_group(token):
+    if GROUP_ID in FORBIDDEN_GROUP_IDS:
+        raise GroupError(f"group id {GROUP_ID} is forbidden")
+    g = api("GET", f"/orgs/{ORG}/actions/runner-groups/{GROUP_ID}", token)
+    if g.get("id") != GROUP_ID or g.get("name") != GROUP_NAME:
+        raise GroupError(f"group {GROUP_ID} is not {GROUP_NAME}")
+    if g.get("visibility") != "selected":
+        raise GroupError(f"group visibility is {g.get('visibility')}, expected selected")
+    if g.get("allows_public_repositories") is not False:
+        raise GroupError("group allows public repositories")
+    repos = api("GET", f"/orgs/{ORG}/actions/runner-groups/{GROUP_ID}/repositories?per_page=100", token)
+    items = repos.get("repositories", [])
+    if not items:
+        raise GroupError("group has no repositories")
+    for r in items:
+        if r.get("private") is not True:
+            raise GroupError(f"repo {r.get('full_name')} is not private")
+    return [r.get("full_name") for r in items]
+
+
+def generate_jit(token, name):
+    body = {
+        "name": name,
+        "runner_group_id": GROUP_ID,
+        "labels": LABELS,
+        "work_folder": "_work",
+    }
+    res = api("POST", f"/orgs/{ORG}/actions/runners/generate-jitconfig", token, body)
+    runner = res.get("runner") or {}
+    if runner.get("runner_group_id") not in (None, GROUP_ID):
+        raise GroupError(f"JIT runner landed in group {runner.get('runner_group_id')}")
+    labels = [l.get("name") for l in runner.get("labels", [])]
+    if PRIMARY_LABEL not in labels:
+        raise GroupError(f"JIT runner labels {labels} missing {PRIMARY_LABEL}")
+    cfg = res.get("encoded_jit_config")
+    if not cfg:
+        raise RuntimeError("JIT response had no encoded_jit_config")
+    return cfg, runner.get("id")
+
+
+def write_jit_file(cfg):
+    os.makedirs(RUNTIME_DIR, mode=0o700, exist_ok=True)
+    os.chmod(RUNTIME_DIR, 0o700)
+    path = os.path.join(RUNTIME_DIR, f"jit-{secrets.token_hex(8)}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(cfg)
+    os.chmod(path, 0o600)
+    return path
+
+
+def run_one_job(cfg, name):
+    global current_container
+    jit_path = write_jit_file(cfg)
+    staged_path = os.path.join(f"/run/user/{runner_uid()}", STAGED_PREFIX + secrets.token_hex(8))
+    job_dir = os.path.join(JOB_ROOT, name)
+    created = False
+    try:
+        os.makedirs(job_dir, mode=0o700, exist_ok=True)
+        runner_podman([
+            "create", "--name", name,
+            "--hostname", f"factory-linux-s{SLOT}",
+            "--cpus", CPUS,
+            "--memory", MEMORY, "--memory-swap", MEMORY,
+            "--pids-limit", PIDS,
+            "--security-opt", "no-new-privileges",
+            "--cap-drop", "ALL",
+            "--dns", DNS,
+            "--http-proxy=false",
+            "--network", "pasta",
+            "--label", "factory-linux-runner=job",
+            "--label", SLOT_LABEL,
+            "--log-driver", "k8s-file",
+            IMAGE,
+        ])
+        created = True
+        current_container = name
+        shutil.copyfile(jit_path, staged_path)
+        os.chown(staged_path, runner_uid(), runner_gid())
+        os.chmod(staged_path, 0o600)
+        os.remove(jit_path)
+        runner_podman(["cp", staged_path, f"{name}:/home/runner/.jitconfig"])
+        os.remove(staged_path)
+        proc = subprocess.Popen(
+            ["runuser", "-u", RUNNER_USER, "--", "nice", "-n", NICE, "podman", "start", "--attach", name],
+            env=runner_env(), cwd="/tmp")
+        rc = proc.wait()
+        logs = runner_podman(["logs", name], check=False)
+        for stream in (logs.stdout, logs.stderr):
+            for line in stream.decode(errors="replace").splitlines():
+                log(f"[{name}] {line}")
+        log(f"job container {name} exited rc={rc}")
+        return rc
+    finally:
+        for pth in (jit_path, staged_path):
+            if pth and os.path.exists(pth):
+                os.remove(pth)
+        if created:
+            runner_podman(["rm", "-f", "-v", "-t", "10", name], check=False)
+        current_container = None
+        shutil.rmtree(job_dir, ignore_errors=True)
+        if os.path.isdir(RUNTIME_DIR):
+            for fn in os.listdir(RUNTIME_DIR):
+                if fn.startswith("jit-"):
+                    try:
+                        os.remove(os.path.join(RUNTIME_DIR, fn))
+                    except OSError:
+                        pass
+
+
+def cleanup_orphans():
+    res = runner_podman(["ps", "-a", "--filter", f"label={SLOT_LABEL}", "--format", "{{.Names}}"], check=False)
+    for n in res.stdout.decode().split():
+        log(f"removing leftover slot-{SLOT} container {n}")
+        runner_podman(["rm", "-f", "-v", n], check=False)
+
+
+def cleanup_staged():
+    d = f"/run/user/{runner_uid()}"
+    if os.path.isdir(d):
+        for fn in os.listdir(d):
+            if fn.startswith(STAGED_PREFIX):
+                try:
+                    os.remove(os.path.join(d, fn))
+                except OSError:
+                    pass
+
+
+def sleep_interruptible(seconds):
+    end = time.time() + seconds
+    while time.time() < end and not stop_requested:
+        time.sleep(1)
+
+
+def configure_slot():
+    global SLOT, LABELS, RUNTIME_DIR, JOB_ROOT, SLOT_DRAIN_FILE, SLOT_LABEL, STAGED_PREFIX
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--slot", default=os.environ.get("RUNNER_SLOT", "1"))
+    args = parser.parse_args()
+    slot = str(args.slot).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,16}", slot):
+        raise SystemExit(f"invalid slot name: {slot!r}")
+    SLOT = slot
+    raw_labels = os.environ.get("RUNNER_LABELS", f"{PRIMARY_LABEL},factory-linux-php")
+    parsed = [x.strip() for x in raw_labels.split(",") if x.strip()]
+    if PRIMARY_LABEL not in parsed:
+        parsed.insert(0, PRIMARY_LABEL)
+    LABELS = parsed
+    RUNTIME_DIR = f"/run/factory-linux-runner/slot-{SLOT}"
+    JOB_ROOT = f"/var/lib/factory-linux-runner/jobs/slot-{SLOT}"
+    SLOT_DRAIN_FILE = f"/var/lib/factory-linux-runner/drain-slot-{SLOT}"
+    SLOT_LABEL = f"factory-linux-slot={SLOT}"
+    STAGED_PREFIX = f"factory-linux-jit-s{SLOT}-"
+
+
+def main():
+    configure_slot()
+    os.umask(0o077)
+    if os.geteuid() != 0:
+        log("supervisor must run as root (reads root-only credential, drops to gha-runner for podman)")
+        return 1
+    os.makedirs(RUNTIME_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(JOB_ROOT, mode=0o700, exist_ok=True)
+    cleanup_orphans()
+    cleanup_staged()
+    backoff = BACKOFF_START
+    auth_failures = 0
+    while not stop_requested:
+        if os.path.exists(DRAIN_FILE) or os.path.exists(SLOT_DRAIN_FILE):
+            log(f"drain file present; not registering new runners")
+            sleep_interruptible(60)
+            continue
+        try:
+            cred = read_credential()
+        except AuthError as e:
+            log(f"credential error: {e}; stopping")
+            return 1
+        if cred is None:
+            log(f"no GitHub App credential in {CRED_DIR}; idle, not registering")
+            sleep_interruptible(IDLE_RECHECK)
+            continue
+        try:
+            token = installation_token(*cred)
+            repos = verify_group(token)
+            name = f"factory-linux-s{SLOT}-{time.strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(3)}"
+            cfg, runner_id = generate_jit(token, name)
+            log(f"registered ephemeral runner {name} (id {runner_id}) in group {GROUP_ID}; labels {LABELS}; caps cpus={CPUS} mem={MEMORY}; repos={len(repos)}")
+            auth_failures = 0
+            backoff = BACKOFF_START
+            run_one_job(cfg, name)
+            cfg = None
+        except AuthError as e:
+            auth_failures += 1
+            log(f"authorization error ({auth_failures}/{MAX_AUTH_FAILURES}): {e}")
+            if auth_failures >= MAX_AUTH_FAILURES:
+                log("repeated authorization errors; stopping without falling back to another group")
+                return 1
+            sleep_interruptible(backoff)
+            backoff = min(backoff * 2, BACKOFF_MAX)
+        except GroupError as e:
+            log(f"runner group check failed: {e}; stopping without registering")
+            return 1
+        except Exception as e:
+            log(f"error: {e}; backing off {backoff}s")
+            sleep_interruptible(backoff)
+            backoff = min(backoff * 2, BACKOFF_MAX)
+    cleanup_orphans()
+    cleanup_staged()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
